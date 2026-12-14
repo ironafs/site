@@ -321,8 +321,12 @@ false`.
     harness, with `--connect`, the base URL `http://staging.ironafs.org`,
     `--staging` and `--expect-country non-US`;
   - it runs a second time with the base URL `http://www.ironafs.org`,
-    without `--staging`. That run requires no `X-Robots-Tag` on any
-    response, and the proxy has no `www` rules;
+    `--expect-country non-US` and without `--staging`.
+    - For that hostname, the proxy applies the `www` copies of Z1, Z2 and
+      Z4 that B will install, defined in the module beside the staging
+      rules. Z3 has no `www` copy.
+    - The full contract must pass, with no `X-Robots-Tag` on any
+      response. This also tests B's rule copies;
   - the proxy executes Z1 to Z4 from the module, matching on the `Host`
     header, the path and the status;
   - it logs each request-phase cache decision.
@@ -358,8 +362,13 @@ false`.
   - a matrix slice runs the `chromium-hosts` project;
   - every checkout in the job that runs the harness uses
     `persist-credentials: false`.
-- **`tools/ci-local.mjs`** gains the same slice, so
-  `tests/build/ci-matrix.test.mjs` still finds every test in a slice.
+- **`tools/ci-local.mjs`** gains the same slice.
+- **`tests/build/ci-matrix.test.mjs`:**
+  - its rule that every spec file is reachable on `chromium-desktop` gets
+    one explicit, named exception: `cookie-hosts.spec.mjs` must instead be
+    reachable on `chromium-hosts` in its slice;
+  - a test asserts that the exception names exactly that file;
+  - its other rules stay unchanged.
 - **The privacy page is not changed in A1.** Its Cloudflare wording is
   Part B's. B must make the deployed text accurate on both activation and
   failback, so a build served by the current origin never says
@@ -403,8 +412,11 @@ that prevents it.
 **Browser tests** (`tests/e2e/privacy.spec.mjs`, already in the CI
 matrix):
 
-- **The existing assertions on the tag's cookie settings** move to the
-  non-production shape, since the suite runs on `127.0.0.1`. The
+- **The existing assertions that depend on the host move to the
+  non-production shape,** since the suite runs on `127.0.0.1`:
+  - the tag's cookie settings;
+  - the disclosure test that reads the cookie table, which now expects
+    the `ironafs_nonprod` names. The
   production shape is covered by `cookiePlan`'s unit test and by the
   production-host case below.
 - **The existing policy timeout case** stays as it is.
@@ -418,8 +430,9 @@ matrix):
 - **New: cookie isolation,** in a new spec file,
   `tests/e2e/cookie-hosts.spec.mjs`. It runs in a new Playwright project,
   `chromium-hosts`, which maps `*.ironafs.org` to the local server with
-  host-resolver rules, with the tag mocked as today. The project matches
-  only that file.
+  host-resolver rules, with the tag mocked as today. The project's
+  `testMatch` is only that file, and every other project lists it in
+  `testIgnore`.
   - On `staging.ironafs.org`, cookies seeded with `Domain=ironafs.org`
     survive allow then decline, and the host-only `ironafs_nonprod_*`
     cookies the mock sets are removed.
