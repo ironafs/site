@@ -3,26 +3,35 @@
 
 # Hosting on Cloudflare: design
 
-Class S: it sets the response headers and the CSP, the build and deploy
-pipeline, and the regional analytics check. This design is reviewed before
-any code.
+## Classes
+
+- **Class S.** The code and pipeline: the response headers and the CSP,
+  the build and deploy pipeline, and the regional analytics check. This
+  design is reviewed before any code.
+- **Class R.** Switching `www.ironafs.org` to Cloudflare, and any later
+  DNS change for the domain. AI.md lists "the domain and its DNS" as R, so
+  the switch is the owner's own decision. It is made after the S work has
+  landed and staging has passed, with the record of every measurement
+  below in front of the owner.
 
 ## Goal
 
 Serve `www.ironafs.org` from Cloudflare Workers static assets instead of
-the current Caddy origin server, with the same responses visitors get
-today, and deploy it from CI after the owner approves.
+the current origin server. Visitors get the same responses as today, apart
+from the listed departures. CI deploys after the owner approves.
 
-Out of scope: `ironafs.net` and `www.ironafs.net` keep their DNS and their
-redirect where they are; `hooks.ironafs.org` stays a DNS-only record to its
-own server. Neither changes here.
+**Out of scope:** the apex `ironafs.org` and the `.net` names keep their
+current DNS-only records and their redirect from the current origin. Moving
+them is a later change of its own.
 
 ## The contract: what visitors get today
 
-Measured on the live site on 2026-12-14. The Cloudflare version must
-return the same, except where "Departures" says otherwise.
+Measured on the live site on 2026-12-14. The Cloudflare version must return
+the same, except where "Departures" says otherwise.
 
-Every response, including 404s and the policy answer, carries:
+**Security headers.** Every response from `www.ironafs.org` carries these
+seven, each exactly once: pages, assets, redirects, 404s, the policy answer
+and its 405.
 
 | Header | Value |
 |---|---|
@@ -34,199 +43,375 @@ Every response, including 404s and the policy answer, carries:
 | `Permissions-Policy` | `camera=(), microphone=(), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()` |
 | `Cross-Origin-Opener-Policy` | `same-origin` |
 
-No response sets a cookie. Each header appears exactly once.
+Hosting responses set no cookie. The optional analytics cookies are set by
+Google's script, after consent or a US default, as the privacy page
+discloses. This design does not change them.
+
+**Statuses and caching.** For `HEAD`, the status and headers are the same
+as for `GET`, with an empty body.
 
 | Request | Status | `Cache-Control` | Notes |
 |---|---|---|---|
 | `/`, `/privacy/` (HTML pages) | 200 | `no-cache` | |
 | `/privacy` (no slash) | 308 to `/privacy/` | `no-cache` | |
 | `/_astro/*` that exists | 200 | `public, max-age=31536000, immutable` | |
-| `/_astro/*` that does not exist | 404, the site's 404 page | `no-store` | never the immutable value |
+| `/_astro/*` that does not exist | 404, the site's 404 page | `no-store` | never a long-lived value |
 | any other missing path | 404, the site's 404 page | `no-store` | |
-| unhashed `ico gif jpeg jpg png svg woff woff2 webp avif webmanifest txt xml` | 200 | `public, max-age=604800` | `.webmanifest` as `application/manifest+json` |
+| unhashed `ico gif jpeg jpg png svg woff woff2 webp avif webmanifest txt xml` outside `/_astro/` | 200 | `public, max-age=604800` | `.webmanifest` as `application/manifest+json` |
 | `/intro-gate.js` and other unhashed JS or CSS | 200 | `no-cache` | revalidates with the HTML that loads it |
-| `/privacy/analytics-policy` | 200, `application/json` | `private, no-store` | `{"mode":"opt-out"}` for a US visitor, `{"mode":"opt-in"}` for any other or unknown country |
-| `https://ironafs.org/<path>?<query>` | 301 to `https://www.ironafs.org/<path>?<query>` | | `Strict-Transport-Security: max-age=31536000; includeSubDomains` |
+| `GET`/`HEAD /privacy/analytics-policy` | 200, `application/json` | `private, no-store` | `{"mode":"opt-out"}` for a US visitor; `{"mode":"opt-in"}` for any other or unknown country |
 
 ## Design
 
+### Two Workers, same build
+
+- **`ironafs-site`** serves production. **`ironafs-site-staging`** serves
+  `staging.ironafs.org` from the same build.
+- Both come from one wrangler configuration with a `staging` environment.
+  They differ only in name and route.
+- Staging runs under the same zone settings and rules as production, so
+  every Cloudflare behaviour below is measured there. It is also the gate
+  every routine deploy passes first (see "Deploying").
+- Staging carries `X-Robots-Tag: noindex`. A zone response-header rule
+  adds it, matched on `http.host eq "staging.ironafs.org"`, so it cannot
+  reach production. `check-live` asserts that it is present on staging and
+  absent on `www`.
+- `workers_dev` and preview URLs are off for both, so the site has no
+  `workers.dev` address.
+
+### Routes, not custom domains
+
+- Each Worker is reached by a Workers route (`www.ironafs.org/*`,
+  `staging.ironafs.org/*`) on a proxied DNS record.
+- The routes are in the wrangler configuration. They are applied only by
+  the Class R steps, with the maintainer's login, never by CI (see
+  "Deploying").
+- With a route, the `www` A record to the current origin stays in place.
+  This is what makes the switch and its rollback a single proxy toggle,
+  with no window where `www` has no record (see "Switching and rolling
+  back").
+
 ### Static files
 
-A wrangler configuration in the repository root deploys `dist/` as the
-Worker's static assets:
-
-- `assets.directory` is `./dist` and `assets.binding` is `ASSETS`;
+- `assets.directory` is `./dist` and `assets.binding` is `ASSETS`.
 - `assets.not_found_handling` is `404-page`, which serves `dist/404.html`
-  with status 404;
-- `assets.html_handling` is `auto-trailing-slash`, the default;
-- `assets.run_worker_first` is `["/privacy/analytics-policy"]`, so the
-  Worker runs for that one path and every other request is served as a
-  static asset without running any code;
-- `routes` holds `www.ironafs.org` with `custom_domain: true`;
-- `workers_dev` is `false`, so the site has no second public address.
-  Before the cutover, version preview URLs are used for checks
-  (open question 5);
-- `observability` is off: the Worker writes no logs;
+  with status 404.
+- `assets.html_handling` is `auto-trailing-slash`, the default.
+- `assets.run_worker_first` is `["/privacy/analytics-policy"]`. Only that
+  path runs code; every other request is served as a static asset and
+  costs no Worker request.
+- `observability` is off: the Worker writes no logs.
 - `compatibility_date` is pinned.
 
-### Headers come from one module
+A build test fails if `dist/` contains anything at
+`privacy/analytics-policy`, so the policy path is never shadowed by a
+static file.
 
-A `_headers` file sets the headers for static responses. Cloudflare does not
-apply `_headers` to responses the Worker writes itself. So the header set
-lives in one module, which three places use:
+### Headers: one module, three layers
 
-1. a build step that writes `dist/_headers` after `astro build`;
-2. the Worker, for the policy response;
-3. `tests/e2e/serve.mjs`, the browser tests' server, whose headers have
-   drifted from production (its HSTS and `Permissions-Policy` values differ
-   from the table above).
+**One module holds the header set:** the seven security headers, the
+cache values, and the policy's JSON headers. Four places use it:
 
-`dist/_headers` contains:
+1. the build step that writes `dist/_headers`;
+2. the Worker;
+3. the zone-rule specification in this document (the build test compares
+   them);
+4. `tests/e2e/serve.mjs`, whose headers have drifted from production
+   (different HSTS and `Permissions-Policy` values, no `X-Frame-Options`).
 
-- `/*`: the seven security headers, plus `Cache-Control: no-cache`;
-- `/_astro/*`: `! Cache-Control`, then `Cache-Control: public, max-age=31536000, immutable`;
-- one rule for each unhashed file in `dist/` with an extension in the
-  week-cache list: `! Cache-Control`, then `Cache-Control: public, max-age=604800`.
-  The build step lists them from `dist/` itself, so a new file cannot be
-  missed. Cloudflare allows 100 rules; the build fails past 90;
-- `/*.webmanifest` gets `Content-Type: application/manifest+json`, as a
-  per-file rule if splats with a suffix are not supported.
+**Layer 1: `dist/_headers`, for static responses that exist.** Rules
+cannot overlap on `Cache-Control`, so no result depends on Cloudflare's
+rule order or on the `!` detach:
+
+- `/*` sets the seven security headers and nothing else;
+- `/_astro/*` sets `Cache-Control` to A (below);
+- each unhashed HTML page directory and each unhashed JS or CSS file gets
+  `no-cache` through one literal rule per file;
+- each unhashed file outside `/_astro/` with a week-cache extension gets
+  `public, max-age=604800`, through one literal rule per file;
+- `/site.webmanifest` gets `Content-Type: application/manifest+json`
+  through a literal rule.
+
+The build step lists the files from `dist/` itself, excluding `dist/_astro/`.
+The build fails if:
+
+- any two rules can match the same path and both set `Cache-Control`;
+- a path under `/_astro/` gets a per-file rule;
+- a line passes 2,000 characters;
+- there are more than 90 rules.
+
+Today about 20 rules are needed; the 74 hashed files share the one splat.
+
+**Layer 2: zone response-header rules on the two hostnames, for what
+`_headers` cannot do.** They depend on the status code:
+
+- status 404: set `Cache-Control: no-store`;
+- status 404, 307 or 308: set the seven security headers.
+
+A set replaces a header rather than adding a second copy. These rules sit
+in the zone's configuration, so the build test cannot see them. They are
+written out in the PR that adds them, created by the owner, and checked by
+`check-live` on staging and on `www`.
+
+**Layer 3: the Worker,** for its own responses (below).
+
+**Value A and the 404 header rows depend on staging measurements M1 to
+M3.** Every outcome below is correct as written:
+
+| M1, M2: does a missing `/_astro/` file get the zone 404 rule's `no-store`, as one value? | M3: do the 404 and 307 responses carry the seven headers, by `_headers` or by the zone rule? | Result |
+|---|---|---|
+| yes | yes | A is `public, max-age=31536000, immutable`. The contract holds. |
+| no | yes | A is `no-cache`: hashed files revalidate with an ETag, and a 404 can never be cached past a deploy. The 404 row's `no-store` becomes `no-cache` (departure D6). |
+| either | no | The move stops before the switch. Without code on every request, the free plan cannot add the headers. The owner decides between staying on the current origin and Workers Paid, where `run_worker_first: true` lets the Worker add them to every response. |
 
 ### The analytics policy Worker
 
-About 20 lines of plain JavaScript, with no dependency:
+About 30 lines of plain JavaScript, with no dependency:
 
-- `GET` or `HEAD` on `/privacy/analytics-policy` answers
-  `{"mode":"opt-out"}` when `request.cf.country` is exactly `US`, and
-  `{"mode":"opt-in"}` for anything else, including a missing value, `XX`
-  and `T1`. The response is `application/json`, `Cache-Control: private,
-  no-store`, with the seven security headers, and sets no cookie;
-- any other method gets 405 with `Allow: GET, HEAD`;
-- it reads only `request.cf.country`, never a request header. A visitor
-  cannot choose their own answer, except by connecting from another
-  country;
-- it never logs, stores or returns the country;
-- every other request goes to `env.ASSETS.fetch(request)`. Only the policy
-  path reaches the Worker (`run_worker_first`), so this fall-through is
+- `GET` and `HEAD` on `/privacy/analytics-policy` answer status 200,
+  `application/json`, `Cache-Control: private, no-store`, and the seven
+  security headers. The body is `{"mode":"opt-out"}` when
+  `request.cf.country` is exactly `US`, and `{"mode":"opt-in"}` for
+  anything else: missing `cf`, missing or empty country, `XX`, `T1`, any
+  other code. `HEAD` gets the same status and headers with an empty body.
+- Any other method gets 405, with `Allow: GET, HEAD`, the seven security
+  headers, `Cache-Control: private, no-store`, and an empty body.
+- It reads only `request.cf.country`, never a request header, so a
+  `CF-IPCountry` or `X-Forwarded-For` header sent by the visitor changes
+  nothing. It never logs, stores or returns the country, and uses no Cache
+  API, so no response is stored at Cloudflare's edge and shared with
+  another visitor.
+- Any other request it receives goes to `env.ASSETS.fetch(request)`
+  unchanged. With `run_worker_first` limited to the policy path, this is
   only a guard.
 
-The site's script already treats anything other than `opt-out` as off,
-including a failed request, a redirect and a three-second timeout. On the
-free plan, Worker requests past 100,000 a day get 429, so analytics is off
-by default for the rest of that day. This is the safe direction. Static
-files are not counted.
+The site's script (`src/scripts/analytics-consent.ts`) treats everything
+other than a successful JSON `opt-out` as "off by default":
 
-### The apex redirect
+- a non-2xx status;
+- a redirect;
+- invalid JSON;
+- the three-second timeout.
 
-The owner adds a proxied DNS placeholder for `ironafs.org`, plus a
-Cloudflare Single Redirect rule: `ironafs.org/*` to
-`https://www.ironafs.org/${path}`, keeping the query string, status 301. The
-apex's `Strict-Transport-Security: max-age=31536000; includeSubDomains`
-comes from a response-header rule on the apex, or from the zone's HSTS
-setting (open question 3).
+So every failure fails toward analytics off. That includes the free plan's
+429 past 100,000 Worker requests a day, which Cloudflare generates without
+these headers (departure D5).
 
 ### Deploying
 
-- `wrangler` becomes an exact-pinned devDependency (MIT OR Apache-2.0). It
-  runs only in CI and on the maintainer's machine, and it is never
-  shipped. Per AGENTS.md "Dependencies", this needs the owner's decision
-  first.
-- A new workflow, `deploy.yml`, runs on `workflow_run` when CI succeeds on
-  `main`, for that exact commit. It builds and runs `wrangler deploy` in a
-  GitHub environment `production` whose required reviewer is the owner.
-  It has `permissions: contents: read`, actions pinned by SHA as in
-  `ci.yml`, and is triggered only by `main`.
-- Credentials: the environment holds a secret `CLOUDFLARE_API_TOKEN`,
-  scoped to Workers Scripts edit on the one account, and a variable
-  `CLOUDFLARE_ACCOUNT_ID`. The custom domain is attached once by hand, so
-  the CI token needs no zone permission.
-- After each deploy, `tools/check-live.mjs https://www.ironafs.org` asserts
-  the contract table (statuses, every header exactly once, no
-  `Set-Cookie`, the policy shape, a missing `/_astro/` file). It fails
-  the run if any check fails. `wrangler rollback` returns to the previous
-  version.
+- **Dependency.** `wrangler` is an exact-pinned devDependency (MIT OR
+  Apache-2.0, approved by the owner on 2026-12-14). It runs only in CI and
+  on the maintainer's machine.
+- **Trigger and gates.** `deploy.yml` runs on `workflow_run` for the
+  workflow named `ci`, type `completed`. Its first job continues only if
+  all of these hold:
+  - `workflow_run.conclusion == 'success'`;
+  - `workflow_run.event == 'push'`. `ci.yml` runs on `push` only for
+    `main`, and the check also refuses pull request runs, including fork
+    PRs with a branch named `main`;
+  - `workflow_run.head_repository.full_name == github.repository`;
+  - `workflow_run.head_branch == 'main'`.
 
-### Cutover and rollback
+  `permissions: contents: read`. Actions are pinned by SHA, as in
+  `ci.yml`.
+- **The exact commit.**
+  - Checkout uses `ref: ${{ github.event.workflow_run.head_sha }}`.
+  - Before building, the job compares that SHA with the current head of
+    `main` via the API. If `main` has moved on, it stops as stale, and
+    the newer commit's own run deploys instead.
+  - The SHA is shown in the job summary the owner approves.
+- **Serialized.** `concurrency: { group: deploy, cancel-in-progress: false }`
+  covers the whole workflow, so promotion, checks and rollback never
+  interleave. The stale check runs again inside the group, after any wait.
+- **Approval.** The production job runs in the GitHub environment
+  `production`. Deployments are limited to `main`, and the owner is the
+  required reviewer.
+- **Credentials.**
+  - The environment holds the secret `CLOUDFLARE_API_TOKEN`, scoped to
+    Workers Scripts edit on the one account, and the variable
+    `CLOUDFLARE_ACCOUNT_ID`.
+  - Only the two `wrangler` steps receive the token as an environment
+    variable. `npm ci` and the build run before them without it.
+  - CI deploys with `wrangler deploy --no-routes` (open question 2), so
+    it never changes a route.
+- **Order, with automatic rollback:**
+  1. Build, then `npm test`, at the exact SHA.
+  2. Deploy to `ironafs-site-staging`, then run `check-live` against
+     `https://staging.ironafs.org`. On failure, stop. Production is
+     untouched.
+  3. Record production's current version id, then deploy to
+     `ironafs-site`.
+  4. Run `check-live` against `https://www.ironafs.org`. On failure, run
+     `wrangler rollback` to the recorded version id, check again, and fail
+     the run.
 
-1. Deploy a version without the custom domain, then run `check-live.mjs`
-   against its preview URL. The policy path's country there is the
-   checker's own.
-2. The owner approves the cutover. The `www` A record is removed and the
-   custom domain is attached; Cloudflare creates its own record for it.
-   Then `check-live.mjs` runs against `https://www.ironafs.org`.
-3. The apex redirect goes in, and its row is checked.
-4. Rollback: detach the custom domain and restore the `www` A record to
-   the old origin. The old origin keeps serving for 30 days after the
-   cutover, then its site blocks are removed in its own change.
+### `check-live`
+
+`tools/check-live.mjs <base-url> [--staging]` asserts:
+
+- every row of the contract table, for `GET` and `HEAD`;
+- for each header, the raw number of occurrences, not only the value;
+- no `Set-Cookie`;
+- `X-Robots-Tag` present with `--staging` and absent without it;
+- a missing `/_astro/` file and a missing page;
+- the un-followed `/privacy` redirect;
+- `POST` to the policy path giving 405.
+
+For the policy body:
+- it accepts only `{"mode":"opt-out"}` or `{"mode":"opt-in"}`;
+- with `--expect-country US` it requires `opt-out`;
+- it sends `CF-IPCountry: DE` and `X-Forwarded-For` from a non-US address
+  and requires the same answer as without them.
+
+**In CI, where it is tested:**
+- `npm test` gains the Worker unit tests and a `check-live` test. That
+  test runs against `wrangler dev` with the real configuration and
+  `dist/`, so `_headers`, routing and the Worker are the real ones.
+- The rows that come from zone rules (M1 to M3) cannot exist locally.
+  `--local` skips exactly those rows and names them in its output. They
+  are checked on staging before every production deploy.
+- Each contract value is broken in turn in a fixture copy, and the test
+  shows `check-live` fails on each.
+- `tests/e2e/serve.mjs` stays the browser tests' server. It gains the
+  shared header module, and nothing else.
+
+### Switching and rolling back (Class R)
+
+**Rehearsal on staging, before any production step:**
+- the owner creates a proxied `staging` record (`AAAA 100::`) and the
+  zone rules;
+- `wrangler deploy --env staging` applies the staging route;
+- M1 to M5 are measured, and the contract with `check-live --staging`.
+
+Nothing in production changes until all of that passes.
+
+**The switch.** The record of the measurements goes to the owner for the
+R decision. Then:
+
+1. Lower the `www` A record's TTL to 60 seconds. Wait out the old TTL.
+2. Run `wrangler deploy` with the routes, which applies `www.ironafs.org/*`.
+   The record is still DNS only, so the route has no effect yet.
+3. Set the `www` record to proxied. Requests then reach the Worker.
+   Resolvers holding the old answer reach the current origin, which still
+   serves the same site. `www` never has no record.
+4. Run `check-live https://www.ironafs.org --expect-country US`.
+
+**Rollback.** Set the `www` record back to DNS only. Within the 60-second
+TTL, requests reach the current origin again. Then remove the route.
+
+**Keeping the old origin.** The current origin keeps serving `www` until
+the owner retires it, at least 30 days after the switch, in its own
+change. Until then, rollback needs nothing but the toggle.
 
 ## Departures from today
 
-- `/privacy` redirects with 307 instead of 308. Both are temporary-safe
-  for a GET, and only links without the slash see it.
-- `Server: cloudflare` replaces the `Web Server` mask.
-- Compression is Cloudflare's choice (Brotli or gzip), not Caddy's
+- **D1.** `/privacy` redirects with 307 instead of 308. Only links
+  without the slash see it.
+- **D2.** `Server: cloudflare` replaces the `Web Server` mask.
+- **D3.** Compression is Cloudflare's choice (Brotli or gzip), not
   `zstd gzip`.
-- The policy answers 405 to methods other than GET and HEAD. Today it
-  answers every method.
-- Hashed files from the previous deploy are not kept, as today: each
-  version serves only its own files. HTML is `no-cache`, so a page and its
-  chunks come from the same version.
+- **D4.** The policy answers 405 to methods other than `GET` and `HEAD`.
+  Today it answers every method.
+- **D5.** Past 100,000 policy requests in a day, the policy path gets
+  Cloudflare's 429 without the site's headers, until midnight UTC.
+  Analytics is then off by default for new visitors. `check-live`
+  reports a 429 as a failure, so it is noticed.
+- **D6.** This applies only if M1 or M2 says no: hashed files are
+  `no-cache` with ETag revalidation instead of immutable, and 404s are
+  `no-cache` instead of `no-store`.
+- **D7.** This is the same as today, recorded because a review asked:
+  - Each deploy serves only its own hashed files, as the current
+    origin's deploy does.
+  - A page loaded before a deploy that then requests a chunk that was
+    removed gets the 404 page for that chunk. That chunk fails; reloading
+    the page fixes it.
+  - Keeping old chunks would need a mechanism neither host has. It is
+    not part of this change.
 
 ## Privacy page
 
 The Hosting text says "The edge server uses your IP address to serve pages
-… The edge sets no cookie, and routine access logging is off." After the
-move, Cloudflare serves the pages and estimates the country. The text must
-name Cloudflare and say what the site itself does and does not do: the
-site sets no cookie and its Worker writes no logs. It must not promise
-anything about Cloudflare's own logs beyond Cloudflare's published terms.
-The owner approves the exact wording before the cutover, in the code PR.
+… The edge sets no cookie, and routine access logging is off."
+
+The new text must:
+- name Cloudflare as the host that serves the pages and estimates the
+  country from the IP address;
+- say that hosting responses set no cookie and the site's Worker writes no
+  logs;
+- leave the analytics cookie disclosure as it is;
+- promise nothing about Cloudflare's own processing beyond pointing to
+  Cloudflare's published privacy terms;
+- say that an unknown country means analytics is off by default, as it
+  does today.
+
+The owner approves the exact wording in the code PR, before the switch.
 
 ## Tests
 
-The failure this guards against is reproduced in a test before the code
-that prevents it:
+The failure each guards against is reproduced in a test before the code
+that prevents it.
 
-- **Worker unit tests** (`node --test`, calling its `fetch` with fake
-  requests and `env`):
-  - `US` gives `opt-out`; `GB`, `XX`, `T1`, an empty string and a missing
-    `cf` give `opt-in`;
-  - a spoofed `CF-IPCountry: US` header with `cf.country` `DE` still gives
-    `opt-in`;
-  - the response has exactly the contract headers and no `Set-Cookie`;
-  - `POST` gives 405;
-  - another path is handed to `ASSETS.fetch` unchanged.
-- **Build tests:**
-  - `dist/_headers` is generated from the module;
-  - every week-cache file in `dist/` has its rule;
-  - no rule line passes 2,000 characters;
-  - fewer than 90 rules;
-  - `/_astro/*` and the per-file rules detach `Cache-Control` before
-    setting it.
-- **`check-live.mjs`** runs against a preview before the cutover and after
-  every deploy. It is tested against `serve.mjs` in CI, and with each
-  contract value broken one at a time, to show it fails.
+**Worker unit tests** (`node --test`, in `npm test`), calling `fetch` with
+fake requests and `env`:
 
-## Open questions, each with its measurement
+- `US` gives `opt-out`;
+- `GB`, `XX`, `T1`, an empty string, missing `country` and missing `cf`
+  give `opt-in`;
+- `cf.country` `DE` with a `CF-IPCountry: US` header gives `opt-in`;
+- `HEAD` gives the `GET` headers and an empty body;
+- `POST` gives 405 with its headers;
+- every response has the exact header set and no `Set-Cookie`;
+- another path goes to `ASSETS.fetch` unchanged.
 
-1. Does `_headers` apply to the `404-page` response? Measure on the
-   preview: the security headers on a missing path.
-2. Does a missing `/_astro/*` file get the `/_astro/*` rule's immutable
-   `Cache-Control` on its 404? Measure on the preview. If it does, either
-   drop `immutable` and use `public, max-age=31536000` only, or make the
-   rule `no-cache` and accept revalidation. Either way, a cached 404 must
-   never outlive a deploy. The preview result decides, and is recorded in
-   the code PR.
-3. The apex HSTS header: is a response-header rule applied to a Single
-   Redirect response? Measure on the apex after step 3. If not, use the
-   zone HSTS setting, and measure that it does not add a second HSTS
-   header to `www`.
-4. Does attaching the custom domain fail while the `www` A record exists?
-   The docs say only that an existing CNAME blocks it. The cutover removes
-   the record first either way.
-5. Can a version preview URL be used while `workers_dev` is `false`?
-   Measure on the first upload. If not, enable `workers_dev` only until the
-   cutover, with `X-Robots-Tag: noindex` on it.
-6. Does Cloudflare send `XX` or `T1` in `request.cf.country`, or nothing?
-   The Worker answers `opt-in` for all of them, so this changes no code.
-   It is recorded for the privacy text only.
+**Build tests:**
+
+- `dist/_headers` is generated from the module;
+- no two rules set `Cache-Control` on the same path;
+- no `/_astro/` path has a per-file rule;
+- every unhashed file has exactly one cache rule;
+- no line passes 2,000 characters;
+- at most 90 rules;
+- nothing in `dist/` at `privacy/analytics-policy`;
+- the zone-rule values in this document equal the module's.
+
+**`check-live`:** as above, in `npm test` against `wrangler dev`, and on
+staging and `www` at every deploy.
+
+**Browser tests:** existing cover with no saved choice, GPC and a saved
+choice; the policy request is intercepted as today. New cases: the policy
+answers 429, the policy redirects, and the policy times out. In each, no
+third-party request is made before a grant.
+
+## Measurements on staging, each settling one question
+
+Each is recorded in the R decision's record, with the raw response
+headers.
+
+- **M1.** A missing path: status, body, `Cache-Control`, and the number of
+  occurrences of each security header.
+- **M2.** A missing `/_astro/` file: the same as M1. This decides value A
+  and D6.
+- **M3.** The un-followed `/privacy` redirect and both 404s: the seven
+  headers, each exactly once. This decides whether the move continues.
+- **M4.** For every row of the contract table, the raw `Cache-Control`
+  occurrences: the literal rules and the splat produce exactly one value
+  each.
+- **M5.** The policy path from a US address gives `opt-out`. Unit tests
+  and `check-live`'s spoofed-header requests cover non-US behaviour. Only
+  a real non-US address can confirm the classification, and no such
+  vantage point is available. This limit is recorded, not assumed away.
+
+## Open questions, each with how it is settled
+
+1. **Can `wrangler deploy` with `--env staging` and the routes run under
+   the maintainer's login,** which has `workers_routes` write and zone
+   read? Settled by the rehearsal's first step. If not, the owner adds
+   the routes in the dashboard.
+2. **Does the pinned wrangler support `--no-routes`, and does a deploy
+   with it leave routes alone?** Settled on staging: deploy with the flag
+   and check the route list before and after. If not, CI keeps a
+   route-free configuration of its own, and the build test checks it is
+   otherwise identical.
+3. **Does the CI token scope above suffice for `wrangler deploy
+   --no-routes`?** Settled on staging, with a token of exactly that
+   scope, before the token is stored in GitHub.
