@@ -325,21 +325,17 @@ These steps happen once, after Part A lands:
    `STAGING_DEPLOY` stays `off`.
 2. The maintainer runs `wrangler deploy` once, from the commit on `main`,
    to apply the staging route. Open questions 1 to 3 are settled.
-3. M1 to M8 are measured, and the full contract with
+3. M1 to M8 are measured, following the rehearsal runbook (#12), which
+   is written and reviewed before it is run, and the full contract with
    `check-live --staging`.
    - Every measurement records the staged commit SHA and the Worker
      version id it was taken against.
    - M6 deploys its own versions by hand and ends by redeploying the
      commit on `main`.
 4. The analytics exclusion is checked in a fresh, disposable browser
-   profile, so no production cookie is touched:
-   - **Positive control:** allow analytics on `www.ironafs.org` and load
-     a page. Confirm the visit appears in the property's real-time view,
-     which shows the reporting delay.
-   - **The check:** in the same profile, allow analytics on staging and
-     load a page. After at least twice the control's delay, confirm the
-     staging visit is not reported.
-   - Then discard the profile.
+   profile. The check must show both that staging sent an event and that
+   the property did not report it. The procedure is in the rehearsal
+   runbook (#12).
 5. The owner stores the token in the `staging` environment and sets
    `STAGING_DEPLOY` to `on`. The next push to `main` must deploy and pass
    `check-live --staging`.
@@ -488,50 +484,25 @@ the owner's R decision.
   required").
 - **M4.** For every row of the contract table, the raw occurrences of
   `Cache-Control`: exactly one value each.
-- **M5.** The policy path from a US address gives `opt-out`.
-  - **The property that matters:** no cache between the visitor and the
-    Worker can store one answer and hand it to another request.
-  - **Shown by a canary, during the rehearsal with `STAGING_DEPLOY` off:**
-    1. Request the policy path twice from the US address, and record the
-       answers and the `cf-cache-status` and `Age` headers.
-    2. Deploy, by hand, a rehearsal-only build whose Worker inverts the
-       mapping (`US` gives `opt-in`). It is never committed to `main`.
-    3. Request twice again: both answers must be the inverted ones
-       immediately. A cached answer would still show the first build's.
-    4. Redeploy the commit on `main` and request again: the answer must
-       be `opt-out`.
-
-    No response in the canary may carry `cf-cache-status: HIT` or an `Age`
-    header.
-  - The zone's Cache Rules list is recorded. The policy bypass rule is
-    the only rule that matches the path. If the canary shows Worker
-    responses are never cached, the rule is defence in depth. If they can
-    be, it is what the canary proved effective.
-  - Unit tests and `check-live`'s spoofed-header requests cover non-US
-    behaviour. Only a real non-US address can confirm the classification,
-    and none is available, so Part B carries a non-US check.
+- **M5.** The policy path from a US address gives `opt-out`. No cache
+  between the visitor and the Worker can store one answer and hand it to
+  another request: the policy bypass rule must be shown to run, and no
+  response may carry `cf-cache-status: HIT` or an `Age` header. The
+  consent mapping is never altered on staging. Unit tests and
+  `check-live`'s spoofed-header requests cover non-US behaviour, and Part B
+  carries a check from a real non-US address. The procedure is in the
+  rehearsal runbook (#12).
 - **M6.** Deploy a staging version without some file X under `/_astro/`
   and at the root. Request each (404), deploy a version with X, then
   request each again: both 200 with X's bytes, without changing the URL.
-- **M7.** Missing paths must cost no Worker request.
-  - **Procedure.** With `STAGING_DEPLOY` off and no other traffic, send:
-    - 50 `GET` and 50 `HEAD` for missing page paths, sent with a real
-      browser navigation's request headers (`Accept: text/html,...`,
-      `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`,
-      `Sec-Fetch-Site: none`, `Upgrade-Insecure-Requests: 1`), plus 10
-      real navigations from Playwright;
-    - 50 `GET` and 50 `HEAD` for missing `/_astro/` and root asset paths;
-    - as a positive control, 10 `GET` to the policy path.
-
-    Wait until the dashboard shows the 10 control requests, at least 15
-    minutes.
-  - **Pass.** The Worker's request count rose by the 10 control requests
-    and nothing else.
-  - **If misses are counted.** Anyone could spend the shared daily budget
-    on 404s and force policy 429s. The move stops before Part B, and the
-    owner decides between Workers Paid and staying on the current origin.
-    The sentence under "Static files" that misses cost no Worker request
-    holds only once M7 passes.
+- **M7.** Missing paths, for both browser navigations and asset requests,
+  `GET` and `HEAD`, must cost no Worker request. Explicit policy requests
+  are the positive control, and no probe may itself call the policy
+  endpoint. If misses are counted, anyone could spend the shared daily
+  budget on 404s and force policy 429s. The move then stops before
+  Part B, and the owner decides between Workers Paid and staying on the
+  current origin. The sentence under "Static files" holds only once M7
+  passes. The procedure is in the rehearsal runbook (#12).
 - **M8.** `GET /_headers` and `GET /wrangler.jsonc`: 404 with the 404
   page.
 
