@@ -3,26 +3,42 @@
 
 # Hosting on Cloudflare: design
 
-## Classes
+## Classes and parts
 
-- **Class S.** The code and pipeline: the response headers and the CSP,
-  the build and deploy pipeline, and the regional analytics check. This
-  design is reviewed before any code.
-- **Class R.** Switching `www.ironafs.org` to Cloudflare, and any later
-  DNS change for the domain. AI.md lists "the domain and its DNS" as R, so
-  the switch is the owner's own decision. It is made after the S work has
-  landed and staging has passed, with the record of every measurement
-  below in front of the owner.
+The move is split into two parts.
+
+**Part A, this design (Class S).** It covers:
+- the code: the Worker, the header module and build step, the wrangler
+  configuration and `check-live`;
+- the staging Worker and hostname;
+- a CI workflow that deploys only to staging.
+
+Landing Part A changes nothing visitors see: `www.ironafs.org` keeps being
+served by the current origin.
+
+**Part B, a later design (Class R).** It covers:
+- the production Worker's first activation;
+- the switch of `www.ironafs.org`;
+- routine production deploys;
+- rollback and failback;
+- retiring the current origin.
+
+AI.md lists "the domain and its DNS" as R, so Part B is the owner's
+decision. Part B is written after Part A has landed and staging has passed
+M1 to M8 below, because its mechanisms depend on those measurements. The
+requirements it must meet are listed under "Part B: requirements carried
+forward".
 
 ## Goal
 
-Serve `www.ironafs.org` from Cloudflare Workers static assets instead of
-the current origin server. Visitors get the same responses as today, apart
-from the listed departures. CI deploys after the owner approves.
+Make the site servable from Cloudflare Workers static assets with the same
+responses visitors get today, apart from the listed departures. Prove it
+on a staging hostname under the same zone rules production will use.
 
-**Out of scope:** the apex `ironafs.org` and the `.net` names keep their
-current DNS-only records and their redirect from the current origin. Moving
-them is a later change of its own.
+**Out of scope for both parts:** the apex `ironafs.org` and the `.net`
+names. They keep their current DNS-only records and their redirect from the
+current origin. Moving them is a later change of its own. Until it lands,
+the current origin cannot be retired.
 
 ## The contract: what visitors get today
 
@@ -70,12 +86,12 @@ as for `GET`, with an empty body.
 - Both come from one wrangler configuration with a `staging` environment.
   They differ only in name and route.
 - Staging runs under the same zone settings and rules as production, so
-  every Cloudflare behaviour below is measured there. It is also the gate
-  every routine deploy passes first (see "Deploying").
+  every Cloudflare behaviour below is measured there. Part B will make it
+  the gate every production deploy passes first.
 - Staging carries `X-Robots-Tag: noindex`. A zone response-header rule
   adds it, matched on `http.host eq "staging.ironafs.org"`, so it cannot
-  reach production. `check-live` asserts that it is present on staging and
-  absent on `www`.
+  reach production. `check-live --staging` asserts that it is present.
+  Without `--staging`, `check-live` asserts that it is absent.
 - `workers_dev` and preview URLs are off for both, so the site has no
   `workers.dev` address.
 
@@ -84,12 +100,12 @@ as for `GET`, with an empty body.
 - Each Worker is reached by a Workers route (`www.ironafs.org/*`,
   `staging.ironafs.org/*`) on a proxied DNS record.
 - The routes are in the wrangler configuration. They are applied only by
-  the Class R steps, with the maintainer's login, never by CI (see
-  "Deploying").
-- With a route, the `www` A record to the current origin stays in place.
-  This is what makes the switch and its rollback a single proxy toggle,
-  with no window where `www` has no record (see "Switching and rolling
-  back").
+  hand, with the maintainer's login: the staging route in the rehearsal,
+  and the `www` route in Part B. CI never applies them (see "Deploying to
+  staging").
+- With a route, the `www` A record to the current origin can stay in place
+  when Part B proxies it. This is why routes are chosen. Part B designs
+  and rehearses the switch itself.
 
 ### Static files
 
@@ -142,27 +158,38 @@ The build fails if:
 
 Today about 20 rules are needed; the 74 hashed files share the one splat.
 
-**Layer 2: zone response-header rules on the two hostnames, for what
-`_headers` cannot do.** They depend on the status code:
+**Layer 2: zone rules on the two hostnames, for what `_headers` cannot
+do.** Response-header rules keyed on the status code:
 
 - status 404: set `Cache-Control: no-store`;
+- status 307 or 308: set `Cache-Control: no-cache`;
 - status 404, 307 or 308: set the seven security headers.
 
-A set replaces a header rather than adding a second copy. These rules sit
-in the zone's configuration, so the build test cannot see them. They are
-written out in the PR that adds them, created by the owner, and checked by
-`check-live` on staging and on `www`.
+A set replaces a header rather than adding a second copy. Every
+routing-generated response therefore has its cache value and headers from
+these rules, whatever path it was for. A Cache Rule makes
+`/privacy/analytics-policy` bypass cache on both hostnames.
+
+These rules sit in the zone's configuration, so the build test cannot see
+them. They are written out in the PR that adds them, created by the owner,
+and checked by `check-live` on staging.
 
 **Layer 3: the Worker,** for its own responses (below).
 
-**Value A and the 404 header rows depend on staging measurements M1 to
-M3.** Every outcome below is correct as written:
+**The zone rules are required, not a fallback.** The staging measurements
+(below) must show all of these:
 
-| M1, M2: does a missing `/_astro/` file get the zone 404 rule's `no-store`, as one value? | M3: do the 404 and 307 responses carry the seven headers, by `_headers` or by the zone rule? | Result |
-|---|---|---|
-| yes | yes | A is `public, max-age=31536000, immutable`. The contract holds. |
-| no | yes | A is `no-cache`: hashed files revalidate with an ETag, and a 404 can never be cached past a deploy. The 404 row's `no-store` becomes `no-cache` (departure D6). |
-| either | no | The move stops before the switch. Without code on every request, the free plan cannot add the headers. The owner decides between staying on the current origin and Workers Paid, where `run_worker_first: true` lets the Worker add them to every response. |
+- the status-keyed rules apply to the static-assets 404 and 307 responses;
+- each header comes out exactly once;
+- a missing `/_astro/` file gets `no-store`, not the splat's immutable
+  value.
+
+If they do, value A is `public, max-age=31536000, immutable` and the
+contract holds. If any of them fails, the move stops before Part B: on the
+free plan, nothing else can set these headers without running code on
+every request. The owner then decides between staying on the current
+origin and Workers Paid, where `run_worker_first: true` lets the Worker set
+them on every response.
 
 ### The analytics policy Worker
 
@@ -197,53 +224,52 @@ So every failure fails toward analytics off. That includes the free plan's
 429 past 100,000 Worker requests a day, which Cloudflare generates without
 these headers (departure D5).
 
-### Deploying
+### Deploying to staging
 
 - **Dependency.** `wrangler` is an exact-pinned devDependency (MIT OR
   Apache-2.0, approved by the owner on 2026-12-14). It runs only in CI and
   on the maintainer's machine.
-- **Trigger and gates.** `deploy.yml` runs on `workflow_run` for the
-  workflow named `ci`, type `completed`. Its first job continues only if
-  all of these hold:
+- **The configuration file** is `wrangler.jsonc`. It carries an SPDX
+  header in a comment and a `REUSE.toml` entry, like the other root
+  configuration files.
+- **Trigger and gates.** `deploy-staging.yml` runs on `workflow_run` for
+  the workflow named `ci`, type `completed`. Its job continues only if all
+  of these hold:
   - `workflow_run.conclusion == 'success'`;
-  - `workflow_run.event == 'push'`. `ci.yml` runs on `push` only for
-    `main`, and the check also refuses pull request runs, including fork
-    PRs with a branch named `main`;
+  - `workflow_run.event == 'push'`;
   - `workflow_run.head_repository.full_name == github.repository`;
   - `workflow_run.head_branch == 'main'`.
 
-  `permissions: contents: read`. Actions are pinned by SHA, as in
-  `ci.yml`.
-- **The exact commit.**
-  - Checkout uses `ref: ${{ github.event.workflow_run.head_sha }}`.
-  - Before building, the job compares that SHA with the current head of
-    `main` via the API. If `main` has moved on, it stops as stale, and
-    the newer commit's own run deploys instead.
-  - The SHA is shown in the job summary the owner approves.
-- **Serialized.** `concurrency: { group: deploy, cancel-in-progress: false }`
-  covers the whole workflow, so promotion, checks and rollback never
-  interleave. The stale check runs again inside the group, after any wait.
-- **Approval.** The production job runs in the GitHub environment
-  `production`. Deployments are limited to `main`, and the owner is the
-  required reviewer.
+  A pull request run, including a fork PR from a branch named `main`, never
+  passes. The job has `permissions: contents: read`, and its actions are
+  pinned by SHA, as in `ci.yml`.
+- **The exact commit.** Checkout uses
+  `ref: ${{ github.event.workflow_run.head_sha }}`, and the job summary
+  shows the SHA.
+- **Serialized.** A `concurrency` group keyed on the workflow serializes
+  staging deploys. GitHub may replace a pending run in the group, so a
+  staging deploy is for the latest commit, never a release record. The
+  production procedure is Part B's.
 - **Credentials.**
-  - The environment holds the secret `CLOUDFLARE_API_TOKEN`, scoped to
-    Workers Scripts edit on the one account, and the variable
-    `CLOUDFLARE_ACCOUNT_ID`.
-  - Only the two `wrangler` steps receive the token as an environment
-    variable. `npm ci` and the build run before them without it.
-  - CI deploys with `wrangler deploy --no-routes` (open question 2), so
-    it never changes a route.
-- **Order, with automatic rollback:**
-  1. Build, then `npm test`, at the exact SHA.
-  2. Deploy to `ironafs-site-staging`, then run `check-live` against
-     `https://staging.ironafs.org`. On failure, stop. Production is
-     untouched.
-  3. Record production's current version id, then deploy to
-     `ironafs-site`.
-  4. Run `check-live` against `https://www.ironafs.org`. On failure, run
-     `wrangler rollback` to the recorded version id, check again, and fail
-     the run.
+  - The GitHub environment `staging`, limited to `main`, holds the secret
+    `CLOUDFLARE_API_TOKEN`, scoped to Workers Scripts edit on the one
+    account, and the variable `CLOUDFLARE_ACCOUNT_ID`.
+  - Only the `wrangler` step receives the token. `npm ci` and the build
+    run without it.
+- **Steps.**
+  1. Build and `npm test` at the exact SHA.
+  2. `wrangler deploy --env staging --no-routes` (open question 2).
+  3. `check-live https://staging.ironafs.org --staging`.
+- **What a failure does.** It marks the run red. Staging is not public
+  traffic, so a failed staging version stays until the next run or a
+  manual `wrangler rollback --env staging`.
+- **CI never touches production.** It has no production deploy, and no
+  token or configuration that could reach the production Worker or its
+  route.
+- **Staging visits stay out of the production analytics stream.** Before
+  staging is announced anywhere, the owner adds a hostname filter that
+  excludes `staging.ironafs.org` to the analytics property. Staging is
+  linked from nowhere and is `noindex`.
 
 ### `check-live`
 
@@ -269,39 +295,58 @@ For the policy body:
   `dist/`, so `_headers`, routing and the Worker are the real ones.
 - The rows that come from zone rules (M1 to M3) cannot exist locally.
   `--local` skips exactly those rows and names them in its output. They
-  are checked on staging before every production deploy.
+  are checked on staging at every staging deploy.
 - Each contract value is broken in turn in a fixture copy, and the test
   shows `check-live` fails on each.
 - `tests/e2e/serve.mjs` stays the browser tests' server. It gains the
   shared header module, and nothing else.
 
-### Switching and rolling back (Class R)
+### Staging rehearsal
 
-**Rehearsal on staging, before any production step:**
-- the owner creates a proxied `staging` record (`AAAA 100::`) and the
-  zone rules;
-- `wrangler deploy --env staging` applies the staging route;
-- M1 to M5 are measured, and the contract with `check-live --staging`.
+These steps happen once, after Part A lands:
+1. The owner creates a proxied `staging` record (`AAAA 100::`), the zone
+   rules for `staging.ironafs.org`, and the analytics hostname filter.
+2. The maintainer runs `wrangler deploy --env staging` once to apply the
+   staging route.
+3. M1 to M8 are measured, and the full contract with
+   `check-live --staging`.
 
-Nothing in production changes until all of that passes.
+Nothing for `www` changes in Part A.
 
-**The switch.** The record of the measurements goes to the owner for the
-R decision. Then:
+### Part B: requirements carried forward
 
-1. Lower the `www` A record's TTL to 60 seconds. Wait out the old TTL.
-2. Run `wrangler deploy` with the routes, which applies `www.ironafs.org/*`.
-   The record is still DNS only, so the route has no effect yet.
-3. Set the `www` record to proxied. Requests then reach the Worker.
-   Resolvers holding the old answer reach the current origin, which still
-   serves the same site. `www` never has no record.
-4. Run `check-live https://www.ironafs.org --expect-country US`.
+Part B is designed after the measurements. It must meet each of these,
+which the reviews of this design raised:
 
-**Rollback.** Set the `www` record back to DNS only. Within the 60-second
-TTL, requests reach the current origin again. Then remove the route.
-
-**Keeping the old origin.** The current origin keeps serving `www` until
-the owner retires it, at least 30 days after the switch, in its own
-change. Until then, rollback needs nothing but the toggle.
+- **First activation.** The first production release has no previous
+  Worker version. Production activation is an explicit Class R gate. It
+  activates the exact candidate that passed staging, checks `www` only
+  after routing is active, and uses the current origin as the first
+  release's rollback.
+- **Candidates.** Eligibility is checked before a candidate enters
+  production concurrency. The newest eligible candidate is never
+  displaced by an ineligible or stale run. The SHA is checked again just
+  before promotion.
+- **Credentials.** Every authenticated production step has the
+  credentials it needs, and each is rehearsed with the exact token scope:
+  - version lookup;
+  - deploy;
+  - rollback;
+  - verification.
+- **Quota.** A quota 429 on the policy path is reported as its own
+  operational result. It never triggers a version rollback that cannot
+  fix it.
+- **Failback.** For clients holding proxied answers, failback is
+  rehearsed and its recovery window measured. Proxied answers are not
+  bounded by the DNS-only record's TTL. Both paths stay usable through
+  that window.
+- **Route preservation.** Existing routes are confirmed to survive
+  routine deploys with the chosen command and token.
+- **Zone rules first.** The `www` zone rules exist and have been checked
+  before the `www` record is proxied.
+- **Retiring the origin.** The current origin is retired only after the
+  apex and `.net` names have moved off it, and with a tested recovery path
+  for a routing or zone failure.
 
 ## Departures from today
 
@@ -312,14 +357,12 @@ change. Until then, rollback needs nothing but the toggle.
   `zstd gzip`.
 - **D4.** The policy answers 405 to methods other than `GET` and `HEAD`.
   Today it answers every method.
-- **D5.** Past 100,000 policy requests in a day, the policy path gets
-  Cloudflare's 429 without the site's headers, until midnight UTC.
-  Analytics is then off by default for new visitors. `check-live`
-  reports a 429 as a failure, so it is noticed.
-- **D6.** This applies only if M1 or M2 says no: hashed files are
-  `no-cache` with ETag revalidation instead of immutable, and 404s are
-  `no-cache` instead of `no-store`.
-- **D7.** This is the same as today, recorded because a review asked:
+- **D5.** Past 100,000 Worker requests in a day, the policy path gets
+  Cloudflare's 429 without the site's headers, until midnight UTC. The
+  budget is per account and shared with staging. Analytics is then off by
+  default for new visitors. `check-live` reports a 429 as its own result,
+  distinct from a contract failure (see Part B).
+- **D6.** This is the same as today, recorded because a review asked:
   - Each deploy serves only its own hashed files, as the current
     origin's deploy does.
   - A page loaded before a deploy that then requests a chunk that was
@@ -375,7 +418,7 @@ fake requests and `env`:
 - the zone-rule values in this document equal the module's.
 
 **`check-live`:** as above, in `npm test` against `wrangler dev`, and on
-staging and `www` at every deploy.
+staging at every staging deploy.
 
 **Browser tests:** existing cover with no saved choice, GPC and a saved
 choice; the policy request is intercepted as today. New cases: the policy
@@ -384,34 +427,47 @@ third-party request is made before a grant.
 
 ## Measurements on staging, each settling one question
 
-Each is recorded in the R decision's record, with the raw response
-headers.
+Each is recorded with the raw response headers, for Part B's design and
+the owner's R decision.
 
-- **M1.** A missing path: status, body, `Cache-Control`, and the number of
-  occurrences of each security header.
-- **M2.** A missing `/_astro/` file: the same as M1. This decides value A
-  and D6.
-- **M3.** The un-followed `/privacy` redirect and both 404s: the seven
-  headers, each exactly once. This decides whether the move continues.
-- **M4.** For every row of the contract table, the raw `Cache-Control`
-  occurrences: the literal rules and the splat produce exactly one value
-  each.
-- **M5.** The policy path from a US address gives `opt-out`. Unit tests
-  and `check-live`'s spoofed-header requests cover non-US behaviour. Only
-  a real non-US address can confirm the classification, and no such
-  vantage point is available. This limit is recorded, not assumed away.
+- **M1.** A missing path: status, body, and the occurrences of
+  `Cache-Control` (`no-store`, once) and of each security header (once).
+- **M2.** A missing `/_astro/` file: the same as M1. It must show
+  `no-store`, never the immutable value.
+- **M3.** The un-followed `/privacy` redirect: status, `Cache-Control`
+  (`no-cache`, once) and each security header (once).
+
+  M1 to M3 decide whether the move continues (see "The zone rules are
+  required").
+- **M4.** For every row of the contract table, the raw occurrences of
+  `Cache-Control`: exactly one value each.
+- **M5.** The policy path from a US address gives `opt-out`, and its
+  response shows the cache bypass (no `cf-cache-status: HIT`, also on a
+  repeat request). Unit tests and `check-live`'s spoofed-header requests
+  cover non-US behaviour. Only a real non-US address can confirm the
+  classification, and none is available. This limit is recorded, not
+  assumed away.
+- **M6.** Deploy a staging version without some file X under `/_astro/`
+  and at the root. Request each (404), deploy a version with X, then
+  request each again: both 200 with X's bytes, without changing the URL.
+- **M7.** Twenty requests for missing paths: the staging Worker's request
+  count in the dashboard does not rise. A missing path costs no Worker
+  request.
+- **M8.** `GET /_headers` and `GET /wrangler.jsonc`: 404 with the 404
+  page.
 
 ## Open questions, each with how it is settled
 
 1. **Can `wrangler deploy` with `--env staging` and the routes run under
    the maintainer's login,** which has `workers_routes` write and zone
-   read? Settled by the rehearsal's first step. If not, the owner adds
+   read? Settled by the rehearsal's second step. If not, the owner adds
    the routes in the dashboard.
 2. **Does the pinned wrangler support `--no-routes`, and does a deploy
    with it leave routes alone?** Settled on staging: deploy with the flag
    and check the route list before and after. If not, CI keeps a
-   route-free configuration of its own, and the build test checks it is
-   otherwise identical.
+   route-free configuration of its own. The build test checks it is
+   otherwise identical, and the same before-and-after route check is run
+   with it on staging.
 3. **Does the CI token scope above suffice for `wrangler deploy
    --no-routes`?** Settled on staging, with a token of exactly that
    scope, before the token is stored in GitHub.
