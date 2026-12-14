@@ -331,11 +331,15 @@ These steps happen once, after Part A lands:
      version id it was taken against.
    - M6 deploys its own versions by hand and ends by redeploying the
      commit on `main`.
-4. The analytics exclusion is checked:
-   - allow analytics on staging, then load a page;
-   - confirm in the property's real-time view that the visit is not
-     reported;
-   - decline again.
+4. The analytics exclusion is checked in a fresh, disposable browser
+   profile, so no production cookie is touched:
+   - **Positive control:** allow analytics on `www.ironafs.org` and load
+     a page. Confirm the visit appears in the property's real-time view,
+     which shows the reporting delay.
+   - **The check:** in the same profile, allow analytics on staging and
+     load a page. After at least twice the control's delay, confirm the
+     staging visit is not reported.
+   - Then discard the profile.
 5. The owner stores the token in the `staging` environment and sets
    `STAGING_DEPLOY` to `on`. The next push to `main` must deploy and pass
    `check-live --staging`.
@@ -361,10 +365,12 @@ which the reviews of this design raised:
   review, that it can and why. Cloudflare cannot scope Workers Scripts
   edit to one Worker. The options are a separate Cloudflare account for
   staging, or another mechanism Part B names and rehearses.
-- **Known-good version.** Before each promotion, the active production
-  version id is recorded as known-good. Each promotion is checked with
-  `check-live` on `www`. If the release regressed, that version is
-  restored and checked again.
+- **Known-good version.** The known-good version is the last production
+  version that passed `check-live` on `www`, recorded when it passed. It
+  is never simply "whatever was active", because an interrupted deploy
+  can leave an unchecked version active. Each promotion is checked with
+  `check-live` on `www`. If the release regressed, the recorded
+  known-good version is restored and checked again.
 - **Non-US check.** Before activation, the owner checks the policy answer
   from a non-US address (for example a VPN exit), and the result is
   recorded.
@@ -483,20 +489,37 @@ the owner's R decision.
 - **M4.** For every row of the contract table, the raw occurrences of
   `Cache-Control`: exactly one value each.
 - **M5.** The policy path from a US address gives `opt-out`.
-  - The bypass rule is shown to win: two consecutive requests both carry
-    `cf-cache-status: BYPASS` or `DYNAMIC`, and neither carries `HIT`.
-  - The zone's Cache Rules list is recorded, showing the bypass rule is
-    the only one that matches the path. Unit tests and `check-live`'s spoofed-header requests
-  cover non-US behaviour. Only a real non-US address can confirm the
-  classification, and none is available. This limit is recorded, not
-  assumed away.
+  - **The property that matters:** no cache between the visitor and the
+    Worker can store one answer and hand it to another request.
+  - **Shown by a canary, during the rehearsal with `STAGING_DEPLOY` off:**
+    1. Request the policy path twice from the US address, and record the
+       answers and the `cf-cache-status` and `Age` headers.
+    2. Deploy, by hand, a rehearsal-only build whose Worker inverts the
+       mapping (`US` gives `opt-in`). It is never committed to `main`.
+    3. Request twice again: both answers must be the inverted ones
+       immediately. A cached answer would still show the first build's.
+    4. Redeploy the commit on `main` and request again: the answer must
+       be `opt-out`.
+
+    No response in the canary may carry `cf-cache-status: HIT` or an `Age`
+    header.
+  - The zone's Cache Rules list is recorded. The policy bypass rule is
+    the only rule that matches the path. If the canary shows Worker
+    responses are never cached, the rule is defence in depth. If they can
+    be, it is what the canary proved effective.
+  - Unit tests and `check-live`'s spoofed-header requests cover non-US
+    behaviour. Only a real non-US address can confirm the classification,
+    and none is available, so Part B carries a non-US check.
 - **M6.** Deploy a staging version without some file X under `/_astro/`
   and at the root. Request each (404), deploy a version with X, then
   request each again: both 200 with X's bytes, without changing the URL.
 - **M7.** Missing paths must cost no Worker request.
   - **Procedure.** With `STAGING_DEPLOY` off and no other traffic, send:
-    - 50 `GET` and 50 `HEAD` for missing page paths (with
-      `Accept: text/html`);
+    - 50 `GET` and 50 `HEAD` for missing page paths, sent with a real
+      browser navigation's request headers (`Accept: text/html,...`,
+      `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`,
+      `Sec-Fetch-Site: none`, `Upgrade-Insecure-Requests: 1`), plus 10
+      real navigations from Playwright;
     - 50 `GET` and 50 `HEAD` for missing `/_astro/` and root asset paths;
     - as a positive control, 10 `GET` to the policy path.
 
