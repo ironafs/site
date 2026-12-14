@@ -81,10 +81,12 @@ as for `GET`, with an empty body.
 
 ### Two Workers, same build
 
-- **`ironafs-site`** serves production. **`ironafs-site-staging`** serves
-  `staging.ironafs.org` from the same build.
-- Both come from one wrangler configuration with a `staging` environment.
-  They differ only in name and route.
+- **`ironafs-site-staging`** serves `staging.ironafs.org`. It is the only
+  Worker Part A defines: `wrangler.jsonc` names it and its route, and
+  nothing else.
+- **`ironafs-site`**, the production Worker, is added to the configuration
+  by Part B, from the same build. Until then, no configuration in the
+  repository names it.
 - Staging runs under the same zone settings and rules as production, so
   every Cloudflare behaviour below is measured there. Part B will make it
   the gate every production deploy passes first.
@@ -115,7 +117,7 @@ as for `GET`, with an empty body.
 - `assets.html_handling` is `auto-trailing-slash`, the default.
 - `assets.run_worker_first` is `["/privacy/analytics-policy"]`. Only that
   path runs code; every other request is served as a static asset and
-  costs no Worker request.
+  costs no Worker request, once M7 has confirmed it.
 - `observability` is off: the Worker writes no logs.
 - `compatibility_date` is pinned.
 
@@ -246,10 +248,20 @@ these headers (departure D5).
 - **The exact commit.** Checkout uses
   `ref: ${{ github.event.workflow_run.head_sha }}`, and the job summary
   shows the SHA.
-- **Serialized.** A `concurrency` group keyed on the workflow serializes
-  staging deploys. GitHub may replace a pending run in the group, so a
-  staging deploy is for the latest commit, never a release record. The
-  production procedure is Part B's.
+- **Serialized and fresh.**
+  - A `concurrency` group keyed on the workflow serializes staging
+    deploys.
+  - Immediately before the upload, inside the group, the job compares its
+    SHA with the current head of `main` through the API. If `main` has
+    moved on, it stops as stale. An older passing commit therefore never
+    replaces a newer staging deployment.
+  - A staging deploy is for the latest commit, never a release record.
+    The production procedure is Part B's.
+- **Ready gate.** The job also requires the repository variable
+  `STAGING_DEPLOY` to equal `on`. The owner sets it after the rehearsal has
+  verified the route, the zone rules and the token. While M6 and M7 run,
+  it is `off`, so no CI upload changes the version under measurement.
+  Until it is set, merging Part A deploys nothing.
 - **Credentials.**
   - The GitHub environment `staging`, limited to `main`, holds the secret
     `CLOUDFLARE_API_TOKEN`, scoped to Workers Scripts edit on the one
@@ -258,14 +270,18 @@ these headers (departure D5).
     run without it.
 - **Steps.**
   1. Build and `npm test` at the exact SHA.
-  2. `wrangler deploy --env staging --no-routes` (open question 2).
+  2. `wrangler deploy --no-routes` (open question 2).
   3. `check-live https://staging.ironafs.org --staging`.
 - **What a failure does.** It marks the run red. Staging is not public
   traffic, so a failed staging version stays until the next run or a
-  manual `wrangler rollback --env staging`.
-- **CI never touches production.** It has no production deploy, and no
-  token or configuration that could reach the production Worker or its
-  route.
+  manual `wrangler rollback`.
+- **What confines CI.** CI has no production deploy step, and in Part A
+  no configuration names a production Worker. The token is not a
+  boundary: Cloudflare scopes Workers Scripts edit to the whole account,
+  so once a production Worker exists, the staging token could edit it.
+  What confines CI to staging is the workflow's own steps, changed only by
+  owner-approved merges. Part B must close this before it creates the
+  production Worker (see "Credential isolation").
 - **Staging visits stay out of the production analytics stream.** Before
   staging is announced anywhere, the owner adds a hostname filter that
   excludes `staging.ironafs.org` to the analytics property. Staging is
@@ -306,9 +322,22 @@ For the policy body:
 These steps happen once, after Part A lands:
 1. The owner creates a proxied `staging` record (`AAAA 100::`), the zone
    rules for `staging.ironafs.org`, and the analytics hostname filter.
-2. The maintainer runs `wrangler deploy --env staging` once to apply the
-   staging route.
+   `STAGING_DEPLOY` stays `off`.
+2. The maintainer runs `wrangler deploy` once, from the commit on `main`,
+   to apply the staging route. Open questions 1 to 3 are settled.
 3. M1 to M8 are measured, and the full contract with
+   `check-live --staging`.
+   - Every measurement records the staged commit SHA and the Worker
+     version id it was taken against.
+   - M6 deploys its own versions by hand and ends by redeploying the
+     commit on `main`.
+4. The analytics exclusion is checked:
+   - allow analytics on staging, then load a page;
+   - confirm in the property's real-time view that the visit is not
+     reported;
+   - decline again.
+5. The owner stores the token in the `staging` environment and sets
+   `STAGING_DEPLOY` to `on`. The next push to `main` must deploy and pass
    `check-live --staging`.
 
 Nothing for `www` changes in Part A.
@@ -327,6 +356,18 @@ which the reviews of this design raised:
   production concurrency. The newest eligible candidate is never
   displaced by an ineligible or stale run. The SHA is checked again just
   before promotion.
+- **Credential isolation.** The staging credential must not be able to
+  edit the production Worker, or the owner must accept, in the Part B
+  review, that it can and why. Cloudflare cannot scope Workers Scripts
+  edit to one Worker. The options are a separate Cloudflare account for
+  staging, or another mechanism Part B names and rehearses.
+- **Known-good version.** Before each promotion, the active production
+  version id is recorded as known-good. Each promotion is checked with
+  `check-live` on `www`. If the release regressed, that version is
+  restored and checked again.
+- **Non-US check.** Before activation, the owner checks the policy answer
+  from a non-US address (for example a VPN exit), and the result is
+  recorded.
 - **Credentials.** Every authenticated production step has the
   credentials it needs, and each is rehearsed with the exact token scope:
   - version lookup;
@@ -441,24 +482,39 @@ the owner's R decision.
   required").
 - **M4.** For every row of the contract table, the raw occurrences of
   `Cache-Control`: exactly one value each.
-- **M5.** The policy path from a US address gives `opt-out`, and its
-  response shows the cache bypass (no `cf-cache-status: HIT`, also on a
-  repeat request). Unit tests and `check-live`'s spoofed-header requests
+- **M5.** The policy path from a US address gives `opt-out`.
+  - The bypass rule is shown to win: two consecutive requests both carry
+    `cf-cache-status: BYPASS` or `DYNAMIC`, and neither carries `HIT`.
+  - The zone's Cache Rules list is recorded, showing the bypass rule is
+    the only one that matches the path. Unit tests and `check-live`'s spoofed-header requests
   cover non-US behaviour. Only a real non-US address can confirm the
   classification, and none is available. This limit is recorded, not
   assumed away.
 - **M6.** Deploy a staging version without some file X under `/_astro/`
   and at the root. Request each (404), deploy a version with X, then
   request each again: both 200 with X's bytes, without changing the URL.
-- **M7.** Twenty requests for missing paths: the staging Worker's request
-  count in the dashboard does not rise. A missing path costs no Worker
-  request.
+- **M7.** Missing paths must cost no Worker request.
+  - **Procedure.** With `STAGING_DEPLOY` off and no other traffic, send:
+    - 50 `GET` and 50 `HEAD` for missing page paths (with
+      `Accept: text/html`);
+    - 50 `GET` and 50 `HEAD` for missing `/_astro/` and root asset paths;
+    - as a positive control, 10 `GET` to the policy path.
+
+    Wait until the dashboard shows the 10 control requests, at least 15
+    minutes.
+  - **Pass.** The Worker's request count rose by the 10 control requests
+    and nothing else.
+  - **If misses are counted.** Anyone could spend the shared daily budget
+    on 404s and force policy 429s. The move stops before Part B, and the
+    owner decides between Workers Paid and staying on the current origin.
+    The sentence under "Static files" that misses cost no Worker request
+    holds only once M7 passes.
 - **M8.** `GET /_headers` and `GET /wrangler.jsonc`: 404 with the 404
   page.
 
 ## Open questions, each with how it is settled
 
-1. **Can `wrangler deploy` with `--env staging` and the routes run under
+1. **Can `wrangler deploy` with the staging route run under
    the maintainer's login,** which has `workers_routes` write and zone
    read? Settled by the rehearsal's second step. If not, the owner adds
    the routes in the dashboard.
@@ -468,6 +524,8 @@ the owner's R decision.
    route-free configuration of its own. The build test checks it is
    otherwise identical, and the same before-and-after route check is run
    with it on staging.
-3. **Does the CI token scope above suffice for `wrangler deploy
-   --no-routes`?** Settled on staging, with a token of exactly that
-   scope, before the token is stored in GitHub.
+3. **Does the CI token scope above suffice for the deploy CI will run?**
+   That is `wrangler deploy --no-routes`, or the route-free configuration
+   if question 2 chose it. Settled on staging with a token of exactly that
+   scope, running exactly that command, before the token is stored in
+   GitHub.
