@@ -80,7 +80,7 @@ The "Source" column says where each value comes from:
 | C11 | `GET`/`HEAD /privacy/analytics-policy` | 200, `Content-Type: application/json`, body exactly `{"mode":"opt-out"}` for country `US`, else exactly `{"mode":"opt-in"}` | `private, no-store` | all seven | Worker |
 | C12 | another method on the policy path | 405, `Allow: GET, HEAD`, empty body | `private, no-store` | all seven | Worker |
 | C13 | the policy path past the free plan's daily limit | Cloudflare's 429 | exempt | exempt | platform |
-| C14 | every response on the staging hostname except C13 | | | | adds `X-Robots-Tag: noindex`, exactly once (zone) |
+| C14 | every response on the staging hostname except C13 | | | | adds `X-Robots-Tag: noindex`, exactly once (zone, staging only; never on `www`) |
 
 **"Zone (set)"** means the rule replaces a header if the assets layer has
 already sent it. So whatever `_headers` does or does not apply to
@@ -108,13 +108,13 @@ actually sends on C2, C3, C6 and C7, for the record.
 - **the zone rules as data**: each rule has a hostname list, a path
   predicate, a status predicate and its `set` actions.
 
-**Zone rules for staging** (A2 installs them; B adds `www` copies):
+**Zone rules for staging.** A2 installs all four. B adds `www` copies of Z1, Z2 and Z4 only. Z3 is never installed for `www`.
 
 | | Hostname | Path | Status | Action |
 |---|---|---|---|---|
 | Z1 | exactly `staging.ironafs.org` | any | 404 | set `Cache-Control: no-store` and the seven headers |
 | Z2 | exactly `staging.ironafs.org` | any | 307, 308 | set `Cache-Control: no-cache` and the seven headers |
-| Z3 | exactly `staging.ironafs.org` | any | any except 429 | set `X-Robots-Tag: noindex` |
+| Z3 | exactly `staging.ironafs.org` | any, except the status 429 response on exactly `/privacy/analytics-policy` (C13) | any | set `X-Robots-Tag: noindex` |
 | Z4 | exactly `staging.ironafs.org` | exactly `/privacy/analytics-policy` | request phase | cache bypass |
 
 **Its users:**
@@ -201,24 +201,30 @@ would share production's cookies, and declining would delete them.
   
   The consent script calls `cookiePlan(location.hostname)`, and no
   module-scope value depends on the host.
-- **On `www.ironafs.org`,** the plan reproduces today's behaviour
-  exactly:
+- **Two clearing moments, kept as today.** The plan returns two name
+  sets:
+  - **at startup:** only the exact legacy names (`legacyCookieNames`),
+    so a reload with a saved grant keeps the active prefixed cookies;
+  - **when analytics is disabled:** the broad match: `_ga`, `_ga_*`, and
+    the prefixed names of the host's plan.
+- **On `www.ironafs.org`,** the plan reproduces today's behaviour exactly:
   - the same `gtag('set', …)` and `config` cookie settings (no
     `cookie_domain`, prefix `ironafs`);
-  - the same names to clear: `_ga`, `_ga_*` and the prefixed production
-    names;
-  - the same expiries: host-only, then each parent domain.
+  - the same two name sets;
+  - the same expiries: host-only, then each parent domain;
+  - the same order of calls.
 - **On any other host:**
   - the tag gets `cookie_domain: 'none'` and prefix `ironafs_nonprod`, in
     both the initial `gtag('set', …)` and the `config`;
-  - clearing expires the non-production names, `_ga`, `_ga_*` and the
-    production prefixed names with a host-only expiry only, with no
-    `Domain` attribute. So it never touches a cookie scoped to a parent
-    domain.
-- **The privacy page's cookie table** shows the production names on every
-  host. On a non-production host this is knowingly inaccurate: such
-  hosts are not public (A3 keeps staging closed), and changing the static
-  table at run time is not worth the code.
+  - at startup it clears the exact legacy names; when analytics is
+    disabled, `_ga`, `_ga_*`, the non-production prefixed names and the
+    production prefixed names;
+  - every expiry is host-only, with no `Domain` attribute, so it never
+    touches a cookie scoped to a parent domain.
+- **The privacy page's cookie table** is built with the production names,
+  as today. On a non-production host, the consent script replaces each
+  cookie name in it with the plan's name, so the page names the cookies
+  actually set. On `www.ironafs.org`, nothing in the table is touched.
 
 ## Local configuration and harness
 
@@ -258,6 +264,10 @@ false`.
 - **`--connect`** sends every request to that address while keeping the
   base URL's `Host`. This lets tests use the exact `staging.ironafs.org`
   hostname against a local fixture.
+  - Fixtures are plain HTTP on loopback, so their base URL is
+    `http://staging.ironafs.org`.
+  - Live checks use `https://` with normal TLS verification, and refuse
+    `--connect` together with an `https` base URL.
 - **What it probes,** for `GET` and `HEAD` unless noted:
   - **C1:** every page directory in `dist/`, `/trademarks/` included;
   - **C2:** `/privacy`;
@@ -308,8 +318,11 @@ false`.
   runtime supplies no US country.
 - **Integration, full mode:**
   - check-live runs against `tests/fixtures/zone-proxy.mjs` in front of the
-    harness, with `--connect` and the base URL `https://staging.ironafs.org`,
-    with `--staging`;
+    harness, with `--connect`, the base URL `http://staging.ironafs.org`,
+    `--staging` and `--expect-country non-US`;
+  - it runs a second time with the base URL `http://www.ironafs.org`,
+    without `--staging`. That run requires no `X-Robots-Tag` on any
+    response, and the proxy has no `www` rules;
   - the proxy executes Z1 to Z4 from the module, matching on the `Host`
     header, the path and the status;
   - it logs each request-phase cache decision.
@@ -319,7 +332,16 @@ false`.
     (`www.ironafs.org`, `staging.ironafs.org.example`), path or status;
   - Z4's log shows a bypass for the policy path and a cache lookup for
     other paths;
-  - mutating each rule in a copy of the module makes check-live fail.
+  - **Mutating a rule fails the proxy's own tests, not `check-live`.**
+    Each rule is mutated in turn in a copy of the module:
+    - removing it;
+    - broadening its hostname (a suffix match, or adding `www`);
+    - changing its path or status predicate;
+    - for Z4, removing the bypass.
+
+    Each mutation must fail at least one proxy test: the match and
+    non-match cases, and Z4's decision log. `check-live`'s own mutations
+    are the contract values (above).
 
 ## Repository text
 
@@ -332,6 +354,12 @@ false`.
 - **`REUSE.toml`:** its GPL annotation gains `src/hosting/**`,
   `worker/**`, `wrangler.jsonc` and `docs/hosting.md`.
 - **`.gitignore`:** gains `dist-cloudflare/`.
+- **`.github/workflows/ci.yml`:**
+  - a matrix slice runs the `chromium-hosts` project;
+  - every checkout in the job that runs the harness uses
+    `persist-credentials: false`.
+- **`tools/ci-local.mjs`** gains the same slice, so
+  `tests/build/ci-matrix.test.mjs` still finds every test in a slice.
 - **The privacy page is not changed in A1.** Its Cloudflare wording is
   Part B's. B must make the deployed text accurate on both activation and
   failback, so a build served by the current origin never says
@@ -387,14 +415,20 @@ matrix):
   target receives no request.
 - **New: a 200 that breaks the contract** (wrong media type, extra key).
   Analytics stays off by default.
-- **New: cookie isolation.** A Chromium project maps `*.ironafs.org` to
-  the local server, using host-resolver rules, with the tag mocked as
-  today.
+- **New: cookie isolation,** in a new spec file,
+  `tests/e2e/cookie-hosts.spec.mjs`. It runs in a new Playwright project,
+  `chromium-hosts`, which maps `*.ironafs.org` to the local server with
+  host-resolver rules, with the tag mocked as today. The project matches
+  only that file.
   - On `staging.ironafs.org`, cookies seeded with `Domain=ironafs.org`
     survive allow then decline, and the host-only `ironafs_nonprod_*`
     cookies the mock sets are removed.
   - On `www.ironafs.org`, the same steps clear the parent-domain cookies,
-    as today.
+    as today. A reload with a saved grant keeps the active prefixed
+    cookies.
+  - On `staging.ironafs.org`, the privacy page's table names the
+    `ironafs_nonprod` cookies. On `www.ironafs.org` it names the
+    production ones.
 
 **`serve.mjs`** uses the module. The existing browser suite must still
 pass with only the cookie-shape updates above.
@@ -432,4 +466,4 @@ a requirement of its part.
   the known-good version, the non-US check, credentials, quota, failback,
   route preservation, zone rules first, and retiring the origin;
 - the privacy text's timing (above);
-- the `www` copies of Z1 to Z4.
+- the `www` copies of Z1, Z2 and Z4, never Z3.
