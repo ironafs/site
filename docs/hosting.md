@@ -332,8 +332,12 @@ false`.
   - it logs each request-phase cache decision.
 
   The proxy has its own tests:
-  - each rule fires for matching inputs and not for a non-matching host
-    (`www.ironafs.org`, `staging.ironafs.org.example`), path or status;
+  - each rule variant is tested on its own, for matching inputs and for
+    a non-matching host, path or status:
+    - a staging variant must not fire for `www.ironafs.org` or
+      `staging.ironafs.org.example`;
+    - a `www` variant must fire for `www.ironafs.org` and not for
+      `staging.ironafs.org` or `www.ironafs.org.example`;
   - Z4's log shows a bypass for the policy path and a cache lookup for
     other paths;
   - **Mutating a rule fails the proxy's own tests, not `check-live`.**
