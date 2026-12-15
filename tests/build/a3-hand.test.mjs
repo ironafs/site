@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -48,8 +49,8 @@ async function fixture(t) {
       '/actions/workflows/ci.yml/runs': { total_count: 1,
         workflow_runs: [workRun(sha, { head_repository: { full_name: 'ironafs/site' } })] },
       '/actions/runs/91/artifacts': { total_count: state.list.length, artifacts: state.list },
-      '/actions/runs/123': { ...state.run, created_at: state.run.created_at ?? new Date().toISOString() },
-      '/actions/runs/123/attempts/1/jobs': { total_count: 1, jobs: [state.job] },
+      ['/actions/runs/' + state.run.id]: { ...state.run, created_at: state.run.created_at ?? new Date().toISOString() },
+      ['/actions/runs/' + state.run.id + '/attempts/1/jobs']: { total_count: 1, jobs: [state.job] },
     }[path];
     if (!result) return res.writeHead(404).end();
     res.end(JSON.stringify(result));
@@ -430,4 +431,42 @@ test('restore rejects a run timestamp in the future or a job with contradictory 
   await assert.rejects(restore(), refused);
   state.run.inputs = { sha: state.main, bootstrap: 'false' };
   assert.equal((await restore()).restored.version, restored);
+});
+
+test('interrupted restore resumes only the same verified run and version, preserving its original record', async t => {
+  const { dir, state, prepare, restore, run } = await fixture(t);
+  const build = await prepare('marker');
+  await build.layout();
+  await build.upload();
+  const pending = join(dir, 'restore-required.json');
+  const record = join(dir, 'restore-123.json');
+  const archive = join(dir, 'builds-123.json');
+  const original = read(pending);
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === pending && to === archive) throw new Error('Interrupted before archive');
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try { await assert.rejects(restore(), refused); }
+  finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  const saved = read(record);
+  assert.equal(read(pending), original);
+  assert.ok(!existsSync(archive));
+  await assert.rejects(restore(first), refused);
+  state.run.id = state.job.run_id = 124;
+  await assert.rejects(run(['restore', '124', restored], ['continue']), refused);
+  assert.ok(!existsSync(join(dir, 'restore-124.json')));
+  state.run.id = state.job.run_id = 123;
+  state.run.conclusion = 'failure';
+  await assert.rejects(restore(), refused);
+  state.run.conclusion = 'success';
+  assert.equal(read(pending), original);
+  assert.deepEqual(await restore(), JSON.parse(saved));
+  assert.equal(read(record), saved);
+  assert.equal(read(archive), original);
+  assert.ok(!existsSync(pending));
 });

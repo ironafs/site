@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import processes from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
+import net from 'node:net';
 import { join, relative } from 'node:path';
 import test from 'node:test';
 import { inspect } from 'node:util';
@@ -547,3 +549,104 @@ for (const name of ['SELENIUM_REMOTE_URL', 'SELENIUM_REMOTE_HEADERS', 'SELENIUM_
     assert.throws(() => api.assertPrivate({ [name]: '1' }, []), refused);
   });
 }
+
+function intercept(t, modules, method, replacement) {
+  for (const module of modules) t.mock.method(module, method, replacement);
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+}
+
+const loopback = 'http://127.0.0.1:8080';
+for (const [reason, path, patch] of [
+  ['non-loopback fixture', '/', { fixture: 'http://other.invalid:8080' }],
+  ['fixture with a path', '/', { fixture: loopback + '/other' }],
+  ['unsupported method', '/', { method: 'DELETE' }],
+  ['normalized path', '/page/./other', {}],
+  ['encoded path', '/page%2f', {}],
+  ['double slash', '//other', {}],
+  ['double dot', '/a..b', {}],
+  ['disallowed header', '/', { extra: { Cookie: 'test' } }],
+  ['header control character', '/', { extra: { Accept: 'bad\nvalue' } }],
+  ['reflected header', '/', { extra: { Accept: old } }],
+  ['gate in keyless mode', '/', { keyless: true }],
+]) test('probeReply refuses ' + reason + ' before dispatch', async t => {
+  let dispatched = false;
+  intercept(t, [http, https], 'request', () => {
+    dispatched = true;
+    throw new Error('Unexpected request');
+  });
+  const options = { fixture: loopback, method: 'GET', gate: key, ...patch };
+  await assert.rejects(api.probeReply(path, options, () => true), refused);
+  assert.equal(dispatched, false);
+});
+
+test('probeReply rejects raw trailers before handing off a response', async t => {
+  const fixture = await server(t, (_, response) => {
+    response.writeHead(200, { Trailer: 'X-Test', 'Transfer-Encoding': 'chunked' });
+    response.write('body');
+    response.addTrailers({ 'X-Test': 'late' });
+    response.end();
+  });
+  let used = false;
+  await assert.rejects(api.probeReply('/', { fixture, method: 'GET', keyless: true }, () => { used = true; }), refused);
+  assert.equal(used, false);
+});
+
+for (const outcome of ['at limit', 'consumer failure', 'one byte over']) {
+  test('wireHead enforces 1 MiB and wipes buffers (' + outcome + ')', async t => {
+    const header = Buffer.from('HTTP/1.1 200 OK\r\n\r\n');
+    const chunks = [header, Buffer.alloc(1024 * 1024 - header.length, 1)];
+    if (outcome === 'one byte over') chunks.push(Buffer.from('x'));
+    intercept(t, [net], 'connect', () => Object.assign(new EventEmitter(), {
+      readableEnded: true, destroy() {},
+      async *[Symbol.asyncIterator]() { yield* chunks; },
+    }));
+    let held;
+    const reply = api.probeReply('/', { fixture: loopback, method: 'HEAD', keyless: true }, ({ body }) => {
+      held = body;
+      if (outcome === 'consumer failure') throw new Error('Stopped');
+      return body.length;
+    });
+    if (outcome === 'at limit') assert.equal(await reply, chunks[1].length);
+    else await assert.rejects(reply, refused);
+    if (outcome === 'one byte over') assert.equal(held, undefined);
+    else assert.ok(held?.length && held.every(byte => byte === 0));
+    assert.ok(chunks.every(chunk => chunk.every(byte => byte === 0)));
+  });
+}
+
+test('fixture child refuses unapproved Git executables, verbs, flags and paths before spawn', async t => {
+  const cwd = temp(t);
+  const git = '/usr/bin/git';
+  const sha = 'a'.repeat(40);
+  const worktree = join(cwd, 'scratch/a3/rate');
+  let spawned = false;
+  intercept(t, [processes], 'spawn', () => {
+    spawned = true;
+    throw new Error('Unexpected child');
+  });
+  for (const [reason, args, command = git, first = git] of [
+    ['executable', ['add', '--', 'worker/index.mjs'], process.execPath, process.execPath],
+    ['first argument', ['add', '--', 'worker/index.mjs'], git, process.execPath],
+    ['verb', ['status']],
+    ['worktree flag', ['worktree', 'add', '-B', 'a3-rate', worktree, sha]],
+    ['worktree branch', ['worktree', 'add', '-b', 'a3-marker', worktree, sha]],
+    ['worktree path', ['worktree', 'add', '-b', 'a3-rate', cwd, sha]],
+    ['worktree revision', ['worktree', 'add', '-b', 'a3-rate', worktree, 'HEAD']],
+    ['add flag', ['add', '-f', 'worker/index.mjs']],
+    ['extra add path', ['add', '--', 'worker/index.mjs', 'wrangler.jsonc']],
+    ['fixture filename', ['add', '--', 'public/a3-short.txt']],
+    ['rev-list count', ['rev-list', '--parents', '--max-count=2', 'HEAD']],
+    ['diff flag', ['diff', '--no-ext-diff', '--no-renames', '--name-status', '-z', sha, sha, '--']],
+    ['diff revision', ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', sha, 'HEAD', '--']],
+    ['ls-tree path', ['ls-tree', '-z', sha, '--', 'worker/other.mjs']],
+    ['ls-tree flag', ['ls-tree', '--long', sha, '--', 'worker/index.mjs']],
+    ['log path', ['log', '-1', '--format=%(trailers:key=Assisted-by)', '--', 'tools/a3/private.mjs']],
+  ]) {
+    await assert.rejects(api.child({ role: 'fixture', cwd, command, args: [first, ...args] }, () => true), refused, reason);
+    assert.equal(spawned, false, reason);
+  }
+});

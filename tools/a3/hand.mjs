@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
@@ -333,10 +333,22 @@ async function restore(context, builds, run, version) {
     '. If unproved, Close.\n');
   await withInputs(['confirm'], () => true, context);
   check(same(receipt, await main(context)) && same(builds, history(dir)));
+  // A restore without its matching archive still owns the pending builds.
+  const record = 'restore-' + run + '.json';
+  const archive = join(dir, 'builds-' + run + '.json');
+  check(!existsSync(archive));
+  for (const file of readdirSync(dir)) {
+    const id = /^restore-([1-9]\d*)\.json$/.exec(file)?.[1];
+    if (id && file !== record) check(existsSync(join(dir, 'builds-' + id + '.json')));
+  }
+  const saved = existsSync(join(dir, record)) ? json(ordinaryFile(dir, record)) : undefined;
+  const end = saved === undefined ? utc() : saved.restored.end;
+  check(new Date(end).toISOString() === end);
   const result = publicResult({ builds, changed, restored: { ...identity, run, version, bootstrap: false,
-    environment: 'staging-manual', end: utc() } });
-  write(join(dir, 'restore-' + run + '.json'), encode(result));
-  renameSync(join(dir, pending), join(dir, 'builds-' + run + '.json'));
+    environment: 'staging-manual', end } });
+  if (saved === undefined) write(join(dir, record), encode(result));
+  else check(same(saved, result));
+  renameSync(join(dir, pending), archive);
   return result;
 }
 

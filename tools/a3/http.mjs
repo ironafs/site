@@ -239,8 +239,8 @@ async function measure(context, inputs) {
   const totals = { attempted: 0, completed: 0, policy: 0 };
   const state = { sha, verb, exit: 0, rows: [], shapes: [], values: [], totals, start: utc() };
   if (country) state.country = country;
-  const compare = (observation = verb) => exchange('read', { observation, sha, values: state.values,
-    ...(verb === 'marker' ? { country } : {}) }, { base: context.base, signal, secrets: Object.values(inputs) });
+  const compare = (observation = verb) => exchange('read', { observation, sha, values: observation === 'reset' ? [] : state.values,
+    ...(observation === 'marker' ? { country } : {}) }, { base: context.base, signal, secrets: Object.values(inputs) });
   if (['z4-control', 'absent', 'restored'].includes(verb)) check(await compare('reset') === true);
   const baseline = verb === 'present' ? await compare() : undefined;
   if (['contract', 'country'].includes(verb)) Object.assign(state, await full(context, inputs));
@@ -271,6 +271,7 @@ async function measure(context, inputs) {
       if (result.distinct !== result.count) state.exit = 1;
     } else check(result === true);
   }
+  if (verb === 'marker' && state.exit) check(await compare('reset') === true);
   if (baseline) {
     state.edgeEqual = same(state.values, baseline);
     if (!state.edgeEqual) state.exit ||= 3;

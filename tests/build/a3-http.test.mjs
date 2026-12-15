@@ -388,3 +388,23 @@ test('a checker mode preceding unrelated trailing output is incomplete', async t
   writeFileSync(join(repo, 'tools/check-live.mjs'), 'console.log("policy mode: opt-in"); console.log("incomplete");');
   assert.equal((await run('contract')).exit, 3);
 });
+
+for (const exit of [1, 3]) test('marker exit ' + exit + ' invalidates the control before a retry', async t => {
+  const { run, state } = await site(t);
+  state.marker = true;
+  state.country = 'US';
+  assert.equal((await run('z4-control')).exit, 0);
+  assert.equal((await run('marker US')).distinct, 3);
+  state.country = 'non-US';
+  state.change = (r, a) => {
+    if (r.method !== 'HEAD') return;
+    if (exit === 1) a.headers.Age = '0';
+    else delete a.headers[marker];
+  };
+  assert.equal((await run('marker non-US')).exit, exit);
+  state.change = () => {};
+  await assert.rejects(run('marker non-US'), refused);
+  state.country = 'US';
+  assert.equal((await run('z4-control')).exit, 0);
+  assert.equal((await run('marker US')).distinct, 3);
+});
