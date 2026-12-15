@@ -19,7 +19,7 @@ export async function rulesetsFixture(t, initial = {}) {
   let nextId = 10;
   const stored = rule => ({ id: ruleId(nextId++), version: '1', ...structuredClone(rule) });
   for (const [phase, rules] of Object.entries(initial)) {
-    rulesets.set(phase, { id: ruleId(nextId++), phase, rules: rules.map(stored) });
+    rulesets.set(phase, { id: ruleId(nextId++), kind: 'zone', version: '1', phase, rules: rules.map(stored) });
   }
   const state = { rulesets, calls, reads, stored, beforeCall: () => {}, onRead: (_, result) => result };
   const path = '/client/v4/zones/' + zone + '/rulesets';
@@ -35,6 +35,9 @@ export async function rulesetsFixture(t, initial = {}) {
     const injected = state.beforeCall(call, state);
     if (typeof injected === 'function') return injected(res);
     if (injected) return fail(...injected);
+    if (req.method === 'GET' && req.url === path) {
+      return ok([...rulesets.values()].map(({ id, kind, phase, version }) => ({ id, kind, phase, version })));
+    }
     if (req.method === 'GET' && req.url.startsWith(path + '/phases/') && req.url.endsWith('/entrypoint')) {
       const phase = req.url.slice((path + '/phases/').length, -'/entrypoint'.length);
       reads.set(phase, (reads.get(phase) ?? 0) + 1);
@@ -42,7 +45,7 @@ export async function rulesetsFixture(t, initial = {}) {
       return ok(state.onRead(phase, structuredClone(rulesets.get(phase)), reads.get(phase)));
     }
     if (req.method === 'POST' && req.url === path && !rulesets.has(body?.phase)) {
-      const ruleset = { id: ruleId(nextId++), phase: body.phase, rules: body.rules.map(stored) };
+      const ruleset = { id: ruleId(nextId++), kind: 'zone', version: '1', phase: body.phase, rules: body.rules.map(stored) };
       rulesets.set(body.phase, ruleset);
       return ok(ruleset);
     }
@@ -72,7 +75,7 @@ export async function rulesetsFixture(t, initial = {}) {
     }
     return fail(500, 123456, JSON.stringify(call));
   });
-  return { ...state, hooks: state, env: {
+  return { ...state, base, hooks: state, env: {
     PATH: process.env.PATH, ZONE_RULES_API_URL: base,
     CLOUDFLARE_ZONE_RULES_TOKEN: 'synthetic-zone-token', STAGING_GATE_KEY: gate,
   } };

@@ -143,7 +143,7 @@ function readHead({ address, secure }, path, headers) {
   });
 }
 
-function headerValues(raw, name) {
+export function headerValues(raw, name) {
   const values = [];
   for (let i = 0; i < raw.length; i += 2) if (raw[i].toLowerCase() === name.toLowerCase()) values.push(raw[i + 1]);
   return values;

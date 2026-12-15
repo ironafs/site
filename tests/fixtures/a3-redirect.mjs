@@ -15,12 +15,12 @@ function der(tag, ...parts) {
   return Buffer.concat([Buffer.from([tag, ...length]), bytes]);
 }
 
-export function identity() {
+export function identity(host = 'fixture.invalid') {
   const { privateKey: key, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const spki = publicKey.export({ format: 'der', type: 'spki' });
   const pin = createHash('sha256').update(spki).digest('base64');
   const signature = der(48, der(6, Buffer.from('2a8648ce3d040302', 'hex')));
-  const name = der(48, der(49, der(48, der(6, [85, 4, 3]), der(12, 'fixture.invalid'))));
+  const name = der(48, der(49, der(48, der(6, [85, 4, 3]), der(12, host))));
   const validity = der(48, der(23, '240101000000Z'), der(23, '491231235959Z'));
   const tbs = der(48, der(2, [1]), signature, name, validity, name, spki);
   const bytes = der(48, tbs, signature, der(3, [0], sign('sha256', tbs, key)));

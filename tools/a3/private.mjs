@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { lstatSync, mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request as http } from 'node:http';
 import { request as https } from 'node:https';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { stagingGateHeader, stagingGateKeyPattern } from '../../src/hosting/headers.mjs';
@@ -20,6 +21,21 @@ const fields = {
   deploy: ['Deploy credential', credential],
   rules: ['Rules credential', credential],
   confirm: ['Type continue', /^continue$/],
+  finish: ['Type finish to end the session', /^finish$/],
+  routes: ['Expected route state (empty, present, same, add, gone)', /^(empty|present|same|add|gone)$/],
+  edge: ['Command (pin, rearm, refresh, gate, closed, finish)', /^(pin|rearm|refresh|gate|closed|finish)$/],
+  closure: ['Z5 (keyed unless verified absent)', /^(keyed|absent)$/],
+  policyFallback: ['Policy fallback status and code', /^5\d\d \d{3,4}$/],
+  homeFallback: ['Home fallback status and code', /^5\d\d \d{3,4}$/],
+  assetsZip: ['Absolute path to the assets ZIP', /^\/[^\r\n]+\.zip$/],
+  inventoryZip: ['Absolute path to the inventory ZIP', /^\/[^\r\n]+\.zip$/],
+  bootstrapLine: ['Validated bootstrap version line', /^Current Version ID: [a-f0-9-]{36}$/],
+  uploadLine: ['Validated upload version line', /^Worker Version ID: [a-f0-9-]{36}$/],
+  off: ['Off confirmed at UTC (YYYY-MM-DDTHH:mm:ssZ)', /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/],
+  older: ['Older run ids including reruns and unmatched completions (comma-separated or none)', /^(none|[1-9]\d*(,[1-9]\d*)*)$/],
+  events: ['Verified CI id.attempt=deploy id.attempt pairs (comma-separated or none)', /^(none|\d+\.\d+=\d+\.\d+(,\d+\.\d+=\d+\.\d+)*)$/],
+  views: ['Off, continuous UI watch, events reconciled, queues and backlog clear (clear or hold)', /^(clear|hold)$/],
+  watch: ['Command (start, poll, final, finish)', /^(start|poll|final|finish)$/],
 };
 
 export function assertPrivate(settings = process.env, options = process.execArgv) {
@@ -131,6 +147,13 @@ export async function withInputs(names, use, options = {}) {
   }
 }
 
+export async function choice(name, options = {}) {
+  assertPrivate();
+  requireValue(['edge', 'closure', 'policyFallback', 'homeFallback', 'assetsZip', 'inventoryZip',
+    'bootstrapLine', 'uploadLine', 'off', 'older', 'events', 'views', 'watch'].includes(name));
+  return publicResult(await prompt(name, options));
+}
+
 export async function withHome(run, parent = tmpdir()) {
   try {
     const home = mkdtempSync(join(parent, 'ironafs-'));
@@ -234,20 +257,51 @@ export function gateHeaders({ url, headers = {}, body = '' }, gate, allowed = []
 
 // Single-hop GET. The consumer compares the private response in memory.
 // A Location is data, never a second target.
-export async function withReply(address, { gate, origin = staging, signal, timeout = 10_000 }, use) {
-  const chunks = [];
-  let body;
+export function withReply(address, { gate, origin = staging, signal, timeout = 10_000 }, use) {
+  return receiveReply(address, { gate, origin, signal, timeout }, use);
+}
+
+export async function edgeReply(path, { gate, address, fixture, signal }, use) {
+  requireValue([contract.policy.path, '/'].includes(path));
+  const hostname = new URL(staging).hostname;
+  const tls = { servername: hostname };
+  if (address !== undefined) {
+    requireValue(isIP(address));
+    tls.hostname = address;
+  }
+  if (fixture) {
+    requireValue(['127.0.0.1', '::1'].includes(address) && Object.hasOwn(fixture, address));
+    const { port, ca } = fixture[address];
+    requireValue(Number.isInteger(port) && port > 0 && port <= 65535 && typeof ca === 'string');
+    Object.assign(tls, { port, ca });
+  }
+  return receiveReply(staging + path, { gate, signal, origin: staging, timeout: 10_000, tls }, use);
+}
+
+async function receiveReply(address, { gate, origin, signal, timeout, tls }, use) {
   try {
     assertPrivate();
     const url = new URL(address);
     const local = ['127.0.0.1', '[::1]'].includes(url.hostname);
     requireValue(url.origin === origin && !url.username && !url.password && !url.hash &&
       (origin === staging || (local && ['http:', 'https:'].includes(url.protocol))));
-    const headers = Object.fromEntries(gateHeaders({ url: staging + url.pathname + url.search }, gate)
+    const headers = tls && gate === undefined ? {} : Object.fromEntries(gateHeaders({ url: staging + url.pathname + url.search }, gate)
       .map(({ name, value }) => [name, value]));
+    if (tls) Object.assign(headers, { Host: url.hostname, 'Accept-Encoding': 'identity', Connection: 'close' });
+    return await singleHop(url, { tls, headers, signal, timeout, limit: 25 }, async (response, body) =>
+      publicResult(await use({ status: response.statusCode, rawHeaders: response.rawHeaders, body }), gate ? [gate] : []));
+  } catch {
+    throw stopped();
+  }
+}
+
+async function singleHop(url, { tls, headers, signal, timeout, limit }, parse) {
+  const chunks = [];
+  let body;
+  try {
     const request = url.protocol === 'https:' ? https : http;
     const response = await new Promise((resolve, reject) => {
-      const req = request(url, { agent: false, signal, headers, rejectUnauthorized: true });
+      const req = request(url, { ...tls, agent: false, signal, headers, rejectUnauthorized: true });
       const timer = setTimeout(() => req.destroy(stopped()), timeout);
       req.once('close', () => clearTimeout(timer));
       req.once('error', reject);
@@ -258,13 +312,11 @@ export async function withReply(address, { gate, origin = staging, signal, timeo
     for await (const chunk of response) {
       chunks.push(chunk);
       length += chunk.length;
-      requireValue(length <= 25 * 1024 * 1024);
+      requireValue(length <= limit * 1024 * 1024);
     }
     requireValue(response.complete && status(response.statusCode));
     body = Buffer.concat(chunks);
-    return publicResult(await use({ status: response.statusCode, rawHeaders: response.rawHeaders, body }), [gate]);
-  } catch {
-    throw stopped();
+    return await parse(response, body);
   } finally {
     body?.fill(0);
     for (const chunk of chunks) chunk.fill(0);
@@ -277,6 +329,7 @@ function childEnvironment(role, inputs, home, args, keyless) {
   const { gate, account, deploy, rules } = inputs;
   const allowed = {
     checker: ['gate'], rules: ['rules', 'gate'], wrangler: ['account', 'deploy'], dry: [], public: [],
+    checkout: [], unpack: [],
   };
   requireValue(Object.hasOwn(allowed, role));
   for (const [name, value] of Object.entries(inputs)) {
@@ -309,7 +362,7 @@ function childEnvironment(role, inputs, home, args, keyless) {
 
 // A parser can return plain observations. Keep buffers, accessors and
 // private values inside the operation even if nested in a report.
-function publicResult(value, secrets) {
+export function publicResult(value, secrets = []) {
   if (value == null || typeof value === 'boolean' || Number.isFinite(value)) return value;
   if (typeof value === 'string') {
     checkReflection(value, secrets);
@@ -326,11 +379,32 @@ function publicResult(value, secrets) {
 
 // Only the trusted parser sees stdout, including on nonzero exits. Never
 // pass along exec errors, which may contain arguments or captured output.
-export function child({ role, command = process.execPath, args, cwd, inputs = {}, temp, signal, timeout = 60_000, keyless = false }, parse) {
+export function child({ role, command = process.execPath, args, cwd, inputs = {}, temp, signal, timeout = 60_000,
+  keyless = false, guard }, parse) {
   return withHome(async home => {
     assertPrivate();
     requireValue(!signal?.aborted && isAbsolute(cwd) && isAbsolute(command));
     const env = childEnvironment(role, inputs, home, args, keyless);
+    if (guard !== undefined) {
+      requireValue(role === 'dry' && command === process.execPath && isAbsolute(guard) && lstatSync(guard).isFile() &&
+        guard.endsWith('/tests/fixtures/loopback-only.mjs') &&
+        readFileSync(guard).equals(readFileSync(new URL('../../tests/fixtures/loopback-only.mjs', import.meta.url))) &&
+        args[0] === join(guard, '../../../tools/deploy/node_modules/wrangler/bin/wrangler.js') &&
+        args.length === 7 && args[1] === 'deploy' && args[2] === '--config' && args[3] === join(cwd, 'wrangler.json') &&
+        args[4] === '--dry-run' && args[5] === '--outdir' && isAbsolute(args[6]));
+      checkReflection(guard);
+      args = ['--import', guard, ...args];
+    }
+    if (role === 'checkout') {
+      requireValue(command === '/usr/bin/git' && args[0] === command &&
+        ['rev-parse --verify HEAD^{commit}', 'status --porcelain --untracked-files=normal'].includes(args.slice(1).join(' ')));
+      args = args.slice(1);
+    }
+    if (role === 'unpack') {
+      requireValue(command === '/usr/bin/python3' && args.length === 3 && args[0].endsWith('/tools/deploy/unpack.py') &&
+        args.every(isAbsolute));
+      args = ['-I', ...args];
+    }
     const group = process.platform !== 'win32';
     const proc = spawn(command, args, { env, cwd, detached: group, stdio: ['ignore', 'pipe', 'ignore'] });
     const chunks = [];
@@ -367,4 +441,55 @@ export function child({ role, command = process.execPath, args, cwd, inputs = {}
       for (const name of Object.keys(env)) delete env[name];
     }
   }, temp);
+}
+
+// Only these two API families are used. Callers supply relative, locally
+// constructed paths. The parser must project the reply before returning.
+export async function apiGet(origin, path, { rules, etag, signal }, parse) {
+  try {
+    assertPrivate();
+    const url = new URL(origin + path);
+    const zone = /^\/client\/v4\/zones\/[a-f0-9]{32}\/rulesets(?:\/phases\/[a-z_]+\/entrypoint)?$/;
+    const repository = /^\/repos\/ironafs\/site\/(?:git\/ref\/heads\/main|actions\/[a-z0-9_./-]+)$/;
+    const local = ['127.0.0.1', '[::1]'].includes(url.hostname);
+    requireValue(url.origin === origin && url.href === origin + path && !url.hash && !url.username && !url.password);
+    requireValue((local && ['http:', 'https:'].includes(url.protocol)) ||
+      origin === (rules ? 'https://api.cloudflare.com' : 'https://api.github.com'));
+    const headers = { 'User-Agent': 'ironafs-site' };
+    if (rules !== undefined) {
+      checkReflection(rules);
+      requireValue(typeof rules === 'string' && credential.test(rules) && !etag && zone.test(url.pathname) && !url.search);
+      headers.Authorization = 'Bearer ' + rules;
+    } else {
+      requireValue(repository.test(url.pathname) && !path.includes('..'));
+      headers.Accept = 'application/vnd.github+json';
+      headers['X-GitHub-Api-Version'] = '2022-11-28';
+      if (etag !== undefined) {
+        checkReflection(etag);
+        requireValue(/^(?:W\/)?"[!#-~]{1,200}"$/.test(etag));
+        headers['If-None-Match'] = etag;
+      }
+    }
+    return await singleHop(url, { headers, signal, timeout: 15_000, limit: 16 }, async (response, body) => {
+      const result = await parse({ status: response.statusCode, headers: response.headers, json: () => JSON.parse(body) });
+      return publicResult(result, rules ? [rules] : []);
+    });
+  } catch {
+    throw stopped();
+  }
+}
+
+// A signed-in client must own the entire request, including authentication.
+// Never accept an alternative base, a redirect or credentials from a caller.
+export async function profileGet(profile, path, parse) {
+  try {
+    assertPrivate();
+    requireValue(profile?.signedIn === true &&
+      /^\/client\/v4\/(zones\/[a-f0-9]{32}\/workers\/routes|accounts\/[a-f0-9]{32}\/workers\/scripts\/ironafs-site-staging\/(deployments|content|versions\/[a-f0-9-]{36}))$/.test(path));
+    const reply = await profile.get('https://api.cloudflare.com' + path, { method: 'GET', redirect: 'error' });
+    requireValue(reply.status === 200 && !reply.redirected);
+    return publicResult(await parse(reply));
+  } catch {
+    throw stopped();
+  }
 }

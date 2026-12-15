@@ -220,6 +220,8 @@ async function dryRun() {
   console.log(stdout.trimEnd());
 }
 
+export { copyWorker, deploy, ordinaryFile, versionFrom, workerInputs, wrangler, writeConfig };
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const args = process.argv.slice(2);
