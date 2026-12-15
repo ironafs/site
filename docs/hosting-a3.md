@@ -44,10 +44,10 @@
 | A2, The owner's steps, scope | Account-wide risk and shared budget | 0, 14 |
 | A2, Why a key | Support a changing exit, restrict the header to staging | 0, 15 |
 | A2, Keeping the key out of every output | Allowlist diagnostics, including on refusal | 0, Tests |
-| A2, Requirements carried to A3, probes | Key every gated staging request except deliberate gate negatives | 0, 6 |
+| A2, Requirements carried to A3, probes | Key every gated staging request except deliberate gate negatives | 0, 5.2, 6 |
 | A2, First deploy 1 | Install Z5 first, then Z4 and Z1–Z3, save verify | 2 |
 | A2, First deploy 2 | Owner bootstrap before ingress, skip hostname check | 3 |
-| A2, First deploy 3 | DNS, route, first read, immediate M-E | 5, 6 |
+| A2, First deploy 3 | DNS, pre-route Z5 check, route, first read, immediate M-E | 5, 6 |
 | A2, First deploy 4 | Full manual dispatch and second route read | 7 |
 | A2, First deploy 5 | Turn on only after M-A to M-E and the rest of A3 pass | 18 |
 | A2, Measured in A3, M-A | Static assets at exact scope, identify any missing permission | 3, 7 |
@@ -59,7 +59,7 @@
 | A2, Measured in A3, M-C | Record version output for both command forms | 4, 7 |
 | A2, Measured in A3, M-C | Compare the dry bundle with the live one | 4, 7 |
 | A2, Measured in A3, M-D | Use the controller's Wrangler login with zone access for route reads | 5, 7 |
-| A2, Measured in A3, M-E | Block missing and wrong keys, reach the Worker with the right one | 6 |
+| A2, Measured in A3, M-E | Block missing and wrong keys before and after routing. Reach the Worker with the right key after routing | 5.2, 6 |
 | A2, Retiring Z5, condition | Require both real exit checks before taking Z5 off | 15, 19 |
 | A2, Retiring Z5, 1 | Pause and drain | 19 |
 | A2, Retiring Z5, 2 | Review retirement of the ref and keyed check with tests | 19, Findings against A2 |
@@ -204,7 +204,7 @@ The ruleset itself contains the key. Never expand or export its expression.
   be established (P1), do not supply credentials. Suspected exposure
   invokes **Close** and revocation.
 - Every data request to gated staging carries the key. The only exceptions
-  are the two intentional M-E negatives and their repeats. Never send the
+  are the gate negatives in 5.2 and 6 and their repeats. Never send the
   gate header to APIs, analytics or other hosts. Once Z5 is verified
   absent, never send the gate header to staging either. The
   zone tool's Z5 definition goes only to the zone rules API. Non-browser
@@ -519,15 +519,25 @@ ready at the route removal control before adding a route.
 2. **Controller** starts `node tools/a3/edge.mjs` in a dedicated terminal.
    Enter `pin`. Resolve the hostname now. Keep the answers in memory.
    Connect directly on 443 to each usable address with SNI, certificate
-   verification and Host all for `staging.ironafs.org`. With the right
-   key GET the policy and `/` without following redirects. Require at
-   least one usable address and an identifiable non-Worker fallback on
-   both paths. Save its status and stable origin-error signature in memory.
-   Record only the status and a validated numeric fallback error code.
-   Exclude a gate block, TLS failure, timeout, generic ambiguous error or
-   site response. Keep this process open until the route is gone or
-   handed over. Before later changes enter `refresh` to resolve again
-   and retain the original pins as well.
+   verification and Host all for `staging.ironafs.org`. Require at least
+   one usable address. On each, GET `/privacy/analytics-policy` and `/`
+   with the right key. Follow step 0 for all key handling. Never follow
+   redirects. Require an identifiable non-Worker 5xx fallback on both
+   paths. Exclude a gate block, TLS failure, timeout, ambiguous error or
+   site response. Save the status and stable origin-error signature in
+   memory. Record only the status and a validated numeric fallback code.
+
+   Before adding the route, `pin` repeats both GETs on every pin, first
+   without the gate header, then with one well-formed wrong key generated
+   and checked unequal in memory. Require Z5 to block both cases with
+   HTTP 403, distinct from the keyed fallback, with no site or policy
+   body. **Owner** confirms each block against the Z5 rule id as in 6.
+   Record the statuses and attribution only. A fallback for either
+   negative means Z5 did not block it. Stop on any mismatch or uncertain
+   attribution as specified below. Proceed to 5.3 only if every check
+   passes. Keep this process open until the route is gone or handed
+   over. Before later changes enter `refresh` to resolve again and retain
+   the original pins as well.
 3. **Owner** separately opens Workers & Pages › `ironafs-site-staging` ›
    Settings › Domains & Routes › Add › Route. Select zone `ironafs.org`,
    pattern `staging.ironafs.org/*`, fail closed, Add route. No upload.
@@ -544,15 +554,18 @@ through those addresses. Never rearm after removal to replace lost pins.
 
 Record H, bootstrap id, DNS flags, successful pin count and route delta.
 An unexpected route or reachable site fails. Uncertain resolution,
-fallback or list coverage is inconclusive (P6). Before adding a route,
-verify route absence and fallback before removing the new DNS record.
-If that cannot be established leave DNS alone in **Incident**. From the
+fallback or list coverage is inconclusive (P6). If 5.2 fails or is
+inconclusive, keep Off and stop before 5.3. No route exists, so no
+**Close** is needed. **Controller** verifies route absence and the keyed
+fallback. Only then may **owner** remove the new DNS record and return
+to **Idle**. Without that proof leave DNS alone in **Incident**. From the
 moment route creation is attempted any failure goes straight to **Close**.
 
 ## 6. M-E. Gate and immediate closure
 
 **Controller**, Off as read in 5, same H and bootstrap id. Enter `gate`
-in the edge session immediately after the route read. **Owner** stands
+in the edge session immediately after the route read to repeat both
+negatives from 5.2 and check Worker delivery. **Owner** stands
 by to remove the route. Check the normal hostname and each pinned
 connection with fresh TLS requests. For both `/privacy/analytics-policy`
 and `/`, run in order and stop on the first bad or uncertain result.
@@ -1261,7 +1274,9 @@ warning, substitute a local test or silently discard an attempt.
   leave the identified main deployment behind Z5. Mark it unchecked.
   No automatic rollback. Recheck the gate if it is in doubt or Close
   immediately if it cannot be trusted.
-- **Incident.** Edge closure in progress, Off, no approvals. If route
+- **Incident.** Off, no approvals. In 5.2 keep DNS until route absence
+  and the keyed fallback are confirmed. No **Close** is needed there.
+  From the first route attempt follow **Close**. If route
   removal or proof fails, **owner** keeps trying removal and checks zone ›
   Workers Routes for another staging match. Escalate to the account
   owner for edge containment. Leave DNS untouched until Close proves
@@ -1295,7 +1310,7 @@ signal. The time limits are rehearsal decisions.
 | P3 | The account credential and exact permissions exist, cover both pinned asset commands and activation, and permit the intended isolated Worker settings. Assume account-wide impact and shared quota. | 1, 3, 7, 11, 14. Stop without expanding permissions or spending down the quota. |
 | P4 | The one-day zone scope, entry point response, free-plan capacity, predicates, writes, ordering and read-back work as specified. | 2, 12, 19. Stop before ingress or hold behind Z5. Close on uncertain removal. |
 | P5 | The pinned CLI emits both unique lines. The signed-in read path can identify one active version and return comparable live bundle content and settings. | 4, 7, 11. No bundle or identity inference from size or time. |
-| P6 | Proxied discard DNS, verified TLS, unique route, complete zone reads using Wrangler login, route persistence, identifiable fallback, edge block attribution and removal work. Cached answers may persist. | 5–7, 11, 13, 18–19. Close on uncertainty, preserve DNS until proof. |
+| P6 | Proxied discard DNS, verified TLS, unique route, complete zone reads using Wrangler login, route persistence, identifiable fallback, edge block attribution and removal work. Cached answers may persist. | 5–7, 11, 13, 18–19. Stop before routing in 5.2. From the first route attempt, Close on uncertainty. Preserve DNS until proof. |
 | P7 | Static assets, transforms, caching, robots exception, policy routing and rate-limit responses satisfy the measured contract. | 6–15, 18–19. Stop and restore as applicable. |
 | P8 | Independent exits reflect actual egress, country and spoof behaviour hold, and live Z4 execution evidence is available and attributable. | 12, 15, 19. No cache or regional pass by inference. |
 | P9 | Exact per-script invocation totals and complete intervals, including zeros, are available within the chosen wait. | 14. No quota conclusion without the control. |
@@ -1414,7 +1429,10 @@ coverage.
 - **`tools/a3/edge.mjs`**, interactive `pin`, `refresh`, `rearm`, `gate`,
   `closed` and `finish`. `tests/build/a3-edge.test.mjs` changes DNS after pinning
   between two TLS fixtures. Assert the original address, staging SNI,
-  certificate and Host, all three gate cases and both paths. Reject
+  certificate and Host, all three gate cases and both paths. For `pin`
+  require a keyed 5xx fallback and distinct 403s for missing and wrong
+  keys on every address. Fail each negative separately by returning
+  the fallback on one path at one address. Reject
   equivalent wrong keys, redirects, generic blocks, no connection,
   certificate errors, a remaining Worker on one address and lost pins.
   Test rearming against a prior fallback, retaining old and new pins
