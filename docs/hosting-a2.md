@@ -113,11 +113,14 @@ analytics data and casual visits. Z3's `noindex` stays as well.
 The key is never in the repository, and fixtures use synthetic keys.
 - **Diagnostics are built only from allowlisted, validated fields:**
   - the phase;
-  - a rule id that matches `^[0-9a-f]{32}$`;
-  - a `ref` that matches `^[a-z0-9-]{1,64}$`;
+  - for a managed rule, its ref, printed from the tool's own managed list
+    and never from the API's answer;
+  - for any other rule, only its Cloudflare rule id, which must match
+    `^[0-9a-f]{32}$`. A foreign rule's ref is never printed, because it is
+    free text and could hold a key, a current one or a rotated one;
   - the name of the field that differs;
   - the HTTP status and the numeric Cloudflare error code of a failed call.
-- A value that fails its pattern prints as `<unprintable>`. Descriptions
+- A rule id that fails its pattern prints as `<unprintable>`. Descriptions
   are never printed, because a dashboard user can put anything in one.
 - Rule expressions, action parameters, request bodies and raw API error
   messages are never printed. Any of them can contain the key, or an old key
@@ -202,8 +205,8 @@ The steps:
    - a managed ref appears in the wrong phase;
    - a rule has no ref but its description claims to be managed by this
      tool.
-   Foreign rules are listed (validated ref and rule id only) as a notice,
-   and left alone.
+   Foreign rules are listed by validated rule id only, as a notice, and
+   left alone.
 3. **Plan.** Compare an ordered projection of each managed rule with the
    rendered rule. The projection is `ref`, `description`, `expression`,
    `action`, `action_parameters` and `enabled` (absent means `true`), in
@@ -277,10 +280,13 @@ It answers `deploy: true` only when all of these hold:
 - that run has exactly one unexpired artifact named
   `dist-cloudflare-<head>`, and exactly one named `inventory-<head>`.
 
-It writes its answer to `GITHUB_OUTPUT` as validated fields:
+It writes its answer to `GITHUB_OUTPUT` as validated fields. Together they
+are the candidate's identity:
 - `deploy`: `true` or `false`;
 - `sha`: 40 hex characters;
-- `run_id`: digits.
+- `run_id` and `run_attempt`: digits;
+- `assets_artifact_id` and `inventory_artifact_id`: digits, the two
+  artifacts' own ids.
 
 A field that fails validation makes the step fail.
 
@@ -360,9 +366,10 @@ Its steps:
 ### `tools/deploy/deploy.mjs`
 
 All the work after the checkouts is this one script, so the whole handoff
-is tested end to end with fake commands. It starts each child process with
-an environment built from an allowlist:
-- `gh` gets only `GITHUB_TOKEN`;
+is tested end to end with fake commands. It calls the GitHub API itself,
+with `GITHUB_TOKEN`, and sends that token only to the API's own origin. It
+starts each child process with an environment built from an allowlist,
+and no child gets `GITHUB_TOKEN`:
 - `wrangler` gets only `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
   `WRANGLER_SEND_METRICS=false`, and a fresh temporary `HOME`;
 - `check-live` gets only `STAGING_GATE_KEY`;
@@ -374,23 +381,28 @@ It never prints a secret. It stops with exit 1 at the first failed step:
      `docs/hosting-checks.md` "Checked inputs" (`worker/index.mjs`,
      `src/hosting/headers.mjs`, `src/hosting/policy.mjs`), to the same
      relative paths.
-   - Download both artifacts by exact name from the resolved run:
-     - `gh run download <run_id> --repo <repository> --name
-       dist-cloudflare-<sha> --dir $RUNNER_TEMP/candidate/assets`;
-     - `inventory-<sha>` the same way, into `$RUNNER_TEMP/inventory`.
-     Each target directory must not exist beforehand.
+   - Download both artifacts by their artifact ids, through the REST
+     "download an artifact" call with `GITHUB_TOKEN`, into fresh
+     temporary files, then unpack them:
+     - `assets_artifact_id` into `$RUNNER_TEMP/candidate/assets`;
+     - `inventory_artifact_id` into `$RUNNER_TEMP/inventory`.
+     Each target directory must not exist beforehand. The unpacker refuses
+     an archive entry with an absolute path, a `..` component or a link, so
+     nothing can land outside its directory.
 2. **Check the assets:**
    - the tree in `candidate/assets` equals `inventory.json` exactly:
      the same paths, sizes and SHA-256 values, nothing missing and nothing
      extra;
    - every entry is a regular file or directory, with no symlink and no
      dot-file;
-   - `_headers` is present, and `_worker.js`, `_routes.json` and
-     `_redirects` are absent;
+   - `_headers` is a regular file and is listed in the inventory;
+     `_worker.js`, `_routes.json` and `_redirects` are absent;
    - no file is over 25 MiB, and there are no more than 20,000 files;
-   - after the downloads, nothing changed outside `candidate/assets` and
-     `inventory/` in `$RUNNER_TEMP`, and nothing changed under
-     `$GITHUB_WORKSPACE`. Both trees are listed before and after.
+   - the deployment inputs outside the assets are unchanged. Before the
+     downloads, the script records the type, size and SHA-256 of every file
+     under `candidate/` except `assets/`, and of every file under `trusted/`
+     and `candidate-src/`. It checks them all again after unpacking. So an
+     overwritten file is caught, not only a new name.
 3. **Write the configuration** `candidate/wrangler.json` from an allowlist:
    - `name`: `ironafs-site-staging`;
    - `main`: `worker/index.mjs`, which resolves, relative to the config
@@ -408,18 +420,27 @@ It never prints a secret. It stops with exit 1 at the first failed step:
    key other than the five above. So a `build` command, route, binding,
    environment or trigger stops the deploy, rather than being carried or
    ignored.
-4. **Freshness.** Run the resolver logic again, in-process. If it now
-   answers `deploy: false`, or a different SHA, stop with exit 0 and a
-   notice in the job summary, before any `wrangler` call. The run for the
-   newer head deploys it.
+4. **Freshness.** Run the resolver logic again, in-process. It must answer
+   `deploy: true` with the same identity in every field: SHA, run id, run
+   attempt and both artifact ids.
+   - If the head moved, stop with exit 0 and a notice in the job summary,
+     before any `wrangler` call. The run for the newer head deploys it.
+   - If the SHA is the same but any other field differs (a re-run, or a
+     replaced artifact), stop with exit 1 before any `wrangler` call. The
+     next run resolves afresh.
 5. **Deploy.** Run `node
-   trusted/tools/deploy/node_modules/wrangler/bin/wrangler.js deploy
-   --config $RUNNER_TEMP/candidate/wrangler.json --tag <sha> --message
-   <sha>`, with `candidate/` as the working directory. Then record the
-   version id that `wrangler` prints. The exact form of that line is
-   measured in A3 (M-C). A missing id is exit 1.
+   $GITHUB_WORKSPACE/trusted/tools/deploy/node_modules/wrangler/bin/wrangler.js
+   deploy --config $RUNNER_TEMP/candidate/wrangler.json --tag <sha>
+   --message <sha>`, with `$RUNNER_TEMP/candidate` as the working
+   directory.
+   - Every path the script passes to a child is absolute, resolved before
+     the child starts.
+   - It then records the version id `wrangler` prints. The id must match
+     the format M-C records (until then, a UUID). The exact form of that
+     line is measured in A3 (M-C). A missing or malformed id is exit 1.
 6. **Check staging,** unless `--bootstrap`. Run `node
-   trusted/tools/check-live.mjs https://staging.ironafs.org --staging
+   $GITHUB_WORKSPACE/trusted/tools/check-live.mjs
+   https://staging.ironafs.org --staging
    --candidate $RUNNER_TEMP/candidate/assets --header-env
    STAGING_GATE_KEY`.
    - There is no `--expect-country`. The runner's location is not
@@ -534,25 +555,41 @@ step.
   - `ON`, `On` and `on ` (trailing space) are refused.
   - Shell metacharacters in `head_branch` are treated as data.
 - **The handoff, end to end** (`tests/build/deploy-run.test.mjs`).
-  `deploy.mjs` runs against the fake GitHub API, with fake `gh`,
-  `wrangler` and `check-live` executables on `PATH`. Each fake records its
-  arguments and environment.
+  `deploy.mjs` runs from a fixture laid out like the job:
+  - a `$GITHUB_WORKSPACE` holding `trusted/` and `candidate-src/`;
+  - a separate `$RUNNER_TEMP`;
+  - a working directory that is neither.
+
+  The fake `wrangler` and `check-live` are Node entry points placed at the
+  production paths, `trusted/tools/deploy/node_modules/wrangler/bin/wrangler.js`
+  and `trusted/tools/check-live.mjs`. The fake GitHub API serves the runs
+  and the artifact downloads. Each fake records its arguments, its working
+  directory and its environment.
   - **The passing case asserts:**
-    - the exact repository, run id, artifact names and SHA in the `gh`
-      calls;
+    - the exact repository, run id, run attempt, artifact ids and SHA in
+      the API calls;
     - one `wrangler` call, with the explicit path, `--config`, `--tag` and
       `--message`;
     - one `check-live` call, with the URL first;
     - each child's environment holds only its allowlisted variables, and no
-      secret reaches `gh` or appears in any output.
+      secret reaches a child it is not allowlisted for, or appears in any
+      output.
   - **Zero `wrangler` calls for each of these:**
     - the head moved between resolve and freshness;
     - an inventory mismatch (a page removed, a byte changed, a file added);
     - a symlink, a dot-file, `_worker.js`, `_routes.json` or `_redirects`;
     - a file written outside `assets/`;
     - each disallowed key in `wrangler.jsonc`, including `build`.
+  - **Zero `wrangler` calls, and exit 1,** when the SHA is unchanged but
+    the run attempt or an artifact id changed.
+  - **Exit 1** when `wrangler` prints no version id, or a malformed one.
+  - **An archive entry** with `..`, an absolute path or a link is refused.
+  - **An overwritten protected file** is caught (same name, new bytes).
   - **Bootstrap:** no `check-live` call, and the summary says it was
     skipped.
+  - **The workflow wiring.** A test reads the workflow and runs the job's
+    `if:` expressions against resolver outputs. When `deploy` is `false`, or
+    an output is missing, no step after the resolver runs.
   - **A failing `check-live`:** exit 1, and a 3 gives a warning.
 - **The workflow** (parsed as YAML):
   - steps 3–5 carry the resolver condition;
@@ -583,7 +620,9 @@ step.
   - Z5 created at position 1, and `verify` failing when it is not first.
   - Refusal on a foreign `skip` rule.
   - A missing or malformed key stops before any request.
-  - A ref or rule id that fails its pattern prints as `<unprintable>`.
+  - A rule id that fails its pattern prints as `<unprintable>`.
+  - A foreign rule whose ref is a synthetic rotated key: the key appears in
+    no output.
 - **`check-live`.**
   - `--candidate` against a `dist-cloudflare/` fixture.
   - `--header-env`:
@@ -634,3 +673,12 @@ step.
 - Every probe carries the gate key, set only on requests to the staging
   origin.
 - "Retiring Z5", once its two checks pass.
+- Three procedures deferred from A2's review to #12, with the refutation
+  seat's agreement, each worded there as a runbook requirement:
+  - how the browser probes keep the gate header off every redirect to
+    another origin, with a browser fixture that proves it;
+  - if M-E fails, closing staging at the edge (removing the route or
+    blocking at the zone), and confirming through an already-resolved
+    address that the Worker is unreachable, before removing the DNS record;
+  - before retiring Z5, draining every `deploy-staging` job that is queued,
+    waiting for approval or running, and confirming the queue is empty.
