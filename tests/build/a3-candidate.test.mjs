@@ -181,6 +181,7 @@ async function drain(t, remaining = 100) {
       res.setHeader('X-RateLimit-Reset', String(state.reset / 1000));
     };
     state.before(path, params);
+    if (state.disconnect) { res.destroy(); return; }
     if (state.throttled) { limit(); res.writeHead(state.throttled, { 'Retry-After': '900' }).end(); return; }
     let body;
     const page = (items, key) => {
@@ -325,6 +326,25 @@ test('two drains charge 304s, reserve the last scan and wait for a reported rese
   state.reset += 60 * minute;
   state.remaining = 60;
   assert.ok((await next.scan('start', { ...views, older: [1, 2] })).complete);
+});
+
+test('watch retries an unknown allowance after the first GET disconnects', async t => {
+  const { state, calls, start } = await drain(t);
+  const watch = start();
+  state.disconnect = true;
+  const failed = await watch.scan('start', views);
+  assert.ok(!failed.complete && !failed.ready);
+  assert.equal(failed.requests, 1);
+  state.disconnect = false;
+  state.now += 9 * minute;
+  const held = await watch.scan('start', views);
+  assert.ok(held.wait && !held.complete && !held.ready);
+  assert.equal(calls.length, 1);
+  state.now += minute;
+  const recovered = await watch.scan('start', views);
+  assert.ok(recovered.complete && !recovered.ready && recovered.remaining > 0);
+  assert.equal(failed.remaining, null);
+  assert.equal(failed.retry, state.now);
 });
 
 for (const code of [403, 429]) test('watch stops on HTTP ' + code + ' and honors retry delay', async t => {

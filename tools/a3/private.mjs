@@ -83,26 +83,33 @@ async function prompt(name, { input = process.stdin, output = process.stderr, si
   const bytes = Buffer.alloc(4096);
   let size = 0;
   let timer;
+  let finish;
   let cancel;
   let receive;
   try {
     input.setRawMode(true);
     requireValue(input.isRaw === true);
     return await new Promise((resolve, reject) => {
+      let ending;
       cancel = () => reject(stopped());
       receive = chunk => {
         try {
           requireValue(Buffer.isBuffer(chunk));
           for (let i = 0; i < chunk.length; i++) {
             const byte = chunk[i];
+            if (ending) requireValue(ending === 13 && byte === 10);
             if (byte === 10 || byte === 13) {
-              requireValue(i === chunk.length - 1);
-              const value = bytes.toString('ascii', 0, size);
-              requireValue(pattern.test(value));
-              return resolve(value);
+              ending = byte;
+              continue;
             }
             requireValue(byte >= 32 && byte <= 126 && size < bytes.length);
             bytes[size++] = byte;
+          }
+          if (ending && !finish) {
+            const value = bytes.toString('ascii', 0, size);
+            requireValue(pattern.test(value));
+            // Check the rest of this input turn, including a split CRLF.
+            finish = setImmediate(resolve, value);
           }
         } catch {
           cancel();
@@ -122,6 +129,7 @@ async function prompt(name, { input = process.stdin, output = process.stderr, si
   } finally {
     bytes.fill(0);
     clearTimeout(timer);
+    clearImmediate(finish);
     try {
       input.pause();
       if (cancel) {

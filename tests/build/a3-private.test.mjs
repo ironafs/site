@@ -83,6 +83,29 @@ test('no echo, one prompt per private input, wiped on return', async () => {
   tty.check(4);
 });
 
+test('private input accepts one trailing line ending across chunk boundaries', async () => {
+  for (const parts of [[key + '\n'], [key + '\r\n'], [key, '\r\n'], [key + '\r', '\n'], [key, '\n']]) {
+    const chunks = parts.map(part => Buffer.from(part));
+    const tty = terminal(input => {
+      for (const chunk of chunks) input.emit('data', chunk);
+    });
+    assert.ok(await api.withInputs(['gate'], inputs => inputs.gate === key, tty));
+    assert.ok(chunks.every(chunk => chunk.every(byte => byte === 0)));
+    tty.check();
+  }
+});
+
+test('private input refuses controls and extra data after a line ending', async () => {
+  for (const parts of [['\t\n'], ['\r\nx'], ['\n\n'], ['\r\r\n'], ['\r', '\nx'], ['\n', 'x']]) {
+    const tty = terminal(input => {
+      input.emit('data', Buffer.from(key));
+      for (const part of parts) input.emit('data', Buffer.from(part));
+    });
+    await assert.rejects(api.withInputs(['gate'], () => true, tty), refused);
+    tty.check();
+  }
+});
+
 for (const [name, field, value, result] of [
   ['current gate', 'gate', key, inputs => inputs.gate],
   ['old gate', 'gate', key, () => ({ nested: [old] })],

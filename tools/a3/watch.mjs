@@ -95,8 +95,8 @@ export function watcher({ off, origin = 'https://api.github.com', clock = Date.n
     let received = false;
     try {
       const result = await apiGet(origin, '/repos/ironafs/site' + path, { etag: cached?.etag, signal }, response => {
-        limits(allowance, response, clock());
         received = true;
+        limits(allowance, response, clock());
         const etag = response.headers.etag;
         if (response.status === 304) {
           check(cached && (!etag || etag === cached.etag));
@@ -113,9 +113,11 @@ export function watcher({ off, origin = 'https://api.github.com', clock = Date.n
       cache.set(path, result);
       return result.value;
     } catch (error) {
-      // Do not bootstrap a second unknown budget after a failed first GET.
-      if (!received && allowance.remaining === null) {
-        allowance.remaining = 0;
+      if (allowance.remaining === null) {
+        // A missing response gives no reset time. Wait one poll interval
+        // before trying again, while still refusing invalid limit headers.
+        if (received) allowance.remaining = 0;
+        else allowance.retry = Math.max(allowance.retry, clock() + 10 * minute);
       }
       throw error;
     }
