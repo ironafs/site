@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { zoneRulesCommand } from '../../tools/zone-rules.mjs';
-import { rulesCommand, rulesSession, submitRules } from '../../tools/a3/rules.mjs';
+import { rulesCommand, rulesMain, rulesSession, submitRules } from '../../tools/a3/rules.mjs';
 import { refused, sessionTests, terminal } from '../fixtures/a3.mjs';
 import { temp } from '../fixtures/deploy.mjs';
 import { cache, firewall, gate, phases, response, rotated, rulesetsFixture, zone } from '../fixtures/rulesets-api.mjs';
@@ -57,6 +57,79 @@ async function setup(t, initial = {}, retired = false) {
   };
   return { ...api, children, run, options, stop: session.close };
 }
+
+const privateBody = `fixture body ${zone} ${credential} ${gate}`;
+const privateRule = { ...foreign, description: privateBody, expression: privateBody };
+const privateError = code => ({ success: false, errors: [{ code, message: privateBody }, { code: 12345 }] });
+const listOf = result => ({ success: true, errors: [], result });
+const reply = (status, body, headers) => res => res.writeHead(status, { 'X-Fixture': privateBody, ...headers })
+  .end(typeof body === 'string' ? body : JSON.stringify({ detail: privateBody, ...body }));
+const listReply = (...args) => call => !call.path.includes('/phases/') && reply(...args);
+const phaseReply = (...args) => call => call.path.includes(firewall) && reply(...args);
+
+for (const [name, reason, fixture] of [
+  ['list HTTP error', 'list: status 403 code 10000', { beforeCall: listReply(403, privateError(10000)) }],
+  ['list invalid error code', 'list: status 403 code <unprintable>', { beforeCall: listReply(403, privateError(100000000)) }],
+  ['list invalid JSON', 'list: malformed body', { beforeCall: listReply(200, privateBody) }],
+  ['list malformed result', 'list: malformed body', { beforeCall: listReply(200, listOf([{ id: privateBody }])) }],
+  ['list Link header', 'list: Link header', { beforeCall: listReply(200, listOf([]), { Link: privateBody }) }],
+  ['list pagination', 'list: pagination present', {
+    beforeCall: listReply(200, { ...listOf([]), result_info: { cursors: { after: privateBody }, total_count: 0 } }),
+  }],
+  ['phase HTTP error', `phase ${firewall}: status 404 code 10004`, { beforeCall: phaseReply(404, privateError(10004)) }],
+  ['phase malformed 200', `phase ${firewall}: status 200 code <unprintable>`, {
+    beforeCall: phaseReply(200, listOf({ rules: privateBody })),
+  }],
+  ['list and entry point disagree', `phase ${firewall}: list and entry point disagree`, {
+    initial: { [firewall]: [privateRule] }, onRead: (_, state) => ({ ...state, id: zone, version: privateBody }),
+  }],
+  ['all phases present', 'no absent phase (present: 3)', { initial: { [firewall]: [privateRule], [cache]: [], [response]: [] } }],
+  ['managed refs on first read', 'managed refs already installed (count: 1)', {
+    initial: { [firewall]: [...golden[firewall], privateRule] },
+  }],
+  ['duplicate rule ids', `phase ${firewall}: duplicate rule ids (count: 1)`, {
+    initial: { [firewall]: [{ ...privateRule, id: zone }, { ...privateRule, id: zone }] },
+  }],
+  ['invalid rule id', `phase ${firewall}: invalid rule id or version (count: 1)`, {
+    initial: { [firewall]: [{ ...privateRule, id: privateBody }] },
+  }],
+  ['invalid rule version', `phase ${firewall}: invalid rule id or version (count: 1)`, {
+    initial: { [firewall]: [{ ...privateRule, version: privateBody }] },
+  }],
+  ['foreign rule blocks ordering', `phase ${firewall}: foreign conflict`, {
+    initial: { [firewall]: [privateRule, ...golden[firewall]] },
+  }],
+  ['plan would change a rule', `phase ${firewall}: foreign conflict`, {
+    initial: { [firewall]: [{ ...golden[firewall][0], expression: privateBody }, privateRule] },
+  }],
+  ['foreign skip', `phase ${firewall}: foreign conflict`, {
+    initial: { [firewall]: [{ ...privateRule, action: 'skip' }] },
+  }],
+  ['no session', 'session', { stop: true }],
+  ['comparison refused', 'session', { verb: 'plan' }],
+  ['input reflection', 'input', { token: `${credential}-${zone}-${gate}` }],
+  ['unexpected failure', 'unknown', {
+    initial: { [firewall]: [privateRule] }, onRead: (_, state) => ({ ...state, rules: [...state.rules, null] }),
+  }],
+]) test('diagnostic for ' + name, async t => {
+  const api = await setup(t, fixture.initial);
+  if (fixture.beforeCall) api.hooks.beforeCall = fixture.beforeCall;
+  if (fixture.onRead) api.hooks.onRead = fixture.onRead;
+  if (fixture.stop) await api.stop();
+  const tty = terminal(zone, fixture.token ?? credential, gate);
+  const stdout = [];
+  const stderr = [];
+  const code = await rulesMain([fixture.verb ?? 'inspect'], { ...api.options, ...tty }, {
+    log: line => stdout.push(line), error: line => stderr.push(line),
+  });
+  for (const value of [zone, credential, gate, 'fixture body', privateBody]) {
+    assert.ok(![...stdout, ...stderr, tty.output.text].some(line => line.includes(value)), 'private fixture data was printed');
+  }
+  assert.deepEqual(stdout, []);
+  assert.equal(code, 1);
+  assert.deepEqual(stderr, ['Rules observation incomplete', 'reason: ' + reason]);
+  assert.ok(api.calls.every(call => call.method === 'GET'));
+});
 
 test('independent GET-only discovery, five adds, apply in order, separate verify and receipt', async t => {
   const { run, calls, children } = await setup(t, { [firewall]: [foreign] });
