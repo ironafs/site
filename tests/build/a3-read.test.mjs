@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import https from 'node:https';
 import test from 'node:test';
 import * as privateApi from '../../tools/a3/private.mjs';
-import { readSession, submitRoutes } from '../../tools/a3/read.mjs';
-import { refused, sessionTests } from '../fixtures/a3.mjs';
+import { readCommand, readSession, submitRoutes } from '../../tools/a3/read.mjs';
+import { refused, sessionTests, terminal } from '../fixtures/a3.mjs';
 import { dry, fixture, nextVersion, other, route, routes, script, version } from '../fixtures/a3-read.mjs';
 import { sha } from '../fixtures/deploy.mjs';
 
@@ -35,6 +36,41 @@ test('private transport refuses other origins and paths before dispatch and filt
   }
   assert.equal(calls.length, 0);
   await assert.rejects(get(deployments, () => ({ nested: [state.read] })), refused);
+  assert.deepEqual(calls, [deployments]);
+});
+
+for (const [fault, read] of [
+  ['missing value', undefined],
+  ['non-string', 1234567],
+  ['overlong value', 'x'.repeat(4097)],
+  ['CRLF', 'invalid\r\nvalue'],
+  ['whitespace', 'invalid value'],
+  ['printable non-bearer characters', 'invalid:value!'],
+  ['gate key', 'a'.repeat(64)],
+]) {
+  test('readGet refuses ' + fault + ' before dispatch', async t => {
+    await fixture(t);
+    await assert.rejects(privateApi.readGet(deployments, { read }, () => true), refused);
+    assert.equal(https.request.mock.callCount(), 0);
+  });
+}
+
+test('readGet refuses an aborted signal before dispatch', async t => {
+  const { state } = await fixture(t);
+  const options = { read: state.read, signal: AbortSignal.abort() };
+  await assert.rejects(privateApi.readGet(deployments, options, () => true), refused);
+  assert.equal(https.request.mock.callCount(), 0);
+});
+
+test('readGet rejects a chunked response with trailers', async t => {
+  const { state, calls } = await fixture(t);
+  state.respond = (_, reply) => {
+    reply.writeHead(200, { 'Transfer-Encoding': 'chunked', Trailer: 'X-Extra' });
+    reply.write('{}');
+    reply.addTrailers({ 'X-Extra': 'extra' });
+    return reply.end();
+  };
+  await assert.rejects(privateApi.readGet(deployments, { read: state.read }, () => true), refused);
   assert.deepEqual(calls, [deployments]);
 });
 
@@ -103,6 +139,15 @@ test('reflected read token cannot become a route message or a version request', 
   state.deployments[0].versions[0].version_id = nextVersion;
   await assert.rejects(run('active'), refused);
   assert.equal(calls.at(-1), deployments);
+});
+
+test('a reflected zone id is refused before the route message crosses IPC', async t => {
+  const { state, run, calls, messages } = await fixture(t);
+  const zone = routes.split('/')[4];
+  state.routes = [{ ...other, id: zone }];
+  await assert.rejects(run('routes', 'empty'), refused);
+  assert.deepEqual(calls, [routes + 1, routes + 1]);
+  assert.equal(messages.length, 0);
 });
 
 test('a private value in a constructed request path stops before dispatch', async t => {
@@ -247,6 +292,71 @@ for (const fault of ['replacement', 'other field', 'other route', 'lost']) {
     if (fault === 'other route') state.routes.shift();
     if (fault === 'lost') await session.close();
     await assert.rejects(run('routes'), refused);
+    if (fault === 'lost') {
+      assert.match(state.output, /local read session/i);
+      assert.doesNotMatch(state.output, /token permissions/i);
+    }
+  });
+}
+
+test('bundle identifies a local dry run failure before any API read', async t => {
+  const { state, calls } = await fixture(t);
+  const tty = terminal(script.split('/')[4], state.read);
+  const dry = () => { throw new Error('Missing dry bundle'); };
+  await assert.rejects(readCommand(['bundle'], { ...tty, dry }), refused);
+  assert.match(tty.output.text, /local dry run/i);
+  assert.doesNotMatch(tty.output.text, /token permissions/i);
+  assert.equal(calls.length, 0);
+});
+
+const singlePage = { page: 1, total_pages: 1, count: 1, total_count: 1 };
+function workerReply(state, path, fields) {
+  state.respond = (url, reply) => {
+    if (url !== path) return;
+    const result = path === deployments ? { deployments: state.deployments } : state.metadata;
+    return reply.end(JSON.stringify({ success: true, result, ...fields }));
+  };
+}
+
+test('deployments accept a complete page with or without optional counts', async t => {
+  const { run, state } = await fixture(t);
+  for (const info of [singlePage, { total_count: 1 }]) {
+    workerReply(state, deployments, { result_info: info });
+    assert.equal((await run('active')).version, version);
+  }
+});
+
+test('version metadata rejects pagination on a single object', async t => {
+  const { run, state } = await fixture(t);
+  workerReply(state, metadata, { result_info: singlePage });
+  await assert.rejects(run('active'), refused);
+});
+
+for (const [endpoint, path] of [['deployments', deployments], ['version metadata', metadata]]) {
+  for (const [fault, fields] of [
+    ['multiple pages', { result_info: { ...singlePage, total_pages: 2 } }],
+    ['truncation', { result_info: { ...singlePage, total_count: 2 } }],
+    ['wrong page', { result_info: { ...singlePage, page: 2 } }],
+    ['next link', { next: 'more' }],
+    ['cursor', { result_info: { ...singlePage, cursor: 'more' } }],
+    ['after cursor', { result_info: { ...singlePage, cursors: { after: 'more' } } }],
+  ]) {
+    test(endpoint + ' rejects ' + fault, async t => {
+      const { run, state, calls } = await fixture(t);
+      // Give complete() a valid list so only the named pagination fault can reject the response.
+      if (path === metadata) state.metadata.deployments = state.deployments;
+      workerReply(state, path, fields);
+      await assert.rejects(run('active'), refused);
+      assert.equal(calls.at(-1), path);
+    });
+  }
+}
+
+for (const change of [{ count: 2 }, ...[0, -1, 0.5, false, '', null].map(total_pages => ({ total_pages }))]) {
+  test('deployments reject invalid ' + JSON.stringify(change), async t => {
+    const { run, state } = await fixture(t);
+    workerReply(state, deployments, { result_info: { ...singlePage, ...change } });
+    await assert.rejects(run('active'), refused);
   });
 }
 

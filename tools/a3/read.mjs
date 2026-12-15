@@ -87,7 +87,8 @@ function complete(reply) {
   if (info !== undefined) {
     const list = result.deployments;
     check(Array.isArray(list) && info.total_count === list.length && (info.page ?? 1) === 1 &&
-      (info.total_pages ?? 1) <= 1);
+      (info.total_pages === undefined || (Number.isSafeInteger(info.total_pages) && info.total_pages === 1)) &&
+      (info.count === undefined || info.count === list.length));
   }
   return result;
 }
@@ -140,10 +141,9 @@ async function modulesFrom({ headers, body }, version, expected, unbound) {
   return modules;
 }
 
-async function readWorker(verb, account, request, unbound, dry = dryBundle) {
+async function readWorker(verb, account, request, unbound, expected) {
   const prefix = '/client/v4/accounts/' + account + '/workers/scripts/' + script;
   const get = (path, parse) => request(prefix + path, parse);
-  const expected = verb === 'bundle' ? await dry() : undefined;
   const before = await active(get);
   const { version, sha } = before;
   if (verb === 'active') return { version, sha, percentage: 100 };
@@ -163,19 +163,26 @@ export function readCommand(args, options = {}) {
     const fields = verb === 'routes' ? ['zone', 'routes', 'read'] : ['account', 'read'];
     refusal = 'Read refused. Valid inputs and a read token are required.';
     return withInputs(fields, async ({ zone, routes: mode, account, read }) => {
+      let expected;
+      if (verb === 'bundle') {
+        refusal = 'Bundle inconclusive. Check the local dry run.';
+        const { dry = dryBundle } = options;
+        expected = await dry();
+      }
       refusal = 'Read inconclusive. Check the read token permissions and the evidence.';
       const denied = () => { refusal = 'Read token expired or rejected. Stop the read.'; };
       const get = (path, parse) => readGet(path, { read, signal, denied }, parse);
       if (verb === 'routes') {
         const pages = await routePages(get, zone);
         check(same(pages, await routePages(get, zone)));
+        refusal = 'Route comparison failed. Check the local read session and baseline.';
         return submitRoutes({ mode, routes: pages.flat() }, { ...options, secrets: [zone, read], signal });
       }
       const unbound = () => {
         refusal = 'Bundle inconclusive. Content is not bound to the active version.';
         throw new Error(refusal);
       };
-      return readWorker(verb, account, get, unbound, options.dry);
+      return readWorker(verb, account, get, unbound, expected);
     }, { ...options, signal });
   }).catch(error => {
     (options.output ?? process.stderr).write(refusal + '\n');
