@@ -33,6 +33,7 @@ export async function rulesetsFixture(t, initial = {}) {
     const call = { method: req.method, path: req.url, body, auth: req.headers.authorization };
     calls.push(call);
     const injected = state.beforeCall(call, state);
+    if (typeof injected === 'function') return injected(res);
     if (injected) return fail(...injected);
     if (req.method === 'GET' && req.url.startsWith(path + '/phases/') && req.url.endsWith('/entrypoint')) {
       const phase = req.url.slice((path + '/phases/').length, -'/entrypoint'.length);
@@ -45,7 +46,8 @@ export async function rulesetsFixture(t, initial = {}) {
       rulesets.set(body.phase, ruleset);
       return ok(ruleset);
     }
-    const [, id, target] = /^\/([0-9a-f]{32})\/rules(?:\/([0-9a-f]{32}))?$/.exec(req.url.slice(path.length)) ?? [];
+    const suffix = req.url.startsWith(path) ? req.url.slice(path.length) : '';
+    const [, id, target] = /^\/([0-9a-f]{32})\/rules(?:\/([0-9a-f]{32}))?$/.exec(suffix) ?? [];
     const ruleset = [...rulesets.values()].find(item => item.id === id);
     if (ruleset) {
       const { rules } = ruleset;

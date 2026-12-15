@@ -98,23 +98,65 @@ const foreignRules = rules => rules.filter(rule => !owned(rule.ref));
 const differs = (current, desired) => fields.filter(field => !isDeepStrictEqual(
   field === 'enabled' && !Object.hasOwn(current, field) ? true : current[field], desired[field]));
 
+function excludesStaging(expression) {
+  const clauses = [];
+  let depth = 0;
+  let start = 0;
+  let outer = expression.startsWith('(');
+  // Consume complete quoted strings before looking for logical operators.
+  const tokens = /\br(#*)"[\s\S]*?"\1|\br#*"|"(?:[^"\\]|\\[\s\S])*"|["()]|\b(?:and|or|xor)\b|&&|\|\||\^\^/gi;
+  for (const match of expression.matchAll(tokens)) {
+    const [raw, hashes] = match;
+    const { index } = match;
+    const token = raw.toLowerCase();
+    if (hashes !== undefined || (token.startsWith('"') && token !== '"')) continue;
+    if (token === '"' || token.startsWith('r')) return false;
+    if (token === '(') depth++;
+    else if (token === ')') {
+      depth--;
+      if (depth < 0) return false;
+      if (depth === 0 && outer) {
+        // A pair enclosing the entire expression may hide its top-level operators.
+        if (index === expression.length - 1) return excludesStaging(expression.slice(1, -1).trim());
+        outer = false;
+      }
+    } else if (depth === 0) {
+      if (token !== 'and' && token !== '&&') return false;
+      clauses.push(expression.slice(start, index).trim());
+      start = index + token.length;
+    }
+  }
+  if (depth !== 0) return false;
+  if (clauses.length) {
+    clauses.push(expression.slice(start).trim());
+    return clauses.some(excludesStaging);
+  }
+  const host = /^http\.host\s+eq\s+"([a-z0-9.-]+)"$/i.exec(expression);
+  return host !== null && host[1].toLowerCase() !== staging;
+}
+
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
 function assertPrecedenceIsResolvable(phase, rule, desired) {
   if (phase === phases.firewall) {
     if (rule.action === 'skip') throw new RulesError(phase + ' ' + safeId(rule) + ' foreign skip', 2);
     return;
   }
   if (rule.enabled === false) return;
-  const expression = typeof rule.expression === 'string' ? rule.expression.trim().replace(/^\((.*)\)$/, '$1') : '';
-  const hostOnly = /^http\.host eq "([a-z0-9.-]+)"$/.exec(expression);
-  if (hostOnly && hostOnly[1] !== staging) return;
+  const expression = typeof rule.expression === 'string' ? rule.expression.trim() : '';
+  if (excludesStaging(expression)) return;
   const unresolved = () => { throw new RulesError(phase + ' ' + safeId(rule) + ' unresolved precedence', 2); };
+  const matching = desired.filter(item => item.expression === expression || item.expression.slice(1, -1) === expression);
   if (phase === phases.request) {
-    if (rule.action !== 'set_cache_settings') unresolved();
+    const parameters = rule.action_parameters;
+    if (rule.action !== 'set_cache_settings' || !isRecord(parameters) ||
+      !matching.some(item => Object.keys(parameters).every(key => Object.hasOwn(item.action_parameters, key)))) unresolved();
     return;
   }
-  if (rule.action !== 'rewrite' || !rule.action_parameters?.headers) unresolved();
-  const names = Object.keys(rule.action_parameters.headers).map(name => name.toLowerCase());
-  const modified = desired.filter(item => item.expression.slice(1, -1) === expression)
+  const headers = rule.action_parameters?.headers;
+  if (rule.action !== 'rewrite' || !isRecord(headers)) unresolved();
+  const names = Object.keys(headers).map(name => name.toLowerCase());
+  const modified = matching
     .flatMap(item => Object.keys(item.action_parameters.headers).map(name => name.toLowerCase()));
   const controlled = new Set(['set-cookie', 'location', 'content-type', 'allow',
     ...desired.flatMap(item => Object.keys(item.action_parameters.headers).map(name => name.toLowerCase()))]);

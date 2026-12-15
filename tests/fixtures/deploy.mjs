@@ -52,7 +52,11 @@ export async function githubFixture(t, head = sha) {
 
 export function command(file, args, options) {
   return new Promise(resolve => {
-    execFile(file, args, options, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }));
+    execFile(file, args, options, (error, stdout, stderr) => resolve({
+      code: error ? (error.code ?? error.signal ?? 1) : 0,
+      signal: error?.signal ?? null,
+      stdout, stderr,
+    }));
   });
 }
 

@@ -41,37 +41,36 @@ test('a deploy-only automatic rerun with saved eligibility and the switch off ca
   assert.equal(evaluate(deploy.if, context), false);
 });
 
-test('the queue retains a pending newer job when a delayed job uses an older candidate format', async t => {
+test('a delayed automatic workflow never deploys a newer head from its older checkout', async t => {
   const { state, env } = await githubFixture(t);
   const directory = temp(t);
-  // The newer head passed CI while a deploy occupied the group. The earlier job reached it last.
   state.head = newer;
   state.runs = [workRun(newer)];
   state.artifacts = artifactsFor(newer);
-  const pending = [];
-  const enqueue = job => {
-    if (deploy.concurrency.queue !== 'max') pending.length = 0;
-    pending.push(job);
-  };
-  enqueue({ workflowSha: newer, format: 2 });
-  enqueue({ workflowSha: sha, format: 1 });
-  const attempted = [];
-  const deployed = [];
-  for (const [i, job] of pending.entries()) {
-    const output = join(directory, 'output-' + i);
+  assert.equal(deploy.concurrency.queue, 'max');
+  assert.match(read('docs/hosting-checks.md'), /queue fills[\s\S]*dispatch/);
+
+  // The current workflow gets the first slot. An older workflow reached the retained queue later.
+  for (const workflowSha of [newer, sha]) {
+    const output = join(directory, 'output-' + workflowSha);
+    const summary = join(directory, 'summary-' + workflowSha);
     const result = await node('tools/deploy/resolve.mjs', [], { env: {
-      ...env, GITHUB_OUTPUT: output, UPSTREAM_SHA: job.workflowSha, DEPLOY_MODE: 'auto',
+      ...env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary,
+      WORKFLOW_SHA: evaluate(candidate.env.WORKFLOW_SHA, { github: { sha: workflowSha } }), DEPLOY_MODE: 'auto',
     } });
     assert.equal(result.code, 0, result.stderr);
     const selected = lines(readFileSync(output, 'utf8'));
-    assert.equal(selected.sha, newer, 'even delayed jobs resolve the current candidate');
-    attempted.push(job.workflowSha);
-    // The new candidate advertises a layout older frozen deploy tooling cannot unpack.
-    if (job.format === 2) deployed.push(selected.sha);
+    const running = gated.filter(step => evaluate(step.if, { steps: { candidate: { outputs: selected } } }));
+    if (workflowSha === newer) {
+      assert.equal(selected.sha, newer);
+      assert.equal(selected.ready, 'true');
+      assert.equal(running.length, 3);
+    } else {
+      assert.deepEqual(selected, { deploy: 'false' });
+      assert.match(readFileSync(summary, 'utf8'), /head of main differs from the workflow checkout/);
+      assert.deepEqual(running, []);
+    }
   }
-  assert.deepEqual(deployed, [newer]);
-  assert.deepEqual(attempted, [newer, sha]);
-  assert.match(read('docs/hosting-checks.md'), /queue fills[\s\S]*dispatch/);
 });
 
 test('only a complete ready identity runs the three gated steps and all arguments use its outputs', () => {
@@ -120,15 +119,35 @@ test('workflow wiring keeps credentials in the deploy step and scopes both jobs'
   assert.equal(deploy.needs, 'eligible');
   assert.equal(deploy.concurrency.group, 'deploy-staging');
   assert.equal(deploy.concurrency['cancel-in-progress'], false);
+  for (const scope of [workflow, eligible, deploy]) {
+    assert.doesNotMatch(JSON.stringify(scope.env ?? {}), /\bsecrets\b|CLOUDFLARE_API_TOKEN|STAGING_GATE_KEY|GITHUB_TOKEN/i);
+  }
   for (const [mode, name] of [['auto', 'staging'], ['manual', 'staging-manual']]) {
     assert.equal(evaluate(deploy.environment, { needs: { eligible: { outputs: { mode } } } }), name);
   }
   const eligibleCommand = eligible.steps.at(-1);
   assert.equal(eligibleCommand.run, 'bash trusted/tools/deploy/eligible.sh');
-  assert.equal(eligibleCommand.env.STAGING_DEPLOY, '${{ vars.STAGING_DEPLOY }}');
-  assert.equal(eligibleCommand.env.STAGING_BOOTSTRAP, '${{ vars.STAGING_BOOTSTRAP }}');
-  assert.equal(eligibleCommand.env.DISPATCH_SHA, '${{ inputs.sha }}');
+  assert.equal(eligible.outputs.mode, '${{ steps.eligible.outputs.mode }}');
+  assert.equal(eligible.outputs.bootstrap, '${{ steps.eligible.outputs.bootstrap }}');
+  assert.deepEqual(eligibleCommand.env, {
+    GITHUB_TOKEN: '${{ github.token }}',
+    UPSTREAM_PATH: '${{ github.event.workflow_run.path }}',
+    UPSTREAM_CONCLUSION: '${{ github.event.workflow_run.conclusion }}',
+    UPSTREAM_EVENT: '${{ github.event.workflow_run.event }}',
+    UPSTREAM_BRANCH: '${{ github.event.workflow_run.head_branch }}',
+    UPSTREAM_REPOSITORY: '${{ github.event.workflow_run.head_repository.full_name }}',
+    UPSTREAM_SHA: '${{ github.event.workflow_run.head_sha }}',
+    STAGING_DEPLOY: '${{ vars.STAGING_DEPLOY }}',
+    DISPATCH_SHA: '${{ inputs.sha }}',
+    DISPATCH_BOOTSTRAP: '${{ inputs.bootstrap }}',
+    STAGING_BOOTSTRAP: '${{ vars.STAGING_BOOTSTRAP }}',
+  });
   assert.equal(candidate.run, 'node trusted/tools/deploy/resolve.mjs');
+  assert.equal(candidate.env.GITHUB_TOKEN, '${{ github.token }}');
+  assert.equal(candidate.env.DEPLOY_MODE, '${{ needs.eligible.outputs.mode }}');
+  assert.equal(candidate.env.WORKFLOW_SHA, '${{ github.sha }}');
+  assert.equal(candidate.env.BOOTSTRAP, '${{ needs.eligible.outputs.bootstrap }}');
+  assert.equal(candidate.env.STAGING_BOOTSTRAP, '${{ vars.STAGING_BOOTSTRAP }}');
   for (const job of [eligible, deploy]) {
     assert.deepEqual(job.permissions, { actions: 'read', contents: 'read' });
     for (const step of job.steps) {
@@ -140,6 +159,7 @@ test('workflow wiring keeps credentials in the deploy step and scopes both jobs'
   }
   assert.equal(gated[1].run, 'npm ci --ignore-scripts');
   assert.equal(gated[1]['working-directory'], 'trusted/tools/deploy');
+  assert.equal(gated[2].env.GITHUB_TOKEN, '${{ github.token }}');
   assert.equal(gated[2].env.CLOUDFLARE_API_TOKEN, '${{ secrets.CLOUDFLARE_API_TOKEN }}');
   assert.equal(gated[2].env.STAGING_GATE_KEY, '${{ secrets.STAGING_GATE_KEY }}');
   assert.equal(gated[2].env.CLOUDFLARE_ACCOUNT_ID, '${{ vars.CLOUDFLARE_ACCOUNT_ID }}');

@@ -84,6 +84,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           DEPLOY_MODE: ${{ needs.eligible.outputs.mode }}
+          WORKFLOW_SHA: ${{ github.sha }}
           APPROVED_SHA: ${{ needs.eligible.outputs.sha }}
           APPROVED_RUN_ID: ${{ needs.eligible.outputs.run_id }}
           APPROVED_RUN_ATTEMPT: ${{ needs.eligible.outputs.run_attempt }}

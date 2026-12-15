@@ -14,7 +14,7 @@ async function fixture(t) {
   const { state, env: apiEnv } = await githubFixture(t);
   const output = join(dir, 'outputs');
   const summary = join(dir, 'summary');
-  const env = { ...apiEnv, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary };
+  const env = { ...apiEnv, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, DEPLOY_MODE: 'auto', WORKFLOW_SHA: sha };
   const run = async (overrides, eligible = false) => {
     for (const file of [output, summary]) writeFileSync(file, '');
     const options = { env: { ...env, ...overrides } };
@@ -151,4 +151,33 @@ test('manual dispatch requires main and a full SHA, and bootstrap is refused onc
   const approved = Object.fromEntries(Object.entries(identity).map(([field, value]) => ['APPROVED_' + field.toUpperCase(), value]));
   assert.deepEqual((await run({ ...approved, DEPLOY_MODE: 'manual', BOOTSTRAP: 'true', STAGING_BOOTSTRAP: 'closed' })).values,
     { deploy: 'false' });
+  assert.deepEqual((await run({ ...approved, DEPLOY_MODE: 'manual', BOOTSTRAP: 'true', STAGING_BOOTSTRAP: 'open' })).values, ready);
+});
+
+test('resolver rejects invalid job controls and automatic bootstrap before looking up a candidate', async t => {
+  const { state, run } = await fixture(t);
+  for (const value of [undefined, '', 'AUTO', 'manua']) {
+    const result = await run({ DEPLOY_MODE: value, BOOTSTRAP: 'true', STAGING_BOOTSTRAP: 'open' });
+    assert.equal(result.code, 1);
+    assert.deepEqual(result.values, {});
+  }
+  for (const value of ['TRUE', 'false ', '1']) {
+    const result = await run({ BOOTSTRAP: value });
+    assert.equal(result.code, 1);
+    assert.deepEqual(result.values, {});
+  }
+  for (const setting of ['closed', 'open']) {
+    const result = await run({ BOOTSTRAP: 'true', STAGING_BOOTSTRAP: setting });
+    assert.equal(result.code, 0);
+    assert.deepEqual(result.values, { deploy: 'false' });
+    assert.match(result.summary, /Bootstrap requires a manual deploy/);
+  }
+  assert.deepEqual(state.calls, []);
+  assert.deepEqual((await run({ BOOTSTRAP: '' })).values, ready);
+});
+
+test('the subprocess fixture reports signal termination as a failure', async () => {
+  const result = await command(process.execPath, ['-e', 'process.kill(process.pid, "SIGTERM")'], { env: {} });
+  assert.equal(result.code, 'SIGTERM');
+  assert.equal(result.signal, 'SIGTERM');
 });

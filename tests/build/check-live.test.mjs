@@ -210,10 +210,12 @@ test('a gated check uses the supplied Cloudflare candidate and reports the polic
     writeFileSync(file, body);
   }
   const requestMethods = new Set();
+  let missingGate = 0;
   const fixture = await startScriptedServer({
     candidate, staging: true, country: 'US',
     change: (probe, request) => {
-      if (request.headers['x-ironafs-staging'] === gate) requestMethods.add(request.method);
+      requestMethods.add(request.method);
+      if (request.headers['x-ironafs-staging'] !== gate) missingGate++;
     },
   });
   t.after(() => new Promise(resolve => fixture.server.close(resolve)));
@@ -221,6 +223,7 @@ test('a gated check uses the supplied Cloudflare candidate and reports the polic
   const result = await node('tools/check-live.mjs', args, { env: { FIXTURE_GATE: gate } });
   assert.equal(result.code, 0, result.stdout + result.stderr);
   assert.deepEqual(requestMethods, new Set(['GET', 'HEAD', 'POST', 'PUT']));
+  assert.equal(missingGate, 0, 'every request carries the gate header');
   assert.ok(fixture.requests.some(request => request.path === '/new/'));
   assert.ok(fixture.requests.some(request => request.path === '/new'));
   assert.equal(result.stdout.trimEnd().split('\n').at(-1), 'policy mode: opt-out');

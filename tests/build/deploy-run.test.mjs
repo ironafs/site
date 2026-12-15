@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { githubFixture, newer, node, repo, root, server, temp, token } from '../fixtures/deploy.mjs';
@@ -88,7 +88,9 @@ async function fixture(t, options = {}) {
     downloadCalls.push({ url: req.url, headers: req.headers });
     if (req.url === signed + '101') {
       options.duringDownload?.({ trusted, source, candidate });
-      if (options.secondRedirect) return res.writeHead(302, { Location: signed + '102' }).end();
+      if (options.secondRedirect) return res.writeHead(302, { Location: signed + 'redirected-assets' }).end();
+      res.writeHead(200).end(assetZip);
+    } else if (req.url === signed + 'redirected-assets') {
       res.writeHead(200).end(assetZip);
     } else if (req.url === signed + '102') {
       options.duringInventory?.({ trusted, source, candidate });
@@ -100,7 +102,7 @@ async function fixture(t, options = {}) {
     if (path === '/actions/runs/91/artifacts') options.duringLookup?.(state, { runner, candidate });
     const match = /^\/actions\/artifacts\/(10[12])\/zip$/.exec(path);
     if (!match) return false;
-    if (options.direct) res.writeHead(200).end(assetZip);
+    if (options.direct) res.writeHead(200).end(match[1] === '101' ? assetZip : manifestZip);
     else res.writeHead(302, { Location: origin + signed + match[1] }).end();
     return true;
   };
@@ -261,31 +263,52 @@ test('every same-SHA run or artifact identity change fails before Wrangler', asy
 
 test('invalid downloads, archive entries, assets, protected inputs and configs never call Wrangler', async t => {
   const plus = path => ({ ...baseAssets, [path]: 'unapproved bytes' });
+  const refusedArchive = ({ candidate, downloadCalls }) => {
+    assert.equal(existsSync(join(candidate, 'assets')), false);
+    assert.equal(downloadCalls.length, 1);
+  };
+  const refusedSnapshot = ({ state }) => assert.equal(state.calls.length, 2);
   const cases = [
-    ['API 200', { direct: true }], ['second redirect', { secondRedirect: true }],
+    ['API 200', { direct: true }, ({ state, downloadCalls }) => {
+      assert.equal(state.calls.length, 1);
+      assert.equal(downloadCalls.length, 0);
+    }],
+    ['second redirect', { secondRedirect: true }, ({ downloadCalls }) => assert.equal(downloadCalls.length, 1)],
     ['file missing', { assets: { _headers: baseAssets._headers } }],
     ['_headers absent and omitted from inventory', { assets: { 'index.html': 'page' }, manifest: { 'index.html': 'page' } }],
     ['file contents differ at the same size', { assets: { ...baseAssets, 'index.html': 'swap' } }],
     ['extra file', { assets: plus('extra.txt') }],
     ...['.secret.txt', '_worker.js', '_routes.json', '_redirects'].map(path => [path, { assets: plus(path), manifest: plus(path) }]),
-    ...['../escape', '/absolute'].map(path => [path, { assets: plus(path) }]),
-    ['link archive entry', { assets: plus('link'), link: 'link' }],
-    ['planted symlink', { duringInventory: ({ candidate }) => symlinkSync('_headers', join(candidate, 'assets/link')) }],
+    ...[['../escape', 'escape'], ['/absolute', 'absolute']].map(([path, name]) =>
+      [path, { assets: plus(path), manifest: plus(name) }, refusedArchive]),
+    ['link archive entry', { assets: plus('link'), manifest: plus('link'), link: 'link' }, refusedArchive],
+    ['planted symlink', {
+      manifest: { ...baseAssets, link: baseAssets._headers },
+      duringInventory: ({ candidate }) => symlinkSync('_headers', join(candidate, 'assets/link')),
+    }],
     ['extra file outside assets', { duringDownload: ({ candidate }) => write(join(candidate, 'unexpected.txt'), 'extra') }],
     ['overwrite copied Worker', { duringDownload: ({ candidate }) => write(join(candidate, 'worker/index.mjs'), 'changed') }],
-    ['overwrite trusted CLI', { duringDownload: ({ trusted }) => write(join(trusted, childPaths.wrangler), 'changed') }],
-    ['overwrite candidate config', { duringDownload: ({ source }) => write(join(source, 'wrangler.jsonc'), 'changed') }],
+    ['overwrite trusted CLI', {
+      duringDownload: ({ trusted }) => appendFileSync(join(trusted, childPaths.wrangler), '\n// changed\n'),
+    }, refusedSnapshot],
+    ['overwrite candidate config', {
+      duringDownload: ({ source }) => {
+        const path = join(source, 'wrangler.jsonc');
+        write(path, '// changed\n' + readFileSync(path, 'utf8'));
+      },
+    }, refusedSnapshot],
     ...['build', 'route', 'routes', 'kv_namespaces', 'env', 'triggers'].map(key => [key, { config: conf => { conf[key] = {}; } }]),
     ['nested assets key', { config: conf => { conf.assets.additional = true; } }],
     ['nested observability key', { config: conf => { conf.observability.logs = { enabled: true }; } }],
   ];
-  for (const [name, options] of cases) {
+  for (const [name, options, check] of cases) {
     await t.test(name, async t => {
-      const { run, runner } = await fixture(t, options);
-      const result = await run();
+      const setup = await fixture(t, options);
+      const result = await setup.run();
       assert.equal(result.code, 1);
       assert.deepEqual(result.calls, []);
-      assert.equal(existsSync(join(runner, 'candidate/escape')), false);
+      assert.equal(existsSync(join(setup.runner, 'candidate/escape')), false);
+      check?.(setup);
     });
   }
 });

@@ -105,6 +105,12 @@ export function summary(message) {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, message + '\n');
 }
 
+function refuseDeploy(reason) {
+  summary(reason);
+  appendFileSync(process.env.GITHUB_OUTPUT, 'deploy=false\n');
+  return 0;
+}
+
 async function cli([mode, expectedSha, ...extra]) {
   const client = github();
   if (mode === '--head' && expectedSha === undefined) {
@@ -123,23 +129,25 @@ async function cli([mode, expectedSha, ...extra]) {
     return 0;
   }
   if (mode !== undefined) throw new Error('Invalid resolver arguments');
-  const modeFromJob = process.env.DEPLOY_MODE;
+  const { DEPLOY_MODE: modeFromJob, BOOTSTRAP: bootstrap = '', WORKFLOW_SHA: workflowSha } = process.env;
+  if (!['auto', 'manual'].includes(modeFromJob)) throw new Error('Invalid deploy mode');
+  if (!['true', 'false', ''].includes(bootstrap)) throw new Error('Invalid bootstrap flag');
+  if (bootstrap === 'true' && modeFromJob !== 'manual') return refuseDeploy('Bootstrap requires a manual deploy.');
+  if (bootstrap === 'true' && process.env.STAGING_BOOTSTRAP !== 'open') {
+    return refuseDeploy('The staging bootstrap setting is closed.');
+  }
   let approved;
   if (modeFromJob === 'manual') {
     approved = Object.fromEntries(identityFields.map(field => [field, process.env['APPROVED_' + field.toUpperCase()]]));
     validateIdentity(approved);
   }
-  let candidate = await resolveCandidate(client, approved?.sha);
-  if (approved && candidate.deploy && (!sameIdentity(candidate, approved) || await mainHead(client) !== approved.sha)) {
-    candidate = { deploy: false, reason: 'The approved CI candidate was superseded.' };
+  const candidate = await resolveCandidate(client, approved?.sha);
+  if (!candidate.deploy) return refuseDeploy(candidate.reason);
+  if (modeFromJob === 'auto' && candidate.sha !== workflowSha) {
+    return refuseDeploy('The head of main differs from the workflow checkout. Its own workflow run can deploy it.');
   }
-  if (approved && process.env.BOOTSTRAP === 'true' && process.env.STAGING_BOOTSTRAP !== 'open') {
-    candidate = { deploy: false, reason: 'The staging bootstrap setting is closed.' };
-  }
-  if (!candidate.deploy) {
-    summary(candidate.reason);
-    appendFileSync(process.env.GITHUB_OUTPUT, 'deploy=false\n');
-    return 0;
+  if (approved && (!sameIdentity(candidate, approved) || await mainHead(client) !== approved.sha)) {
+    return refuseDeploy('The approved CI candidate was superseded.');
   }
   const identity = identityLines(candidate);
   appendFileSync(process.env.GITHUB_OUTPUT, 'deploy=true\n' + identity + '\n');

@@ -3,7 +3,7 @@ import { cpSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import test from 'node:test';
 import { renderRules } from '../../tools/zone-rules.mjs';
-import { command, guard, node, root, temp } from '../fixtures/deploy.mjs';
+import { command, guard, root, temp } from '../fixtures/deploy.mjs';
 import golden from '../fixtures/staging-zone-rules.json' with { type: 'json' };
 import { cache, firewall, gate, response, rotated, ruleId, rulesetsFixture, zone } from '../fixtures/rulesets-api.mjs';
 
@@ -20,11 +20,13 @@ const foreignResponse = {
   action_parameters: { headers: { 'X-Frame-Options': { operation: 'remove' } } },
 };
 
-async function fixture(t, rules) {
+async function fixture(t, rules, tool = join(root, 'tools/zone-rules.mjs')) {
   const api = await rulesetsFixture(t, rules);
   const dir = temp(t);
   const run = async (mode, override = {}) => {
-    const result = await node('tools/zone-rules.mjs', [mode, '--zone', zone], { cwd: dir, env: { ...api.env, ...override } });
+    const result = await command(process.execPath, ['--import', guard, tool, mode, '--zone', zone], {
+      cwd: dir, env: { ...api.env, ...override },
+    });
     assert.ok(![gate, rotated, api.env.CLOUDFLARE_ZONE_RULES_TOKEN].some(key => (result.stdout + result.stderr).includes(key)),
       'zone diagnostics leaked synthetic data');
     assert.deepEqual(readdirSync(dir), [], 'the zone tool writes no files');
@@ -113,12 +115,31 @@ test('duplicate, misplaced, unlabelled managed identity and foreign skips refuse
 
 test('unrecognized API read failures and missing codes make no writes', async t => {
   const { run, hooks, writes } = await fixture(t);
-  for (const [status, code] of [[403, 10003], [404, 12345], [500, 10003]]) {
-    hooks.beforeCall = call => call.method === 'GET' ? [status, code, 'API echo ' + gate + rotated] : undefined;
+  for (const [status, code, reply] of [
+    [403, 10003], [404, 12345], [500, 10003], [404, undefined],
+    [404, undefined, res => res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"success":false,"errors":[]}')],
+    [404, undefined, res => res.writeHead(404, { 'Content-Type': 'text/plain' }).end('API echo ' + gate + rotated)],
+  ]) {
+    hooks.beforeCall = call => call.method === 'GET' ? (reply ?? [status, code, 'API echo ' + gate + rotated]) : undefined;
     const result = await run('apply');
     assert.equal(result.code, 1);
-    assert.match(result.stdout, new RegExp('HTTP ' + status + ', code ' + code));
+    assert.match(result.stdout, new RegExp('HTTP ' + status));
+    if (code === undefined) assert.doesNotMatch(result.stdout, /, code/);
+    else assert.match(result.stdout, new RegExp(', code ' + code));
     assert.deepEqual(writes(), []);
+  }
+});
+
+test('the rulesets fixture rejects every rule-level write for an incorrect zone', async t => {
+  const { env, rulesets } = await rulesetsFixture(t, golden);
+  const existing = rulesets.get(cache);
+  const before = structuredClone(existing);
+  const path = env.ZONE_RULES_API_URL + '/client/v4/zones/' + '8'.repeat(32) + '/rulesets/' + existing.id + '/rules';
+  for (const method of ['POST', 'PATCH', 'DELETE']) {
+    const target = method === 'POST' ? path : path + '/' + existing.rules[0].id;
+    const body = method === 'DELETE' ? undefined : JSON.stringify({ ...foreignCache, position: { index: 1 } });
+    assert.equal((await fetch(target, { method, body })).status, 500);
+    assert.deepEqual(existing, before);
   }
 });
 
@@ -152,6 +173,59 @@ test('later foreign cache and header overrides fail verification and apply resto
   rules.push(rules.shift());
   assert.deepEqual(rules.at(-1), before[0]);
   assert.equal((await run('verify')).code, 1);
+});
+
+test('cache rules that could affect staging outside what Z4 replaces are refused before writes', async t => {
+  const wwwHost = 'http.host eq "www.ironafs.org"';
+  const { run, rulesets, stored, writes } = await fixture(t, golden);
+  for (const rule of [
+    { ...foreignCache, expression: '(' + host + ')' },
+    { ...foreignCache, expression: 'true' },
+    { ...foreignCache, expression: '(' + wwwHost + ' and ' + policyPath + ') or (' + host + ')' },
+    { ...foreignCache, expression: '(' + wwwHost + ' && ' + policyPath + ' || ' + host + ')' },
+    { ...foreignCache, expression: '(' + wwwHost + ' xor ' + host + ')' },
+    { ...foreignCache, action_parameters: { cache: true, browser_ttl: { mode: 'override_origin', default: 3600 } } },
+    { ...foreignCache, action_parameters: [] },
+  ]) {
+    rulesets.get(cache).rules.unshift(stored(rule));
+    const result = await run('apply');
+    assert.equal(result.code, 2, result.stdout);
+    assert.match(result.stdout, /unresolved precedence/);
+    assert.deepEqual(writes(), []);
+    rulesets.get(cache).rules.shift();
+  }
+});
+
+test('compound www cache and response rules are left alone during staging plan, apply, and verify', async t => {
+  const wwwHost = 'http.host eq "www.ironafs.org"';
+  const wwwCache = { ...golden[cache][0], ref: 'ironafs-www-z4', expression: '(' + wwwHost + ' and ' + policyPath + ')' };
+  const wwwResponse = golden[response].slice(0, 2).map((rule, index) => ({
+    ...rule, ref: 'ironafs-www-z' + (index + 1), expression: rule.expression.replace(host, wwwHost),
+  }));
+  const grouped = {
+    ...foreignResponse, ref: 'foreign-www',
+    expression: String.raw`((http.request.uri.path eq "/contains or \"and\"" || http.request.uri.path eq r#"/raw or "quoted""# || ${policyPath}) && ((${wwwHost})))`,
+  };
+  const { run, rulesets, writes } = await fixture(t, {
+    ...golden, [cache]: [wwwCache, ...golden[cache]], [response]: [...wwwResponse, grouped, ...golden[response]],
+  });
+  const previous = [cache, response].map(phase => structuredClone(rulesets.get(phase).rules));
+  assert.equal((await run('plan')).code, 0);
+  assert.equal((await run('apply', { STAGING_GATE_KEY: rotated })).code, 0);
+  assert.equal((await run('verify', { STAGING_GATE_KEY: rotated })).code, 0);
+  assert.deepEqual([cache, response].map(phase => rulesets.get(phase).rules), previous);
+  assert.deepEqual(writes().map(call => [call.method, call.body.ref]), [['PATCH', 'ironafs-staging-z5']]);
+});
+
+test('staging response rewrites with malformed header maps refuse before writes', async t => {
+  const { run, rulesets, stored, writes } = await fixture(t, golden);
+  for (const headers of [null, [], 'header', true, 42]) {
+    rulesets.get(response).rules.unshift(stored({ ...foreignResponse, action_parameters: { headers } }));
+    assert.equal((await run('verify')).code, 2);
+    assert.equal((await run('apply')).code, 2);
+    assert.deepEqual(writes(), []);
+    rulesets.get(response).rules.shift();
+  }
 });
 
 test('unresolved overlaps refuse before writes and foreign relative reordering during apply fails read-back', async t => {
@@ -237,17 +311,16 @@ test('apply deletes a retired managed ref by rule id and leaves other refs intac
   // Exercise the same tool with the list populated as it will be when a rule retires.
   writeFileSync(tool, original.replace('const retired = new Map();',
     "const retired = new Map([['ironafs-staging-retired', phases.firewall]]);"));
-  const { env, rulesets, calls } = await rulesetsFixture(t, {
+  const { run, rulesets, writes } = await fixture(t, {
     ...golden, [firewall]: [...golden[firewall], foreignGate, { ...foreignGate, ref: 'ironafs-staging-retired' }],
-  });
+  }, tool);
   const initial = structuredClone(rulesets.get(firewall));
-  const run = mode => command(process.execPath, ['--import', guard, tool, mode, '--zone', zone], { env });
   assert.equal((await run('verify')).code, 1);
   assert.equal((await run('apply')).code, 0);
-  const writes = calls.filter(call => call.method !== 'GET');
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].method, 'DELETE');
-  assert.ok(writes[0].path.endsWith('/' + initial.id + '/rules/' + initial.rules[2].id));
+  const changes = writes();
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].method, 'DELETE');
+  assert.ok(changes[0].path.endsWith('/' + initial.id + '/rules/' + initial.rules[2].id));
   assert.deepEqual(rulesets.get(firewall).rules, initial.rules.slice(0, 2));
   assert.equal((await run('verify')).code, 0);
 });
