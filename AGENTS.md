@@ -9,7 +9,7 @@ codex, Antigravity, or any other), and to the people directing them.
 This repository is the website of IronAFS, a modern AFS client in Rust
 ([ironafs/ironafs](https://github.com/ironafs/ironafs)): an Astro static site
 with a three.js hero, a scroll story told section by section, and the brand
-files. It has no server code or accounts. Google Analytics is on by default for US visits after an edge GeoIP check, with a one-click opt-out; elsewhere or if the check fails, it is off until allowed. Global Privacy Control forces it off; closing the notice is not consent.
+files. It holds a small edge Worker for the regional analytics check, awaiting deployment, and has no accounts. Google Analytics is on by default for US visits after an edge GeoIP check, with a one-click opt-out; elsewhere or if the check fails, it is off until allowed. Global Privacy Control forces it off; closing the notice is not consent.
 
 ## Start here
 
@@ -32,7 +32,8 @@ or a spec-only draft pull request, not with code.
 
 - install: `npm ci`
 - build: `npm run build` (static output in `dist/`)
-- test: `npm test` (build, then the build tests in `tests/build/`)
+- Cloudflare build: `npm run build:cloudflare` (static assets in `dist-cloudflare/`)
+- test: `npm test` (Cloudflare build, then the build, unit, `check-live` and local Worker tests in `tests/build/`)
 - browser tests: `npm run test:e2e`, or `node tools/ci-local.mjs` for CI's
   slices (`npx playwright install chromium webkit` once)
 - licences: `reuse lint`

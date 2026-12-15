@@ -28,6 +28,7 @@ path = [
   "package.json",
   "playwright.config.mjs",
   "tsconfig.json",
+  "wrangler.jsonc",
   "brand/README.md",
   "brand/src/*.py",
   "brand/src/*.cjs",
@@ -52,6 +53,7 @@ path = [
   "src/components/Why.astro",
   "src/components/story/**",
   "src/data/**",
+  "src/hosting/**",
   "src/lib/**",
   "src/layouts/**",
   "src/pages/**",
@@ -61,6 +63,7 @@ path = [
   "tests/e2e/**",
   "tests/fixtures/**",
   "tools/**",
+  "worker/**",
 ]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 Adrian Ana <adrian@adrianana.com>"

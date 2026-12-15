@@ -1,5 +1,6 @@
 import { consent } from '../content/privacy';
-import { analyticsCookieNames, choiceKey, cookieDays, cookiePrefix, grantDays, legacyCookieNames, noticeKey } from '../data/analytics';
+import { analyticsCookieNames, choiceKey, cookiePlan, grantDays, noticeKey, productionHost } from '../data/analytics';
+import { acceptedPolicy, policyPath } from '../hosting/policy.mjs';
 
 type Choice = { value: 'denied' } | { value: 'granted'; expires: number };
 type AnalyticsWindow = Window & { dataLayer?: IArguments[] } & Partial<Record<`ga-disable-${string}`, boolean>>;
@@ -21,16 +22,12 @@ function saveChoice(choice: Choice): void {
   } catch { /* keep the choice in this document when storage is blocked */ }
 }
 
-function clearCookies(matches: (name: string) => boolean): void {
-  // Clear both host-only cookies and cookies scoped to a domain ancestor.
-  const labels = location.hostname.split('.');
-  const domains = labels.map((_, i) => labels.slice(i).join('.')).slice(0, -1);
+function clearCookies(domains: (string | null)[], matches: (name: string) => boolean): void {
   for (const entry of document.cookie.split(';')) {
     const name = entry.split('=')[0].trim();
     if (!matches(name)) continue;
     const expired = `${name}=; Max-Age=0; Path=/; SameSite=Lax`;
-    document.cookie = expired;
-    for (const domain of domains) document.cookie = `${expired}; Domain=${domain}`;
+    for (const domain of domains) document.cookie = domain ? `${expired}; Domain=${domain}` : expired;
   }
 }
 
@@ -39,15 +36,9 @@ function command(win: AnalyticsWindow): (...command: unknown[]) => void {
   return function gtag(..._command: unknown[]): void { dataLayer.push(arguments); };
 }
 
-function loadTag(doc: Document, win: AnalyticsWindow, id: string): HTMLScriptElement {
+function loadTag(doc: Document, win: AnalyticsWindow, id: string, cookies: ReturnType<typeof cookiePlan>['settings']): HTMLScriptElement {
   const gtag = command(win);
   win[`ga-disable-${id}`] = false;
-  const cookies = {
-    cookie_expires: cookieDays * 86400,
-    cookie_update: false,
-    cookie_path: '/',
-    cookie_prefix: cookiePrefix,
-  };
   // The tag can write cookies during initialization, before it applies the stream config.
   gtag('set', cookies);
   gtag('consent', 'default', {
@@ -100,7 +91,14 @@ export function initAnalyticsConsent(doc: Document): void {
     return;
   }
 
-  clearCookies(name => legacyCookieNames.includes(name));
+  const cookies = cookiePlan(location.hostname);
+  if (location.hostname !== productionHost) {
+    for (const cell of preferences.querySelectorAll('.analytics-details tbody th code')) {
+      const index = analyticsCookieNames.indexOf(cell.textContent ?? '');
+      if (index !== -1) cell.textContent = cookies.names[index];
+    }
+  }
+  clearCookies(cookies.domains, name => cookies.legacyNames.includes(name));
   let choice = readChoice();
   let dismissed = false;
   try { dismissed = sessionStorage.getItem(noticeKey) === '1'; } catch { /* storage blocked */ }
@@ -158,7 +156,7 @@ export function initAnalyticsConsent(doc: Document): void {
     showStatus(gpc ? 'gpc' : choice?.value ?? (policyPending ? 'pending' : defaultOn ? 'defaultOn' : 'undecided'));
 
     if (enabled()) {
-      if (!tag) tag = loadTag(doc, win, id);
+      if (!tag) tag = loadTag(doc, win, id, cookies.settings);
       else if (!tag.isConnected && readChoice()?.value === 'granted') location.reload();
       else if (!tag.isConnected) {
         win[`ga-disable-${id}`] = false;
@@ -167,7 +165,7 @@ export function initAnalyticsConsent(doc: Document): void {
       return;
     }
     win[`ga-disable-${id}`] = true;
-    clearCookies(name => name === '_ga' || name.startsWith('_ga_') || analyticsCookieNames.includes(name));
+    clearCookies(cookies.domains, cookies.clearsWhenDisabled);
     if (tag?.isConnected) {
       tag.remove();
       command(win)('consent', 'update', { analytics_storage: 'denied' });
@@ -299,13 +297,13 @@ export function initAnalyticsConsent(doc: Document): void {
   doc.addEventListener('visibilitychange', () => { if (!doc.hidden) refresh(); });
   refresh();
   if (!gpc && choice === null) {
-    Promise.resolve().then(() => fetch('/privacy/analytics-policy', {
+    Promise.resolve().then(() => fetch(policyPath, {
       cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(3000),
-    })).then(response => response.ok && response.headers.get('content-type')?.includes('application/json') ? response.json() : null)
+    })).then(acceptedPolicy)
       .catch(() => null)
       .then(policy => {
         policyPending = false;
-        defaultOn = policy?.mode === 'opt-out';
+        defaultOn = policy === 'opt-out';
         refresh();
         if (preferences.open) showChoice();
       });

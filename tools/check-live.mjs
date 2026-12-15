@@ -1,0 +1,239 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { connect as tcpConnect, isIP } from 'node:net';
+import { extname, join, relative } from 'node:path';
+import { connect as tlsConnect } from 'node:tls';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import contract from '../tests/fixtures/hosting-contract.json' with { type: 'json' };
+
+const { cache, classes, policy, security, weekExtensions } = contract;
+const dist = fileURLToPath(new URL('../dist/', import.meta.url));
+const timeout = 10_000;
+const spoofed = [
+  { 'CF-IPCountry': 'US' },
+  { 'CF-IPCountry': 'DE' },
+  { 'X-Forwarded-For': '81.2.69.142' },
+];
+
+function candidateProbes() {
+  const files = readdirSync(dist, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => relative(dist, join(entry.parentPath, entry.name))).sort();
+  const probes = [];
+  const add = (id, path, extra = {}) => probes.push({ id, path, ...classes[id], ...extra });
+  const markers = file => {
+    const html = readFileSync(join(dist, file), 'utf8');
+    const title = html.match(/<title>[^<]+<\/title>/)?.[0];
+    const canonical = html.match(/<link rel="canonical" href="[^"]+">/)?.[0];
+    if (!title || (file !== '404.html' && !canonical)) throw new Error('Candidate page has no identity: ' + file);
+    return canonical ? [title, canonical] : [title];
+  };
+  for (const file of files.filter(file => /(^|\/)index\.html$/.test(file))) {
+    const path = '/' + file.slice(0, -'index.html'.length);
+    add('C1', path, { markers: markers(file) });
+    if (path !== '/') add('C2', path.slice(0, -1), { location: path });
+  }
+
+  const hashed = files.find(file => file.startsWith('_astro/'));
+  if (!probes.some(probe => probe.path === '/') || !hashed) throw new Error('Build the candidate with npm run build first');
+  const notFound = markers('404.html');
+  add('C3', '/404.html');
+  add('C4', '/404', { markers: notFound });
+  add('C5', '/' + hashed);
+  add('C6', '/_astro/hosting-probe-missing.js', { markers: notFound });
+  add('C7', '/hosting-probe-missing/', { markers: notFound });
+  for (const extension of weekExtensions) {
+    const file = files.find(file => !file.startsWith('_astro/') && file !== 'site.webmanifest' && extname(file) === '.' + extension);
+    if (file) add('C8', '/' + file);
+  }
+  add('C9', '/site.webmanifest');
+  add('C10', '/intro-gate.js');
+  add('C11', policy.path);
+  add('C12', policy.path);
+  return probes;
+}
+
+const hostname = url => url.hostname.replace(/^\[|\]$/g, '');
+const loopback = host => ['127.0.0.1', '::1', 'localhost'].includes(host);
+
+function endpoint(base, connect) {
+  const url = new URL(base);
+  if (url.pathname !== '/' || url.search || url.hash || url.username || url.password) {
+    throw new Error('The base URL must be an origin without credentials');
+  }
+  const secure = url.protocol === 'https:';
+  if (secure && connect) throw new Error('HTTPS cannot be used with --connect');
+  if (!secure && url.protocol !== 'http:') throw new Error('Use HTTPS for live checks or HTTP on loopback');
+  const target = connect ? new URL('http://' + connect) : url;
+  if (connect && (target.pathname !== '/' || target.search || target.hash || target.username || target.password ||
+    !/^(?:\[[^\]]+\]|[^:/]+):\d+$/.test(connect))) throw new Error('--connect needs HOST:PORT');
+  if (!secure && !loopback(hostname(target))) throw new Error('HTTP checks require a loopback address');
+  const options = { host: hostname(target), port: Number(target.port || (secure ? 443 : 80)) };
+  return { address: options, host: url.host, secure };
+}
+
+function readReply(target, path, method, spoof) {
+  const headers = { Host: target.host, Connection: 'close', 'Accept-Encoding': 'identity', ...spoof };
+  if (method === 'HEAD') return readHead(target, path, headers);
+  const request = target.secure ? httpsRequest : httpRequest;
+  return new Promise((resolve, reject) => {
+    const req = request({ ...target.address, path, headers, method, agent: false }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.once('error', reject);
+      response.once('end', () => resolve({
+        status: response.statusCode, rawHeaders: response.rawHeaders, body: Buffer.concat(chunks),
+      }));
+    });
+    req.setTimeout(timeout, () => req.destroy(new Error('response timed out')));
+    req.once('error', reject);
+    req.end();
+  });
+}
+
+function parseHead(wire) {
+  let remaining = wire;
+  while (remaining.length) {
+    const end = remaining.indexOf('\r\n\r\n');
+    if (end < 0) break;
+    const [line, ...fields] = remaining.subarray(0, end).toString('latin1').split('\r\n');
+    const status = Number(/^HTTP\/1\.[01] (\d{3})(?: |$)/.exec(line)?.[1]);
+    if (!status) throw new Error('invalid HTTP status line');
+    remaining = remaining.subarray(end + 4);
+    if (status < 200 && status !== 101) continue;
+    const rawHeaders = fields.flatMap(field => {
+      const colon = field.indexOf(':');
+      if (colon < 1) throw new Error('invalid HTTP header');
+      return [field.slice(0, colon), field.slice(colon + 1).trim()];
+    });
+    return { status, rawHeaders, body: remaining };
+  }
+  throw new Error('no complete HTTP response');
+}
+
+function readHead({ address, secure }, path, headers) {
+  // Node's HTTP client treats HEAD as bodyless. Read through connection close to see any illegal bytes.
+  return new Promise((resolve, reject) => {
+    const socket = secure
+      ? tlsConnect({ ...address, servername: isIP(address.host) ? undefined : address.host, ALPNProtocols: ['http/1.1'] })
+      : tcpConnect(address);
+    const chunks = [];
+    socket.once(secure ? 'secureConnect' : 'connect', () => {
+      const fields = Object.entries(headers).map(([name, value]) => name + ': ' + value);
+      socket.write(['HEAD ' + path + ' HTTP/1.1', ...fields, '', ''].join('\r\n'));
+    });
+    socket.on('data', chunk => chunks.push(chunk));
+    socket.setTimeout(timeout, () => socket.destroy(new Error('response timed out')));
+    socket.once('error', reject);
+    socket.once('end', () => {
+      try { resolve(parseHead(Buffer.concat(chunks))); } catch (error) { reject(error); }
+    });
+  });
+}
+
+function headerValues(raw, name) {
+  const values = [];
+  for (let i = 0; i < raw.length; i += 2) if (raw[i].toLowerCase() === name.toLowerCase()) values.push(raw[i + 1]);
+  return values;
+}
+
+export async function checkLive(base, { connect, staging = false, local = false, expectCountry, log = console.log } = {}) {
+  const target = endpoint(base, connect);
+  if (expectCountry !== undefined && !Object.hasOwn(policy.bodies, expectCountry)) throw new Error('Expected country must be US or non-US');
+  let failures = 0;
+  let limited = 0;
+  let reference;
+
+  async function check(probe, method, spoof) {
+    const { id, path } = probe;
+    const label = [id, method, path, spoof && 'spoof ' + Object.entries(spoof)[0].join(': ')].filter(Boolean).join(' ');
+    const fail = detail => { failures++; log(label + ' failed: ' + detail); };
+    const skip = detail => log(label + ' skip: ' + detail);
+    let response;
+    try { response = await readReply(target, path, method, spoof); } catch (error) { fail(error.message); return; }
+    const { status, rawHeaders, body } = response;
+    const values = name => headerValues(rawHeaders, name);
+    const header = (name, expected) => {
+      const actual = values(name);
+      if (actual.length !== (expected === undefined ? 0 : 1) || actual[0] !== expected) {
+        fail(name + ' expected ' + (expected === undefined ? 'absent' : JSON.stringify(expected)) + ', received ' + JSON.stringify(actual));
+      }
+    };
+    const rateLimited = path === policy.path && status === classes.C13.status;
+    header('Location', probe.location);
+    header('Set-Cookie');
+    const robots = classes.C14.header;
+    if (rateLimited || !staging) header(robots);
+    else if (local) skip(robots + ' staging requirement');
+    else header(robots, classes.C14.value);
+    if (method === 'HEAD' && body.length) fail('expected an empty body');
+
+    if (rateLimited) {
+      limited++;
+      log(label + ' C13: rate limiting (unknown cause)');
+      if (method === 'GET') skip('policy body and spoof comparison for this rate-limited response');
+      return;
+    }
+    if (status !== probe.status) fail('status expected ' + probe.status + ', received ' + status);
+    if (local && probe.zone) {
+      const cached = values('Cache-Control');
+      skip('Cache-Control value and required presence; observed ' + JSON.stringify(cached));
+      if (cached.length > 1) fail('Cache-Control appeared more than once');
+      for (const [name, value] of Object.entries(security)) {
+        const observed = values(name);
+        skip(name + ' required presence; observed ' + JSON.stringify(observed));
+        if (observed.length) header(name, value);
+      }
+    } else {
+      header('Cache-Control', cache[probe.cache]);
+      for (const [name, value] of Object.entries(security)) header(name, value);
+    }
+    if (probe.type) header('Content-Type', probe.type);
+    if (probe.allow) header('Allow', probe.allow);
+    if (method === 'HEAD') return;
+    if (probe.body === 'empty' && body.length) fail('expected an empty body');
+    if (probe.markers && !probe.markers.every(marker => body.includes(marker))) fail('body does not identify the candidate page');
+    if (probe.body === 'policy') {
+      const mode = Object.values(policy.bodies).find(candidate => body.equals(Buffer.from(candidate)));
+      if (!mode) fail('unexpected policy body');
+      else if (expectCountry && mode !== policy.bodies[expectCountry]) fail('unexpected policy body for --expect-country ' + expectCountry);
+      if (status === probe.status && mode) {
+        if (reference && mode !== reference) fail('policy body differs from another successful policy probe');
+        reference ??= mode;
+      }
+    }
+  }
+
+  for (const probe of candidateProbes()) {
+    for (const method of probe.id === 'C12' ? ['POST', 'PUT'] : ['GET', 'HEAD']) await check(probe, method);
+    if (probe.id === 'C11') for (const spoof of spoofed) await check(probe, 'GET', spoof);
+  }
+  if (failures) return 1;
+  if (limited) return 3;
+  log('Hosting contract passed');
+  return 0;
+}
+
+function cli(args) {
+  const [base, ...flags] = args;
+  if (!base) throw new Error('Usage: check-live.mjs <base-url> [--connect HOST:PORT] [--staging] [--local] [--expect-country US|non-US]');
+  const options = {};
+  while (flags.length) {
+    const flag = flags.shift();
+    if (flag === '--local') options.local = true;
+    else if (flag === '--staging') options.staging = true;
+    else if (flag === '--connect' || flag === '--expect-country') {
+      const value = flags.shift();
+      if (!value || value.startsWith('--')) throw new Error(flag + ' needs a value');
+      if (flag === '--connect') options.connect = value;
+      else options.expectCountry = value;
+    } else throw new Error('Unknown option ' + flag);
+  }
+  return checkLive(base, options);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { process.exitCode = await cli(process.argv.slice(2)); }
+  catch (error) { console.error(error.message); process.exitCode = 1; }
+}

@@ -2,7 +2,8 @@ import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { readFile } from 'node:fs/promises';
 import { consent, privacy } from '../../src/content/privacy.ts';
-import { analyticsCookieNames, choiceKey, cookieDays, cookiePrefix, grantDays, legacyCookieNames, measurementId, noticeKey } from '../../src/data/analytics.ts';
+import { analyticsCookieNames, choiceKey, cookieDays, grantDays, legacyCookieNames, measurementId, noticeKey, nonProductionPrefix } from '../../src/data/analytics.ts';
+import { banner, choose, dialog, openNotice, settings, tagUrl, watchRequests } from './analytics.mjs';
 
 for (const [width, height] of [[390, 844], [360, 740], [430, 900], [1440, 900], [1728, 1000]]) {
   test(`notice stays at the viewport bottom and clears the footer at ${width}x${height}`, async ({ page }) => {
@@ -24,12 +25,8 @@ for (const [width, height] of [[390, 844], [360, 740], [430, 900], [1440, 900], 
   });
 }
 
-const tagOrigin = 'https://www.googletagmanager.com';
-const analyticsOrigins = [tagOrigin, 'https://www.google-analytics.com', 'https://region1.google-analytics.com'];
-const tagUrl = `${tagOrigin}/gtag/js?id=${measurementId}`;
-const banner = page => page.locator('[data-analytics-banner]');
-const dialog = page => page.getByRole('dialog', { name: consent.heading });
-const settings = page => page.locator('#site-footer').getByRole('button', { name: consent.settings });
+const analyticsOrigins = ['https://www.googletagmanager.com', 'https://www.google-analytics.com', 'https://region1.google-analytics.com'];
+const localCookieNames = legacyCookieNames.map(name => nonProductionPrefix + name);
 const policyStatus = page => page.locator('main [data-analytics-status]');
 const savedChoice = page => page.evaluate(key => JSON.parse(localStorage.getItem(key)), choiceKey);
 // The notice's reveal (privacy.css) has played to its end: its steps are animations with delays, so on a busy main
@@ -38,35 +35,6 @@ const savedChoice = page => page.evaluate(key => JSON.parse(localStorage.getItem
 const revealed = notice => notice.evaluate(el => Promise.all(el.getAnimations({ subtree: true })
   .filter(animation => animation.effect.getComputedTiming().endTime !== Infinity)
   .map(animation => animation.finished)));
-
-async function watchRequests(page, baseURL) {
-  const localOrigin = new URL(baseURL).origin;
-  const external = [];
-  page.on('request', request => {
-    const url = new URL(request.url());
-    if (['http:', 'https:'].includes(url.protocol) && url.origin !== localOrigin) external.push(url.href);
-  });
-  await page.route('**/privacy/analytics-policy', route => route.fulfill({ json: { mode: 'opt-in' } }));
-  // Exercise the browser's CSP and the site's actual loader without sending test visits to Google.
-  await page.route(/^https?:\/\//, route => {
-    const url = route.request().url();
-    if (new URL(url).origin === localOrigin) return route.fallback();
-    if (url === tagUrl) return route.fulfill({ contentType: 'text/javascript', body: '/* GA test tag */' });
-    return route.abort();
-  });
-  return external;
-}
-
-async function openNotice(page) {
-  const manage = banner(page).getByRole('button', { name: consent.manage });
-  await manage.click();
-  await expect(dialog(page)).toBeVisible();
-  return manage;
-}
-
-async function choose(page, button) {
-  await dialog(page).getByRole('button', { name: button, exact: true }).click();
-}
 
 test('fresh pages make no requests outside the site and Decline persists', async ({ page, baseURL }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -169,7 +137,7 @@ test('notice and policy describe the choices, events and cookie lifetimes', asyn
   await openNotice(page);
   await expect(dialog(page)).toContainText(consent.purpose);
   await dialog(page).locator('summary').click();
-  for (const name of consent.cookieTable.names) {
+  for (const name of localCookieNames) {
     await expect(dialog(page).getByRole('row', { name: `${name} ${consent.cookieTable.lifetime}` })).toBeVisible();
   }
   const policyLink = dialog(page).getByRole('link', { name: consent.policyLink });
@@ -188,7 +156,7 @@ test('Allow loads the configured GA stream and queues one sanitized view with ad
   await expect.poll(() => external).toEqual([tagUrl]);
   expect(external.every(url => analyticsOrigins.includes(new URL(url).origin))).toBe(true);
   const commands = await page.evaluate(() => window.dataLayer.map(args => Array.from(args)));
-  const cookieSettings = { cookie_expires: cookieDays * 86400, cookie_update: false, cookie_path: '/', cookie_prefix: cookiePrefix };
+  const cookieSettings = { cookie_expires: cookieDays * 86400, cookie_update: false, cookie_path: '/', cookie_prefix: nonProductionPrefix, cookie_domain: 'none' };
   expect(commands.slice(0, 4)).toEqual([
     ['set', cookieSettings],
     ['consent', 'default', { analytics_storage: 'denied', ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied' }],
@@ -218,8 +186,8 @@ test('Allow loads the configured GA stream and queues one sanitized view with ad
 for (const choice of ['granted', 'denied', 'undecided', 'gpc']) {
   test(`startup removes legacy cookies while ${choice}`, async ({ page, context, baseURL }) => {
     const external = await watchRequests(page, baseURL);
-    const existing = choice === 'granted' ? [...analyticsCookieNames, 'unrelated'] : ['unrelated'];
-    await context.addCookies([...legacyCookieNames, ...analyticsCookieNames, 'unrelated'].map(name => ({
+    const existing = choice === 'granted' ? [...localCookieNames, ...analyticsCookieNames, 'unrelated'] : ['unrelated'];
+    await context.addCookies([...legacyCookieNames, ...localCookieNames, ...analyticsCookieNames, 'unrelated'].map(name => ({
       name, value: 'test', url: baseURL,
       expires: Math.floor(Date.now() / 1000) + (legacyCookieNames.includes(name) ? 390 : 29) * 86400,
     })));
@@ -250,7 +218,7 @@ test('withdrawing removes GA cookies and unloads the tag', async ({ page, contex
   await openNotice(page);
   await choose(page, consent.allow);
   await expect.poll(() => external).toEqual([tagUrl]);
-  await context.addCookies([...legacyCookieNames, ...analyticsCookieNames, 'unrelated'].map(name => ({ name, value: 'test', url: baseURL })));
+  await context.addCookies([...legacyCookieNames, ...localCookieNames, ...analyticsCookieNames, 'unrelated'].map(name => ({ name, value: 'test', url: baseURL })));
   await settings(page).click();
   await Promise.all([page.waitForEvent('load'), choose(page, consent.decline)]);
   expect(external).toEqual([tagUrl]);
@@ -404,6 +372,46 @@ test('policy failure stays opt-in and direct choices are equally available', asy
   await expect(banner(page).locator('[data-analytics-noted]')).toBeVisible();
   await expect(banner(page).locator('[data-analytics-noted]')).toHaveText('Analytics is off.');
   expect(await savedChoice(page)).toEqual({ value: 'denied' });
+  expect(external).toEqual([]);
+});
+
+for (const [label, response] of [
+  ['rate limiting', { status: 429, json: { mode: 'opt-out' } }],
+  ['the wrong media type', { contentType: 'text/application/json', body: '{"mode":"opt-out"}' }],
+  ['an extra key', { json: { mode: 'opt-out', extra: true } }],
+  ['duplicate mode members', { contentType: 'application/json', body: '{"mode":"opt-in","mode":"opt-out"}' }],
+  ['JSON whitespace', { contentType: 'application/json', body: '{"mode": "opt-out"}' }],
+]) {
+  test('the policy stays off for ' + label, async ({ page, baseURL }) => {
+    const external = await watchRequests(page, baseURL);
+    await page.route('**/privacy/analytics-policy', route => route.fulfill(response));
+    await page.goto('/privacy/');
+    await expect(policyStatus(page)).toHaveText(consent.status.undecided);
+    expect(external).toEqual([]);
+    await openNotice(page);
+    await choose(page, consent.allow);
+    await expect.poll(() => external).toEqual([tagUrl]);
+  });
+}
+
+test('a redirected policy fails closed without requesting the target', async ({ page, request, baseURL }) => {
+  const external = await watchRequests(page, baseURL);
+  await page.unroute('**/privacy/analytics-policy');
+  const url = `${baseURL}/privacy/?policy=redirect`;
+  const redirect = await request.get('/privacy/analytics-policy', { headers: { Referer: url }, maxRedirects: 0 });
+  expect(redirect.status()).toBe(307);
+  expect(redirect.headers().location).toBe('/privacy/policy-target');
+  let calls = 0;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/privacy/policy-target') calls++;
+  });
+  const [policyRequest] = await Promise.all([
+    page.waitForRequest('**/privacy/analytics-policy'),
+    page.goto(url),
+  ]);
+  expect(await policyRequest.headerValue('referer')).toBe(url);
+  await expect(policyStatus(page)).toHaveText(consent.status.undecided);
+  expect(calls).toBe(0);
   expect(external).toEqual([]);
 });
 

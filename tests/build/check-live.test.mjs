@@ -1,0 +1,194 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { checkLive } from '../../tools/check-live.mjs';
+import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
+import { isSpoofed, replyFor, scriptedRoutes, spoofed, startScriptedServer } from '../fixtures/scripted-server.mjs';
+
+const staging = 'http://staging.ironafs.org';
+const www = 'http://www.ironafs.org';
+const { policy, classes } = contract;
+const robots = classes.C14.header;
+const variants = (headers, name) => [
+  ['missing ' + name, answer => { delete answer.headers[name]; }],
+  ['wrong ' + name, answer => { answer.headers[name] = 'changed'; }],
+  ['duplicate ' + name, answer => { answer.headers[name] = [headers[name], headers[name]]; }],
+];
+
+async function run({ base = staging, change, country, ...flags } = {}) {
+  const fixture = await startScriptedServer({ change, country });
+  const log = [];
+  try {
+    const status = await checkLive(base, {
+      connect: fixture.connect, staging: base === staging, log: line => log.push(line), ...flags,
+    });
+    return { status, log, requests: fixture.requests };
+  } finally {
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
+}
+
+test('check-live accepts both host contracts and both policy bodies', async () => {
+  for (const options of [
+    { expectCountry: 'non-US' }, { base: www, country: 'US', expectCountry: 'US' },
+    { base: www, country: 'US' }, { local: true },
+  ]) {
+    const { status, log } = await run(options);
+    assert.equal(status, 0, log.join('\n'));
+  }
+  const cli = fileURLToPath(new URL('../../tools/check-live.mjs', import.meta.url));
+  const fixture = await startScriptedServer({ country: 'US' });
+  try {
+    const args = [cli, staging, '--connect', fixture.connect, '--staging', '--expect-country', 'US'];
+    await promisify(execFile)(process.execPath, args);
+    assert.ok(fixture.requests.every(request => request.host === 'staging.ironafs.org'));
+    await assert.rejects(promisify(execFile)(process.execPath, [cli, 'https://staging.ironafs.org', '--connect', fixture.connect]),
+      error => error.code === 1 && /HTTPS/.test(error.stderr));
+  } finally {
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
+});
+
+test('check-live detects independent mutations generated from the contract', async () => {
+  for (const id of Object.keys(classes).filter(id => !['C13', 'C14'].includes(id))) {
+    const probe = scriptedRoutes().find(probe => probe.id === id);
+    const method = id === 'C12' ? 'POST' : 'GET';
+    const { headers, status } = replyFor(probe, method, 'staging.ironafs.org', 'non-US');
+    const mutations = [
+      ['status', answer => { answer.status = status === 200 ? 201 : 200; }],
+      ['Set-Cookie', answer => { answer.headers['Set-Cookie'] = 'unexpected=1'; }],
+      ...Object.keys(headers).flatMap(name => variants(headers, name)),
+    ];
+    if (!headers.Location) mutations.push(['unexpected Location', answer => { answer.headers.Location = '/elsewhere'; }]);
+    if (classes[id].body) mutations.push(['GET or C12 body', answer => { answer.body = 'incorrect body'; }]);
+    for (const [name, mutate] of mutations) {
+      const result = await run({ change: (item, request, answer) => {
+        if (item.id === id && item.path === probe.path && request.method === method) mutate(answer);
+      } });
+      assert.equal(result.status, 1, id + ' ' + name + '\n' + result.log.join('\n'));
+    }
+    if (method === 'GET') {
+      const result = await run({ change: (item, request, answer) => {
+        if (item.id === id && item.path === probe.path && request.method === 'HEAD') answer.body = 'illegal HEAD bytes';
+      } });
+      assert.equal(result.status, 1, id + ' illegal HEAD body');
+      assert.ok(result.log.some(line => line.includes('HEAD') && line.includes('empty body')), result.log.join('\n'));
+    }
+  }
+});
+
+test('every candidate page and redirect is probed, and swapping 200 pages fails', async () => {
+  const pages = scriptedRoutes().filter(probe => probe.id === 'C1');
+  assert.ok(pages.some(page => page.path === '/trademarks/'));
+  const { requests } = await run();
+  for (const probe of scriptedRoutes().filter(probe => ['C1', 'C2'].includes(probe.id))) {
+    for (const method of ['GET', 'HEAD']) {
+      assert.ok(requests.some(request => request.method === method && request.path === probe.path), method + ' ' + probe.path);
+    }
+  }
+  const result = await run({ change: (probe, request, answer) => {
+    if (probe.path === '/trademarks/' && request.method === 'GET') {
+      answer.body = replyFor(pages.find(page => page.path === '/privacy/'), 'GET', 'staging.ironafs.org', 'non-US').body;
+    }
+  } });
+  assert.equal(result.status, 1, result.log.join('\n'));
+});
+
+test('check-live checks the expected country and rejects each spoof that changes a successful answer', async () => {
+  assert.equal((await run({ expectCountry: 'US' })).status, 1);
+  for (const headers of spoofed) {
+    const { status, log } = await run({ change: (probe, request, answer) => {
+      if (probe.id === 'C11' && request.method === 'GET' && isSpoofed(request, headers)) answer.body = policy.bodies.US;
+    } });
+    assert.equal(status, 1, JSON.stringify(headers));
+    assert.match(log.join('\n'), /spoof.*policy body/i);
+  }
+});
+
+test('local checks allow zero or one cache header but only an exact security value when present on each zone response', async () => {
+  for (const id of ['C2', 'C3', 'C6', 'C7']) {
+    for (const value of [undefined, 'local cache value']) {
+      const change = (probe, request, answer) => {
+        if (probe.id !== id) return;
+        if (value) answer.headers['Cache-Control'] = value;
+        else delete answer.headers['Cache-Control'];
+        for (const name of Object.keys(contract.security)) delete answer.headers[name];
+        delete answer.headers[robots];
+      };
+      const local = await run({ local: true, change });
+      assert.equal(local.status, 0, local.log.join('\n'));
+      for (const name of ['Cache-Control', ...Object.keys(contract.security), robots]) {
+        assert.ok(local.log.some(line => line.includes('skip') && line.includes(id) && line.includes(name)), name);
+      }
+      assert.equal((await run({ change })).status, 1);
+    }
+    for (const [name, value] of [
+      ['Cache-Control', ['first', 'second']], ['X-Frame-Options', 'wrong'], ['X-Frame-Options', ['DENY', 'DENY']],
+      ['Set-Cookie', 'unexpected=1'], ['Location', '/wrong'],
+    ]) {
+      const result = await run({ local: true, change: (probe, request, answer) => {
+        if (probe.id === id) answer.headers[name] = value;
+      } });
+      assert.equal(result.status, 1, id + ' ' + name);
+    }
+  }
+  assert.equal((await run({ local: true, base: www, change: (probe, request, answer) => {
+    answer.headers[robots] = 'noindex';
+  } })).status, 1);
+});
+
+function rateLimit(answer) {
+  answer.status = 429;
+  answer.headers = { 'Cache-Control': ['platform', 'platform'], 'X-Frame-Options': 'platform', Server: 'fixture' };
+  answer.body = '';
+}
+
+test('C13 has its own assertions in both modes and any other failure takes precedence', async () => {
+  for (const local of [false, true]) {
+    const allPolicy = (probe, request, answer) => {
+      if (['C11', 'C12'].includes(probe.id)) rateLimit(answer);
+    };
+    const limited = await run({ local, change: allPolicy });
+    assert.equal(limited.status, 3, limited.log.join('\n'));
+    assert.match(limited.log.join('\n'), /rate limiting.*unknown cause/i);
+    for (const name of ['Set-Cookie', 'Location', robots]) {
+      assert.equal((await run({ local, change: (probe, request, answer) => {
+        allPolicy(probe, request, answer);
+        if (probe.id === 'C11') answer.headers[name] = 'unexpected';
+      } })).status, 1, name);
+    }
+    assert.equal((await run({ local, change: (probe, request, answer) => {
+      allPolicy(probe, request, answer);
+      if (probe.id === 'C11' && request.method === 'HEAD') answer.body = 'illegal';
+    } })).status, 1);
+    assert.equal((await run({ local, change: (probe, request, answer) => {
+      allPolicy(probe, request, answer);
+      if (probe.id === 'C9') answer.status = 429;
+    } })).status, 1);
+  }
+});
+
+function rateLimitBaseline(probe, request, answer) {
+  if (probe.id === 'C11' && request.method === 'GET' && !spoofed.some(headers => isSpoofed(request, headers))) rateLimit(answer);
+}
+
+test('successful spoof probes must agree when the GET baseline is rate limited', async () => {
+  const result = await run({ change: (probe, request, answer) => {
+    rateLimitBaseline(probe, request, answer);
+    if (probe.id === 'C11' && isSpoofed(request, spoofed[1])) answer.body = policy.bodies.US;
+  } });
+  assert.equal(result.status, 1, result.log.join('\n'));
+  assert.match(result.log.join('\n'), /spoof .*policy body differs from another successful policy probe/);
+});
+
+test('agreeing spoof probes must honor expected country when the GET baseline is rate limited', async () => {
+  const options = { expectCountry: 'non-US', change: rateLimitBaseline };
+  const mismatch = await run({ ...options, country: 'US' });
+  assert.equal(mismatch.status, 1, mismatch.log.join('\n'));
+  assert.equal(mismatch.log.filter(line => /spoof .*unexpected policy body for --expect-country non-US/.test(line)).length,
+    spoofed.length, mismatch.log.join('\n'));
+  const match = await run({ ...options, country: 'non-US' });
+  assert.equal(match.status, 3, match.log.join('\n'));
+});

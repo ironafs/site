@@ -2,6 +2,7 @@
 // project, files, shard and worker count), one after another, with CI=1. Build first (npm run build); set PORT to a
 // free port. Prints each slice's counts and exits non-zero when any test failed, or when a name filter matches no slice.
 //   PORT=4617 node tools/ci-local.mjs [--out <dir>] [name filter]
+//   PORT=4617 node tools/ci-local.mjs chromium-hosts
 // --hardware is the phone long-task gate, which CI's GPU-less runners cannot run: budgets.spec on
 // chromium-phone with BUDGET_HW=1 (the host's GPU). It builds the checkout first (dist/ is untracked: an older build
 // would be measured under this commit's name), and fails if the build fails, the tree has uncommitted changes, HEAD

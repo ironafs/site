@@ -62,13 +62,22 @@ test('every test of every project runs in some CI slice, in a job that installs 
   assert.deepEqual(byFile, [], `${missing.length} tests run in no slice`);
 });
 
-test('every e2e spec file is reachable on chromium-desktop by some slice', () => {
+test('every e2e spec has a chromium-desktop slice except the cookie-hosts spec on chromium-hosts', () => {
   const specs = readdirSync(new URL('../e2e/', import.meta.url)).filter(f => f.endsWith('.spec.mjs')).sort();
   const reached = new Set();
+  const hosted = new Set();
   for (const slice of slices(workflow)) {
-    for (const line of listed(slice.args)) if (projectOf(line) === 'chromium-desktop') reached.add(fileOf(line).replace(/^.*\//, ''));
+    for (const line of listed(slice.args)) {
+      const spec = fileOf(line).replace(/^.*\//, '');
+      if (projectOf(line) === 'chromium-desktop') reached.add(spec);
+      if (projectOf(line) === 'chromium-hosts') hosted.add(spec);
+    }
   }
-  assert.deepEqual(specs.filter(spec => !reached.has(spec)), []);
+  const exception = ['cookie-hosts.spec.mjs'];
+  assert.deepEqual(specs.filter(spec => !reached.has(spec)), exception);
+  assert.deepEqual([...hosted], exception);
+  const cookieTests = listed([]).filter(line => fileOf(line).replace(/^.*\//, '') === exception[0]);
+  assert.deepEqual([...new Set(cookieTests.map(projectOf))], ['chromium-hosts']);
 });
 
 // Every push to main is tested: a push's run has its own concurrency group (its commit), so a third push can never
