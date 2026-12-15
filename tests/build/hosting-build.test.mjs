@@ -65,10 +65,10 @@ test('_headers gives each inventory URL exactly its rule and specializes the man
   const rules = body.split(/\n(?=\/)/).map(rule => rule.split('\n'));
   assert.ok(rules.length <= 90);
   for (const line of body.split('\n')) assert.ok(line.length <= 2000);
-  assert.deepEqual(rules.find(([path]) => path === '/*'), [
+  assert.deepEqual(rules.filter(([path]) => path === '/*'), [[
     '/*', ...Object.entries(contract.security).map(([name, value]) => '  ' + name + ': ' + value),
-  ]);
-  assert.deepEqual(rules.find(([path]) => path === '/_astro/*'), ['/_astro/*', '  Cache-Control: ' + contract.cache.immutable]);
+  ]]);
+  assert.deepEqual(rules.filter(([path]) => path === '/_astro/*'), [['/_astro/*', '  Cache-Control: ' + contract.cache.immutable]]);
   const actual = rules.filter(([path]) => !['/*', '/_astro/*'].includes(path)).sort();
   const expected = [];
   for (const file of allFiles().filter(file => !file.startsWith('_astro/'))) {
@@ -116,10 +116,23 @@ test('Wrangler shapes the checked candidate and carries no deployment or remote-
     directory: './dist-cloudflare', binding: 'ASSETS', not_found_handling: '404-page',
     html_handling: 'auto-trailing-slash', run_worker_first: [contract.policy.path],
   });
+});
+
+test('every checkout in the npm test job disables persisted credentials', () => {
   const workflow = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
-  const testJob = workflow.split('\n  test:\n')[1].split(/\n  \w+:\n/)[0];
-  assert.match(testJob, /actions\/checkout@[^\n]+\n\s+with:\n\s+persist-credentials: false/);
-  assert.match(testJob, /run: npm test/);
+  const jobs = workflow.split('\njobs:\n')[1].split(/^ {2}(?=[\w-]+:[ \t]*(?:#.*)?$)/m).slice(1);
+  const testJobs = jobs.filter(job => /^ {6}(?:- | {2})run: npm test[ \t]*(?:#.*)?$/m.test(job));
+  assert.ok(testJobs.length, 'CI runs npm test');
+  for (const job of testJobs) {
+    const steps = job.split(/^ {6}- /m).slice(1);
+    const checkouts = steps.filter(step => /(?:^|\n {8})uses: ['"]?actions\/checkout@/.test(step));
+    assert.ok(checkouts.length, 'the npm test job checks out the repository');
+    for (const [index, checkout] of checkouts.entries()) {
+      const inputs = /^ {8}with:[ \t]*(?:#.*)?\n((?: {10}[^\n]*\n?)+)/m.exec(checkout)?.[1] ?? '';
+      assert.match(inputs, /^ {10}persist-credentials: false[ \t]*(?:#.*)?$/m,
+        job.split(':', 1)[0] + ' checkout ' + (index + 1) + ' must set persist-credentials: false');
+    }
+  }
 });
 
 test('the same-SHA handoff names the Wrangler configuration and the full local Worker import graph', () => {
@@ -132,7 +145,15 @@ test('the same-SHA handoff names the Wrangler configuration and the full local W
     if (inputs.has(file)) return;
     inputs.add(file);
     const source = readFileSync(join(root, file), 'utf8');
-    for (const [, specifier] of source.matchAll(/^import\s+.*?\sfrom\s+['"]([^'"]+)['"]/gm)) {
+    const specifiers = JSON.parse(execFileSync(process.execPath, [
+      '--experimental-vm-modules', '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `
+        import { readFileSync } from 'node:fs';
+        import { SourceTextModule } from 'node:vm';
+        const { moduleRequests } = new SourceTextModule(readFileSync(0, 'utf8'));
+        console.log(JSON.stringify(moduleRequests.map(request => request.specifier)));
+      `,
+    ], { input: source, encoding: 'utf8' }));
+    for (const specifier of specifiers) {
       assert.ok(specifier.startsWith('.'), specifier);
       walk(join(dirname(file), specifier));
     }

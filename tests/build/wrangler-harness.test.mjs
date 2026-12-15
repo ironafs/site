@@ -26,6 +26,32 @@ test('Wrangler gets a fresh HOME, a strict environment allowlist and loopback-on
   ], { encoding: 'utf8' }), '');
 });
 
+test('the loopback guard accepts TCP and IPC overloads and blocks external TCP hosts', () => {
+  const guard = new URL('../fixtures/loopback-only.mjs', import.meta.url);
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { Socket } from 'node:net';
+    Socket.prototype.connect = (...args) => args;
+    await import(${JSON.stringify(guard.href)});
+    const socket = new Socket();
+    const listener = () => {};
+    const path = '/tmp/wrangler-test.sock';
+    for (const args of [
+      [{ port: 80, host: '127.0.0.1' }, listener],
+      [[{ port: 80, host: '::1' }, listener]],
+      [{ path }, listener],
+      [[{ path }, listener]],
+      [80], [80, listener], [80, 'localhost'], [80, 'localhost', listener],
+      [path], [path, listener],
+    ]) assert.deepEqual(socket.connect(...args), args);
+    for (const args of [
+      [{ port: 80, host: 'external.invalid' }, listener],
+      [[{ port: 80, host: 'external.invalid' }, listener]],
+      [80, 'external.invalid'], [80, 'external.invalid', listener], ['80', 'external.invalid', listener],
+    ]) assert.throws(() => socket.connect(...args), /loopback/);
+  `]);
+});
+
 test('the same candidate supplies Worker inputs and assets to local, staging and www contract checks', async t => {
   let scratch;
   let address;

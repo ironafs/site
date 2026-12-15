@@ -170,17 +170,25 @@ test('C13 has its own assertions in both modes and any other failure takes prece
   }
 });
 
-test('successful spoof probes still agree and honor expected country when the GET baseline is rate limited', async () => {
-  const baseline = (probe, request) => probe.id === 'C11' && request.method === 'GET' && !spoofed.some(headers => isSpoofed(request, headers));
+function rateLimitBaseline(probe, request, answer) {
+  if (probe.id === 'C11' && request.method === 'GET' && !spoofed.some(headers => isSpoofed(request, headers))) rateLimit(answer);
+}
+
+test('successful spoof probes must agree when the GET baseline is rate limited', async () => {
   const result = await run({ change: (probe, request, answer) => {
-    if (baseline(probe, request)) rateLimit(answer);
+    rateLimitBaseline(probe, request, answer);
+    if (probe.id === 'C11' && isSpoofed(request, spoofed[1])) answer.body = policy.bodies.US;
   } });
-  assert.equal(result.status, 3, result.log.join('\n'));
-  for (const expectCountry of [undefined, 'non-US']) {
-    const result = await run({ expectCountry, change: (probe, request, answer) => {
-      if (baseline(probe, request)) rateLimit(answer);
-      if (probe.id === 'C11' && isSpoofed(request, spoofed[1])) answer.body = policy.bodies.US;
-    } });
-    assert.equal(result.status, 1, result.log.join('\n'));
-  }
+  assert.equal(result.status, 1, result.log.join('\n'));
+  assert.match(result.log.join('\n'), /spoof .*policy body differs from another successful policy probe/);
+});
+
+test('agreeing spoof probes must honor expected country when the GET baseline is rate limited', async () => {
+  const options = { expectCountry: 'non-US', change: rateLimitBaseline };
+  const mismatch = await run({ ...options, country: 'US' });
+  assert.equal(mismatch.status, 1, mismatch.log.join('\n'));
+  assert.equal(mismatch.log.filter(line => /spoof .*unexpected policy body for --expect-country non-US/.test(line)).length,
+    spoofed.length, mismatch.log.join('\n'));
+  const match = await run({ ...options, country: 'non-US' });
+  assert.equal(match.status, 3, match.log.join('\n'));
 });

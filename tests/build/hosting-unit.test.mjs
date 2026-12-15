@@ -113,3 +113,9 @@ test('browser policy acceptance requires status 200, the JSON media type, and ex
     answer(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(policy.bodies.US)])),
   ]) assert.equal(await acceptedPolicy(response), null);
 });
+
+test('browser policy acceptance rejects a combined Content-Type field', async () => {
+  const headers = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
+  headers.append('Content-Type', 'text/html');
+  assert.equal(await acceptedPolicy(new Response(policy.bodies.US, { headers })), null);
+});

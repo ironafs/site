@@ -196,7 +196,8 @@ export async function checkLive(base, { connect, staging = false, local = false,
     if (probe.markers && !probe.markers.every(marker => body.includes(marker))) fail('body does not identify the candidate page');
     if (probe.body === 'policy') {
       const mode = Object.values(policy.bodies).find(candidate => body.equals(Buffer.from(candidate)));
-      if (!mode || (expectCountry && mode !== policy.bodies[expectCountry])) fail('unexpected policy body');
+      if (!mode) fail('unexpected policy body');
+      else if (expectCountry && mode !== policy.bodies[expectCountry]) fail('unexpected policy body for --expect-country ' + expectCountry);
       if (status === probe.status && mode) {
         if (reference && mode !== reference) fail('policy body differs from another successful policy probe');
         reference ??= mode;
