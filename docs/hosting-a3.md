@@ -555,9 +555,10 @@ through those addresses. Never rearm after removal to replace lost pins.
 Record H, bootstrap id, DNS flags, successful pin count and route delta.
 An unexpected route or reachable site fails. Uncertain resolution,
 fallback or list coverage is inconclusive (P6). If 5.2 fails or is
-inconclusive, keep Off and stop before 5.3. No route exists, so no
-**Close** is needed. **Controller** verifies route absence and the keyed
-fallback. Only then may **owner** remove the new DNS record and return
+inconclusive, keep Off and stop before 5.3. **Controller** verifies
+route absence and the keyed fallback. If both are confirmed, no route
+exists and no **Close** is needed. If any route matches the hostname, or
+the site is reachable, follow **Close**. Only then may **owner** remove the new DNS record and return
 to **Idle**. Without that proof leave DNS alone in **Incident**. From the
 moment route creation is attempted any failure goes straight to **Close**.
 
@@ -1275,8 +1276,9 @@ warning, substitute a local test or silently discard an attempt.
   No automatic rollback. Recheck the gate if it is in doubt or Close
   immediately if it cannot be trusted.
 - **Incident.** Off, no approvals. In 5.2 keep DNS until route absence
-  and the keyed fallback are confirmed. No **Close** is needed there.
-  From the first route attempt follow **Close**. If route
+  and the keyed fallback are confirmed. **Close** is needed there only
+  if a route matches or the site is reachable. From the first route
+  attempt follow **Close**. If route
   removal or proof fails, **owner** keeps trying removal and checks zone ›
   Workers Routes for another staging match. Escalate to the account
   owner for edge containment. Leave DNS untouched until Close proves
