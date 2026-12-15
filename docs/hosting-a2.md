@@ -288,7 +288,11 @@ are the candidate's identity:
 - `assets_artifact_id` and `inventory_artifact_id`: digits, the two
   artifacts' own ids.
 
-A field that fails validation makes the step fail.
+A field that fails validation makes the step fail. As its last write, after
+every field above has been written and validated, it writes `ready=true`,
+and only when `deploy` is `true`. Steps 3–5 of the deploy job run only on
+`steps.candidate.outputs.ready == 'true'`, so a missing field means no
+later step runs.
 
 It never takes the SHA from the triggering event. So whatever order runs
 reach the deploy job in, it deploys the current head's candidate.
@@ -349,7 +353,7 @@ Its steps:
    trusted/tools/deploy/resolve.mjs` with `GITHUB_TOKEN`. No other secret
    is set. With `deploy=false`, the reason goes to the job summary and the
    job ends successfully.
-3. **Check out the resolved SHA**, if `steps.candidate.outputs.deploy ==
+3. **Check out the resolved SHA**, if `steps.candidate.outputs.ready ==
    'true'`, into `$GITHUB_WORKSPACE/candidate-src`, with
    `persist-credentials: false`.
 4. **Install `wrangler` on its own**, under the same condition. Run `npm ci
@@ -358,12 +362,18 @@ Its steps:
    lock file pins every dependency's integrity. The root `npm ci` and the
    root's scripts never run in this job.
 5. **Deploy**, under the same condition. Run `node
-   trusted/tools/deploy/deploy.mjs`, with `--sha` and `--run-id` from the
-   resolver, `--bootstrap` from `eligible`, and these in its environment:
+   trusted/tools/deploy/deploy.mjs` with the resolver's whole identity
+   (`--sha`, `--run-id`, `--run-attempt`, `--assets-artifact-id` and
+   `--inventory-artifact-id`), with `--bootstrap` from `eligible`, and with
+   these in its environment:
    `GITHUB_TOKEN`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and
    `STAGING_GATE_KEY`. Its order is below.
 
 ### `tools/deploy/deploy.mjs`
+
+It refuses to start, with exit 1, unless all five identity arguments are
+present and each matches its pattern. It downloads by the two artifact ids
+it was given, and its freshness check compares all five.
 
 All the work after the checkouts is this one script, so the whole handoff
 is tested end to end with fake commands. It calls the GitHub API itself,
@@ -382,8 +392,16 @@ It never prints a secret. It stops with exit 1 at the first failed step:
      `src/hosting/headers.mjs`, `src/hosting/policy.mjs`), to the same
      relative paths.
    - Download both artifacts by their artifact ids, through the REST
-     "download an artifact" call with `GITHUB_TOKEN`, into fresh
-     temporary files, then unpack them:
+     "download an artifact" call, into fresh temporary files, then unpack
+     them.
+     - The API answers with an HTTP 302 to a short-lived signed URL on
+       another origin.
+     - The script sends `GITHUB_TOKEN` only to the API origin, takes the
+       `Location`, and fetches it with no `Authorization` header and no
+       other credential. It follows no further redirect from the API.
+     - It never logs the signed URL. A non-302 answer from the API, or a
+       non-200 from the download origin, is exit 1.
+     - The unpacked targets:
      - `assets_artifact_id` into `$RUNNER_TEMP/candidate/assets`;
      - `inventory_artifact_id` into `$RUNNER_TEMP/inventory`.
      Each target directory must not exist beforehand. The unpacker refuses
@@ -510,8 +528,9 @@ reachable without Z5. So A3 starts in this order:
    `ironafs-site-staging` through `staging-manual`, with no hostname check
    (M-A, M-C). `STAGING_DEPLOY` stays `off`.
 3. The owner creates the DNS record, and the route is created. Read the
-   routes back (M-D, first read). Run M-E straight away. If M-E fails, the
-   owner deletes the DNS record before anything else.
+   routes back (M-D, first read). Run M-E straight away. If M-E fails,
+   follow #12's edge-first procedure: close the route at the edge and
+   confirm the Worker is unreachable before removing the DNS record.
 4. The owner dispatches again with `bootstrap: false`, a full deploy with
    the hostname check. Read the routes back again (M-D, second read).
 5. Once M-A to M-E have all passed, the owner sets `STAGING_DEPLOY` to
@@ -562,8 +581,13 @@ step.
 
   The fake `wrangler` and `check-live` are Node entry points placed at the
   production paths, `trusted/tools/deploy/node_modules/wrangler/bin/wrangler.js`
-  and `trusted/tools/check-live.mjs`. The fake GitHub API serves the runs
-  and the artifact downloads. Each fake records its arguments, its working
+  and `trusted/tools/check-live.mjs`.
+  - The fake GitHub API serves the runs, and answers each artifact download
+    with a 302 to a second loopback origin. The second origin serves the
+    ZIPs and records the headers it receives.
+  - The test asserts the download origin received no `Authorization` header
+    and no token, and that the signed URL appears in no output.
+  - A fake API that serves the ZIP directly (a 200) fails the download. Each fake records its arguments, its working
   directory and its environment.
   - **The passing case asserts:**
     - the exact repository, run id, run attempt, artifact ids and SHA in
@@ -588,11 +612,16 @@ step.
   - **Bootstrap:** no `check-live` call, and the summary says it was
     skipped.
   - **The workflow wiring.** A test reads the workflow and runs the job's
-    `if:` expressions against resolver outputs. When `deploy` is `false`, or
-    an output is missing, no step after the resolver runs.
+    `if:` expressions against resolver outputs:
+    - with `deploy` set to `false`, no step after the resolver runs;
+    - with each identity field omitted in turn, no step after the resolver
+      runs either, because `ready` is then unset;
+    - the deploy step's arguments name all five identity fields.
+    The test also runs `resolve.mjs` with each field forced invalid, and
+    shows `ready` is never written.
   - **A failing `check-live`:** exit 1, and a 3 gives a warning.
 - **The workflow** (parsed as YAML):
-  - steps 3–5 carry the resolver condition;
+  - steps 3–5 carry the `ready == 'true'` condition;
   - the secrets appear only in step 5;
   - both checkouts target `trusted` and `candidate-src` under
     `$GITHUB_WORKSPACE`, with `persist-credentials: false`;
