@@ -7,13 +7,12 @@ import { promisify } from 'node:util';
 import { stagingGateKeyPattern } from '../../src/hosting/headers.mjs';
 import { policyPath } from '../../src/hosting/policy.mjs';
 import { snapshot, verifyInventory } from './files.mjs';
-import { github, identityFields, loopbackURL, mainHead, resolveCandidate, sameIdentity, summary, validateIdentity } from './resolve.mjs';
+import { github, identityFields, loopbackURL, mainHead, resolveCandidate, sameIdentity, summary, uuid, validateIdentity } from './resolve.mjs';
 
 const execute = promisify(execFile);
 const workerInputs = ['worker/index.mjs', 'src/hosting/headers.mjs', 'src/hosting/policy.mjs'];
 const wrangler = 'tools/deploy/node_modules/wrangler/bin/wrangler.js';
 const staging = 'https://staging.ironafs.org';
-const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const pathEnv = () => ({ PATH: process.env.PATH ?? '' });
 
 class DeployError extends Error {}
@@ -220,6 +219,8 @@ async function dryRun() {
   if (code !== 0) throw new DeployError('Wrangler dry run failed');
   console.log(stdout.trimEnd());
 }
+
+export { copyWorker, deploy, ordinaryFile, versionFrom, workerInputs, wrangler, writeConfig };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {

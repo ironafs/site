@@ -41,7 +41,8 @@
 | A2, The owner's steps 2 | Both environments, main only, owner review on manual, ready gate off | 1 |
 | A2, The owner's steps 3 | Generate and store the same 32-byte gate key twice | 1 |
 | A2, The owner's steps 4 | Separate one-day zone permissions, apply and delete | 1, 2, 19 |
-| A2, The owner's steps, scope | Account-wide risk and shared budget | 0, 14 |
+| A2, The owner's steps 5 | Separate 72-hour read token with only Workers Routes Read on the zone and Workers Scripts Read on the account. Keep it out of GitHub and delete it after use | 0, 1, 18–19, Stops |
+| A2, The owner's steps, scope | Account-wide reach of both Workers Scripts permissions and shared budget | 0, 14 |
 | A2, Why a key | Support a changing exit, restrict the header to staging | 0, 15 |
 | A2, Keeping the key out of every output | Allowlist diagnostics, including on refusal | 0, Tests |
 | A2, Requirements carried to A3, probes | Key every gated staging request except deliberate gate negatives | 0, 5.2, 6 |
@@ -57,8 +58,9 @@
 | A2, Measured in A3, M-B | Measure Z1 and Z2 on actual asset misses and redirects | 8–10 |
 | A2, Measured in A3, M-B | Exercise Z3's policy 429 exception | 11 |
 | A2, Measured in A3, M-C | Record version output for both command forms | 4, 7 |
-| A2, Measured in A3, M-C | Compare the dry bundle with the live one | 4, 7 |
-| A2, Measured in A3, M-D | Use the controller's Wrangler login with zone access for route reads | 5, 7 |
+| A2, Measured in A3, M-C | Compare the dry bundle with live bytes bound to the active version id | 4, 7 |
+| A2, Measured in A3, M-D | Read every route page immediately before and after redeploy. Reject incomplete or changing lists | 0, 5, 7 |
+| A2, Measured in A3, reads | Use only the read token for `routes`, `active` and `bundle`. GET only on the Cloudflare API origin | 0, 1, 3–19, Close, Tests |
 | A2, Measured in A3, M-E | Block missing and wrong keys before and after routing. Reach the Worker with the right key after routing | 5.2, 6 |
 | A2, Retiring Z5, condition | Require both real exit checks before taking Z5 off | 15, 19 |
 | A2, Retiring Z5, 1 | Pause and drain | 19 |
@@ -113,9 +115,11 @@ text, apex or other domain change. Leave staging unlinked. Keep Z3.
 - **Owner** makes every change to credentials, environments, variables,
   workflows in the UI, zone, DNS, routes and analytics. Only the owner uses
   the Cloudflare dashboard, approves jobs or sends code, including by hand.
-- **Controller** runs read-only checks and writes the results. The controller
-  reads routes through their own signed-in Wrangler with the owner's zone
-  access. Never delegate that read to the CI credential.
+- **Controller** runs read-only checks and writes the results. Use the
+  owner's separate read token for routes, the active Worker version and
+  the deployed bundle. It cannot write. Treat Workers Scripts Read as
+  reaching every Worker's settings, versions and module content on the
+  account, including production's after Part B.
 - **Owner** freezes merges, reruns, other dispatches, rule changes and
   other staging traffic. Agree on a quiet period with all key holders.
   Treat the deploy permission as reaching every Worker in the account.
@@ -180,14 +184,18 @@ The ruleset itself contains the key. Never expand or export its expression.
   controller's probe machine. No shell variable is needed. Reject a gate
   value outside `^[0-9a-f]{64}$` before networking. Prompt privately for
   account and zone ids. Keep each input in that process only.
-- `rules.mjs` passes only the zone credential and, while managed, the key
+- `rules.mjs` passes only the rules credential and, while managed, the key
   to the zone tool. `hand.mjs` gives only Wrangler the deploy credential
   and account id. `http.mjs`, `edge.mjs` and `browser.mjs` take only the
   gate key. Of the probe children only the checker gets
   `STAGING_GATE_KEY` by name. Keep it out of browser launch options.
-  `read.mjs` uses the existing Wrangler session internally, with no
-  credential export, display or fallback. The owner arranges access
-  before the run. No credential goes to install, build or fixture code.
+  No credential goes to install, build or fixture code.
+- For each call to `read.mjs routes`, `active` or `bundle`, **owner**
+  enters the read token from 1 at the no-echo prompt in `private.mjs`.
+  `read.mjs` sends it only in the `Authorization: Bearer <token>` header
+  of GET requests to `https://api.cloudflare.com`. Reject redirects.
+  Never print the token or fall back to another credential. Wrangler
+  is for the A2 pipeline and the owner's hand deploys only.
 - Use explicit child environments. No inherited options, proxies, logging
   settings or API overrides. Keep normal TLS verification. Never forward
   a credential across an origin change. Suppress raw child output even on
@@ -217,6 +225,12 @@ The ruleset itself contains the key. Never expand or export its expression.
   ids, versions, order and equality flags only. Neither session holds
   an input secret between commands. Loss of a baseline invalidates the
   comparison. End each session with `finish` at its prompt.
+- On **every** `routes` call read all pages twice. Require consecutive
+  pages, stable totals and page counts, unique route ids and the full
+  reported number of routes on each pass. Compare the complete lists,
+  including every routing field. A missing page, a change between pages
+  or any difference on the second pass makes the read inconclusive
+  (P13). Stop without updating the baseline.
 
 ### Read before each step
 
@@ -260,7 +274,7 @@ Record fields, including the staged SHA and Worker version id. A contrary
 observation **fails**. An unavailable, ambiguous, stale or incomplete
 observation is **inconclusive**. Both stop immediately. Only containment,
 cleanup and the required restores continue. Use the named stop state.
-P1–P11 refer to Assumptions below. These rules apply on every repetition.
+P1–P14 refer to Assumptions below. These rules apply on every repetition.
 Run commands one at a time. Check each result before the next command.
 Before ingress the default stop is **Idle**. With verified ingress behind
 Z5 it is **Held**. With uncertain ingress or during removal use **Close**.
@@ -269,10 +283,32 @@ Z5 it is **Held**. With uncertain ingress or during removal use **Close**.
 
 **Owner**, starting with no staging hostname, route or Worker. Check zone
 `ironafs.org` › DNS › Records and Workers Routes, then account › Workers &
-Pages. **Controller** reads the complete route list with
-`node tools/a3/read.mjs routes`. Stop for an existing or overlapping route,
-wildcard, custom domain or unexpected exposure. Use **Idle** or **Close**
-if already exposed. Check the controls needed here under P2, P3 and P6.
+Pages. Check the controls needed here under P2, P3, P6, P12 and P13.
+
+**Create the read token.** Before the controller's first route read,
+**owner** opens My Profile › API Tokens › Create Token › Custom token ›
+Get started. Name it `IronAFS staging reads`. Select only Zone › Workers
+Routes › Read with Include › Specific zone › `ironafs.org`, and Account ›
+Workers Scripts › Read with Include › Specific account › this account. No
+other grant. Set expiry 72 hours from creation. Continue to summary ›
+verify both permissions, both specific resources and the expiry › Create
+Token. Save it in a temporary
+vault entry. Never put it in GitHub or use the deploy token for these
+reads.
+
+Plan two days for setup, the 36-hour analytics wait and the measurements.
+Allow a third day for a delayed push and cleanup. Keep the read token
+ready for **Close**. If it is missing or expired at any read, follow
+**Stops**. **Owner** deletes the old token and vault entry if present
+and repeats **Create the read token** with the same permissions.
+**Controller** repeats the read. A late read can prove containment
+but cannot replace a missed immediate measurement.
+
+**Controller** reads the complete route list with
+`node tools/a3/read.mjs routes`. **Owner** supplies the zone id from the
+zone overview privately. Stop for an existing or overlapping route,
+wildcard, custom domain or unexpected exposure. Stop in **Idle** unless
+already exposed, in which case use **Close**.
 
 1. **Owner** sets Off by the path in 0. Check for old runs. If any are
    incomplete use the drain in 19 without merging or resuming.
@@ -315,12 +351,14 @@ if already exposed. Check the controls needed here under P2, P3 and P6.
    Edit, Zone › Cache Rules › Edit and Zone › Zone WAF › Edit. Include ›
    Specific zone › `ironafs.org`. Set expiry one day from creation.
    Continue to summary › verify › Create Token. Fill the temporary vault
-   entry. Take the zone id from the zone overview privately.
+   entry.
 
-**Delete rules credential** always means **owner**, My Profile › API
-Tokens › that entry › … › Delete › confirm, refresh to check absence and
-erase its vault entry. Do this even after an error. Repeat creation and
-deletion around each later rules session. Never widen either credential.
+**Delete rules credential** and **Delete read token** always mean
+**owner**, My Profile › API Tokens › that entry › … › Delete › confirm,
+refresh to check absence and erase its vault entry. Create and delete
+the rules credential around each rules session. Delete the read token
+after the rehearsal and use a fresh one for the later retirement in 19.
+Do both cleanups even after an error. Never widen any permission.
 
 ## 2. M-B, install and verify
 
@@ -438,7 +476,7 @@ Do not drop `queue` or bypass the group. Stop in **Idle** for review
 
 ### M-A. Exact permission
 
-**Owner**, same dispatch, Open. Recheck the permission summary from 1
+**Owner**, same dispatch, Open. Recheck the deploy token's scope in 1
 and that only the manual environment is in use. Complete Dispatch.
 The workflow calls the separately installed Wrangler 4.173.1 from the
 candidate directory. Here and below `W` stands for the absolute
@@ -483,10 +521,13 @@ node tools/a3/read.mjs bundle
   ci › test › Dry run the staging candidate step. Keep the local output
   modules for comparison.
 - Read the active deployment on either side of downloading its deployed
-  module content. Require the same single version at 100%, H, the same
-  entry point, module names, types and SHA-256 of **each module's bytes**
-  as the dry bundle. Compare binding and asset configuration separately
-  and require the checked inventory and live asset checks in 7–10.
+  module content. Require the content endpoint itself to bind the bytes
+  to that version id (P14). Matching active reads alone cannot prove it.
+  Require both reads to show one version at 100%, with the same id and
+  SHA H. Match the entry point, module names, types and SHA-256 of
+  **each module's bytes** to the dry bundle. Compare binding and asset
+  configuration separately and require the checked inventory and live
+  asset checks in 7–10.
   Exclude only transport framing and dry-run files outside the upload
   manifest. No approximate size match.
 - Record the unique trimmed line accepted by `deploy.mjs:115–120` from
@@ -500,7 +541,7 @@ node tools/a3/read.mjs bundle
 Save the two comparisons with H, active ids and digests. Missing or
 malformed version output or different bytes fails. Unavailable content,
 uncertain binding to a version or an unprovable line is inconclusive
-(P5). Stop in **Idle** here or **Held** in 7. **Controller** runs
+(P5, P12, P14). Stop in **Idle** here or **Held** in 7. **Controller** runs
 `node tools/a3/candidate.mjs replay` after 7. Feed the two validated
 lines at its prompts. Require the parser tests to pass on both. Carry
 the public forms into the reviewed fixture update with the results.
@@ -508,8 +549,9 @@ the public forms into the reviewed fixture update with the results.
 ## 5. M-D. DNS and the first route read
 
 **Owner** and **controller**, Off. Require 2–4 through bootstrap, no other
-entry point and the original empty staging route read. Have the owner
-ready at the route removal control before adding a route.
+entry point and the original empty staging route read. Before adding a
+route, have the owner ready at the removal control with the read token
+available for the immediate checks.
 
 1. **Owner** opens `ironafs.org` › DNS › Records › Add record. Set type
    AAAA, name `staging`, value `100::`, proxy status Proxied, TTL Auto.
@@ -554,7 +596,7 @@ through those addresses. Never rearm after removal to replace lost pins.
 
 Record H, bootstrap id, DNS flags, successful pin count and route delta.
 An unexpected route or reachable site fails. Uncertain resolution,
-fallback or list coverage is inconclusive (P6). If 5.2 fails or is
+fallback or list coverage is inconclusive (P6, P12, P13). If 5.2 fails or is
 inconclusive, keep Off and stop before 5.3. **Controller** verifies
 route absence and the keyed fallback. If both are confirmed, no route
 exists and no **Close** is needed. If any route matches the hostname, or
@@ -594,8 +636,12 @@ confidence in ingress. This takes precedence over every restore and drain.
 1. **Owner immediately deletes the route** in Workers & Pages ›
    `ironafs-site-staging` › Settings › Domains & Routes ›
    `staging.ironafs.org/*` › … › Remove › confirm. Leave DNS untouched.
-   **Controller** runs `node tools/a3/read.mjs routes` and requires the
-   route gone with no alternate match.
+   **Controller** immediately runs `node tools/a3/read.mjs routes` and
+   requires the route gone with no alternate match. Never delay removal
+   for a read token. Without a complete read proving absence, keep DNS
+   and the pins and stay in **Incident** (P12, P13). For a missing or
+   expired token, **owner** issues a fresh one as in 1. **Controller**
+   immediately repeats the full route read.
 2. **Controller**, before touching DNS, enters `closed` in the still-open
    session. Connect to the **already resolved addresses**, with no fresh
    DNS lookup. Keep TLS verification, SNI and Host as in 5. Run `closed`
@@ -624,8 +670,8 @@ the CI-equivalent test, separate from 5. Freeze the route. No hand command
 can stand in for this dispatch.
 
 1. **Controller** runs `node tools/a3/read.mjs routes` immediately before
-   dispatch. Require equality to 5. **Owner** rechecks scope in 1 and
-   runs Dispatch with `sha=H`, `bootstrap=false`. The actual commands
+   dispatch. Require equality to 5. **Owner** rechecks the deploy scope
+   in 1 and runs Dispatch with `sha=H`, `bootstrap=false`. The commands
    from `tools/deploy/deploy.mjs:171–181` are
 
    ```sh
@@ -648,9 +694,9 @@ can stand in for this dispatch.
 
 A rejected command, route drift, check failure or different scope fails.
 A skipped activation, missing list page, uncertain version or rate-limit
-warning is inconclusive (P2, P3, P5–P7). Route or gate uncertainty invokes
-**Close**. Otherwise stop in **Held**. Keep Off. A passing route read
-alone cannot qualify a failed command.
+warning is inconclusive (P2, P3, P5–P7, P12–P14). Route or gate uncertainty
+invokes **Close**. Otherwise stop in **Held**. Keep Off. A passing route
+read alone cannot qualify a failed command.
 
 ## 8. M1. Missing page
 
@@ -806,7 +852,7 @@ a fixture SHA, push a fixture or build in a credentialed process.
    fixture SHA, inventory and bundle digests, id, commands, times and
    comparisons. No intervening deploy or rule change. Failure or doubt
    after any upload invokes Restore. If gate or route is suspect, Close
-   first. P1, P3, P5 and P6 apply.
+   first. P1, P3, P5, P6, P12 and P13 apply.
 
 ### Restore
 
@@ -1129,15 +1175,16 @@ bootstrap closed, empty queue and a fresh full contract pass. Repeat
    unchanged route, active id and full contract with the new candidate.
    **Owner** compares the summary and Deployments. Record both run ids,
    new SHA, version and mode. This is the first automatic acceptance
-   check. Only its success completes the gated rehearsal.
+   check. Only its success completes the gated rehearsal. **Owner**
+   deletes the read token after the last check.
 3. A missing deployment after queue saturation requires Off and the
    drain in 19. **Owner** may use a fresh full Dispatch for the checked
    head after drainage. Recheck the entry criteria of 18 and repeat
    from item 1. Never rerun an automatic deploy. A manual success cannot
    replace this observation.
 
-On failure or uncertainty (P2, P3, P6, P7) return to **Held** or **Close**
-for route or gate doubt. If no push has occurred, record pending and
+On failure or uncertainty (P2, P3, P5–P7, P12, P13) return to **Held** or
+**Close** for route or gate doubt. If no push has occurred, record pending and
 keep B blocked. Do not manufacture a push. The retirement below is a
 separate reviewed change. Nothing in 18 makes staging public.
 
@@ -1147,10 +1194,11 @@ separate reviewed change. Nothing in 18 makes staging public.
 rehearsal record. Require On, Z5 still installed, a current successful
 main deployment, the analytics exclusion, no links and both checks in
 15 passed. Review the change and have it ready to merge **before**
-the pause. **Controller** repeats the fixture and candidate checks in 0
-and starts fresh read sessions with the owner. If evidence or a control
-is unavailable, stop in **Held**. Leave Z5 in place. A failed gate check
-always invokes **Close**.
+the pause. **Owner** creates a fresh read token as in 1. **Controller**
+repeats the fixture and candidate checks in 0 and starts fresh read
+sessions with the owner. If evidence or a control is unavailable, stop
+in **Held**. Leave Z5 in place. A failed gate check always invokes
+**Close**.
 
 ### Pause and drain
 
@@ -1193,10 +1241,13 @@ use this same procedure through the last empty check only.
    truncated list, outstanding run, loss of watch or uncertain end
    to the delivery window blocks
    merge (P11). Never infer drainage from a timer alone.
-5. **Both** reread Off, the main head, active id and the lists. Require
-   no incomplete run, no queued or waiting deployment, no old eligible
-   job and no upstream completion unaccounted for. Record switch time,
-   scans, counts by state, cancellation ids and final empty times.
+5. **Both** reread Off, the main head and the lists. Before the first
+   deploy confirm `no Worker yet` as in 1. Otherwise **controller** runs
+   `node tools/a3/read.mjs active` and matches the id to the owner's
+   Deployments view. Never certify the drain on a missing read.
+   Require no incomplete run, no queued or waiting deployment, no old
+   eligible job and no upstream completion unaccounted for. Record switch
+   time, scans, counts by state, cancellation ids and final empty times.
    Recheck immediately before merge. Continue the watch through
    retirement, admitting **only** the named new manual smoke run below.
 
@@ -1259,6 +1310,8 @@ use this same procedure through the last empty check only.
    deployment and next green CI redeploy. An unexplained activation or
    any other failure invokes **Close**.
 
+**Owner** deletes the read token after the last check.
+
 ## Stops
 
 **Owner** enforces the state. **Controller** verifies it independently
@@ -1284,8 +1337,14 @@ warning, substitute a local test or silently discard an attempt.
   owner for edge containment. Leave DNS untouched until Close proves
   isolation. Keep monitoring, never describe unverified containment
   as safe. After retirement, a failure leaves ingress removed, Off.
+- If the read token is missing or expired, stop in **Idle** or **Held**
+  only with the proof above. Keep Off and continue containment. Never
+  defer **Close** or cancellation for re-issue. If proof is missing,
+  keep DNS and stay in **Incident**. Resume checks only when **owner**
+  issues a fresh token with the same permissions as in 1.
 - **Both** end sessions and destroy local sensitive inputs. **Owner**
-  deletes every temporary rules credential. On possible exposure Close
+  deletes every temporary rules credential and, after the last required
+  containment and drain reads, the read token. On possible exposure Close
   first, drain, revoke affected credentials at their creation pages
   (entry › … › Delete › confirm), remove affected environment secrets
   and arrange reviewed replacement before reuse. Never record the value.
@@ -1311,13 +1370,16 @@ signal. The time limits are rehearsal decisions.
 | P2 | Repository controls, branch restrictions, review without bypass, variable reads, dispatch inputs, attempt and artifact identities, job summaries, queue syntax and automatic events work as required. | 0, 1, 3, Dispatch, 7, 18. Stay off, drain, require review. |
 | P3 | The account credential and exact permissions exist, cover both pinned asset commands and activation, and permit the intended isolated Worker settings. Assume account-wide impact and shared quota. | 1, 3, 7, 11, 14. Stop without expanding permissions or spending down the quota. |
 | P4 | The one-day zone scope, entry point response, free-plan capacity, predicates, writes, ordering and read-back work as specified. | 2, 12, 19. Stop before ingress or hold behind Z5. Close on uncertain removal. |
-| P5 | The pinned CLI emits both unique lines. The signed-in read path can identify one active version and return comparable live bundle content and settings. | 4, 7, 11. No bundle or identity inference from size or time. |
-| P6 | Proxied discard DNS, verified TLS, unique route, complete zone reads using Wrangler login, route persistence, identifiable fallback, edge block attribution and removal work. Cached answers may persist. | 5–7, 11, 13, 18–19. Stop before routing in 5.2. From the first route attempt, Close on uncertainty. Preserve DNS until proof. |
+| P5 | The pinned CLI emits both unique lines. Deployment and version metadata identify a single active version and supply its settings for comparison. | 3–4, 7, 11 and every active check, including the drain in 19. No bundle or identity inference from size or time. |
+| P6 | Proxied discard DNS, verified TLS, unique route, route persistence, identifiable fallback, edge block attribution and removal work. Cached answers may persist. | 5–7, 11, 13, 18–19. Stop before routing in 5.2. From the first route attempt, Close on uncertainty. Preserve DNS until proof. |
 | P7 | Static assets, transforms, caching, robots exception, policy routing and rate-limit responses satisfy the measured contract. | 6–15, 18–19. Stop and restore as applicable. |
 | P8 | Independent exits reflect actual egress, country and spoof behaviour hold, and live Z4 execution evidence is available and attributable. | 12, 15, 19. No cache or regional pass by inference. |
 | P9 | Exact per-script invocation totals and complete intervals, including zeros, are available within the chosen wait. | 14. No quota conclusion without the control. |
 | P10 | The browser exposes cookie scope faithfully. The intended stream, active exclusion, observable collection and a timely independent Realtime control are available. | 1, 16–17. No exclusion by silence. |
 | P11 | Complete run, job and event listings, reliable correlation, cancellation and an observable end to late delivery allow a drain. | 19 and every pause. Stay off, no merge or resume on doubt. |
+| P12 | The read token in 1 can be issued at the stated scope and expiry. Zone › Workers Routes › Read permits GET of the zone's routes. Account › Workers Scripts › Read permits GET of the staging script's deployments, version metadata with settings and module content. | Stop in 1 for issuance or routes, 3 for the active version, 4 for content and at every affected repeat, including Close and the drain in 19. Never add a permission. |
+| P13 | The zone routes endpoint supports pagination with page numbers, totals and page counts sufficient to check completeness across both passes. | Stop in 1 and at every later route read, including 5, 7 and Close. On route uncertainty after a route attempt use Close. Keep DNS until proof. |
+| P14 | The script's content endpoint binds the returned module bytes to a version id independently of the deployment reads. | 4, 7. Mark M-C inconclusive. Stop in Idle after bootstrap or Held after redeploy. |
 
 ## Findings against A2
 
@@ -1407,18 +1469,24 @@ coverage.
   cancellation still in progress, late arrivals and quiet-window reset.
   It never cancels or approves.
 - **`tools/a3/read.mjs`**, `session`, `routes`, `active` and `bundle`.
-  `tests/build/a3-read.test.mjs` drives the pinned Wrangler authenticated
-  read adapter with a fake signed-in profile. Permit only GET on the
-  Cloudflare API origin. Read `/client/v4/zones/<zone>/workers/routes`
-  in full. For the fixed staging script under
+  `tests/build/a3-read.test.mjs` drives the token transport against a
+  fake Cloudflare API. For each of the three reads supply a synthetic
+  token at the no-echo prompt. Require every request to be a GET to
+  `https://api.cloudflare.com` with exactly one
+  `Authorization: Bearer <token>` header. Reject redirects and any other
+  origin. Assert no token in output even when errors reflect it. Test
+  missing and expired tokens and denial at each endpoint. Require no
+  Wrangler call or fallback to the deploy token.
+  Read every page of `/client/v4/zones/<zone>/workers/routes` twice.
+  Test truncation, skipped and repeated pages, duplicate ids, changing
+  totals or page counts and different lists at unchanged counts. Reject
+  a torn read without replacing the baseline. Test route id replacement,
+  wildcard and target change. For the fixed staging script under
   `/client/v4/accounts/<account>/workers/scripts/ironafs-site-staging`
-  read deployments, version metadata and deployed content. Require
-  independent binding of the content to that version. Never extract a
-  login credential into a command, adopt another session or use the deploy
-  token. If the pinned client cannot provide those reads, fail closed.
-  Test missing login, list truncation, route id replacement, wildcard,
-  target change, split traffic, active change during read, wrong entry,
-  missing module, same-sized byte change and failed content lookup.
+  read `/deployments`, `/versions/<id>` and, for `bundle`, `/content`.
+  Test split traffic, active change during read, wrong entry, missing
+  module, same-sized byte change and failed content lookup. Reject a
+  wrong or unbound content version even with identical active reads.
   For both local sessions test owner-only local IPC, no listener on
   the network, no credential in a message, lost baseline, clean exit
   and interruption. Keep API calls inside the short-lived clients.

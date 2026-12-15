@@ -55,6 +55,8 @@ function candidateProbes(dist) {
   return probes;
 }
 
+export { candidateProbes, parseHead, spoofed };
+
 const hostname = url => url.hostname.replace(/^\[|\]$/g, '');
 const loopback = host => ['127.0.0.1', '::1', 'localhost'].includes(host);
 
@@ -143,7 +145,7 @@ function readHead({ address, secure }, path, headers) {
   });
 }
 
-function headerValues(raw, name) {
+export function headerValues(raw, name) {
   const values = [];
   for (let i = 0; i < raw.length; i += 2) if (raw[i].toLowerCase() === name.toLowerCase()) values.push(raw[i + 1]);
   return values;

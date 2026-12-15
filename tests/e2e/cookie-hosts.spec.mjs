@@ -1,18 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { consent } from '../../src/content/privacy.ts';
+import { mockTag } from '../fixtures/analytics.mjs';
 import { banner, choose, dialog, openNotice, settings, tagUrl, watchRequests } from './analytics.mjs';
-
-const mockTag = '(' + function () {
-  const commands = window.dataLayer.map(args => Array.from(args));
-  const [, initial] = commands.find(command => command[0] === 'set');
-  const [, id, configured] = commands.find(command => command[0] === 'config');
-  for (const [settings, suffix] of [[initial, '_ga'], [configured, '_ga_' + id.slice(2)]]) {
-    const name = settings.cookie_prefix + suffix;
-    if (settings.cookie_update === false && document.cookie.split('; ').some(cookie => cookie.startsWith(name + '='))) continue;
-    const domain = settings.cookie_domain === 'none' ? '' : '; Domain=ironafs.org';
-    document.cookie = name + '=mock; Path=' + settings.cookie_path + '; Max-Age=' + settings.cookie_expires + domain;
-  }
-}.toString() + ')();';
 
 for (const [host, prefix, activeDomain] of [
   ['staging.ironafs.org', 'ironafs_nonprod', 'staging.ironafs.org'],

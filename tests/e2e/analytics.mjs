@@ -1,8 +1,8 @@
 import { expect } from '@playwright/test';
-import { measurementId } from '../../src/data/analytics.ts';
 import { consent } from '../../src/content/privacy.ts';
+import { tagUrl } from '../fixtures/analytics.mjs';
 
-export const tagUrl = `https://www.googletagmanager.com/gtag/js?id=${measurementId}`;
+export { tagUrl };
 export const banner = page => page.locator('[data-analytics-banner]');
 export const dialog = page => page.getByRole('dialog', { name: consent.heading });
 export const settings = page => page.locator('#site-footer').getByRole('button', { name: consent.settings });

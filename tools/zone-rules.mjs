@@ -314,6 +314,8 @@ export async function zoneRulesCommand(args, { env = process.env, log = console.
   }
 }
 
+export { apiOrigin, inspect, managed, phases, planPhase, retired };
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = await zoneRulesCommand(process.argv.slice(2));
 }
