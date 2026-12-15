@@ -33,7 +33,8 @@ Astro client runtime is not shipped: the pages have no islands.
 Build and test dependencies that ship nothing in the built site:
 `astro` 7.4.12 and `@astrojs/sitemap` 3.7.5 (`MIT`), `@playwright/test`
 (`Apache-2.0`), `@axe-core/playwright` and `axe-core` (`MPL-2.0`),
-`typescript` (`Apache-2.0`).
+`typescript` (`Apache-2.0`), `wrangler` 4.173.1 (`MIT OR Apache-2.0`; it builds and runs the
+Worker locally and ships nothing in the built site).
 
 ## Made with AI models (not third-party; listed for completeness)
 
