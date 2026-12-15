@@ -288,9 +288,11 @@ Pages. Check the controls needed here under P2, P3, P6, P12 and P13.
 **Create the read token.** Before the controller's first route read,
 **owner** opens My Profile › API Tokens › Create Token › Custom token ›
 Get started. Name it `IronAFS staging reads`. Select only Zone › Workers
-Routes › Read on `ironafs.org` and Account › Workers Scripts › Read on
-this account. Set expiry 72 hours from creation. Continue to summary ›
-verify both scopes and expiry › Create Token. Save it in a temporary
+Routes › Read with Include › Specific zone › `ironafs.org`, and Account ›
+Workers Scripts › Read with Include › Specific account › this account. No
+other grant. Set expiry 72 hours from creation. Continue to summary ›
+verify both permissions, both specific resources and the expiry › Create
+Token. Save it in a temporary
 vault entry. Never put it in GitHub or use the deploy token for these
 reads.
 
