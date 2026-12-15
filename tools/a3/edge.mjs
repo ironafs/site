@@ -98,6 +98,7 @@ export function edgeSession({ lookup = resolve, fixture, home = candidateHome, w
     const requests = verb === 'pin' ? ['right', 'none', 'wrong'].flatMap(kind => paths.map(path => [kind, path])) :
       paths.flatMap(path => (verb === 'gate' ? ['none', 'wrong', 'right'] : ['closure']).map(kind => [kind, path]));
 
+    if (verb === 'gate') armed = false;
     for (const [i, address] of targets.entries()) {
       for (const [kind, path] of requests) {
         const expected = ['none', 'wrong'].includes(kind) ? 'block' : verb === 'gate' ? 'site' : 'fallback';
@@ -163,10 +164,7 @@ export function edgeSession({ lookup = resolve, fixture, home = candidateHome, w
         return publicResult(await probe(verb, undefined, options));
       }
       check(!retired);
-    } else {
-      check(verb === 'gate' && armed && !removed);
-      armed = false;
-    }
+    } else check(verb === 'gate' && armed && !removed);
     const result = await withInputs(['gate'], ({ gate }) => probe(verb, gate, options), options);
     if (verb === 'gate') armed = true;
     return result;

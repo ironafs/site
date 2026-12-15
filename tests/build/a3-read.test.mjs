@@ -9,6 +9,7 @@ import golden from '../fixtures/staging-wrangler.json' with { type: 'json' };
 const zone = '9'.repeat(32);
 const account = '8'.repeat(32);
 const version = '12345678-1234-4234-8234-123456789abc';
+const nextVersion = version.replace('1', '2');
 const route = { id: '1'.repeat(32), pattern: 'staging.ironafs.org/*', script: golden.name, request_limit_fail_open: false };
 const other = { ...route, id: '2'.repeat(32), pattern: 'other.ironafs.org/*', script: 'other' };
 const module = { name: 'index.js', type: 'application/javascript+module' };
@@ -24,7 +25,7 @@ async function fixture(t) {
   const calls = [];
   const messages = [];
   const state = {
-    routes: [other], active: [{ version_id: version, percentage: 100 }],
+    routes: [other], deployment: version, active: [{ version_id: version, percentage: 100 }],
     metadata: { id: version, annotations: { 'workers/tag': sha, 'workers/message': sha }, settings: structuredClone(settings) },
     content: { version, entry: module.name, modules: [{ ...module, bytes: Buffer.from(bytes) }] },
     status: 200,
@@ -37,10 +38,14 @@ async function fixture(t) {
       const script = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/workers/scripts/' + golden.name;
       let result;
       if (url === 'https://api.cloudflare.com/client/v4/zones/' + zone + '/workers/routes') result = state.routes;
-      else if (url === script + '/deployments') result = { deployments: [{ id: version, versions: state.active }] };
-      else if (url === script + '/versions/' + version) result = state.metadata;
+      else if (url === script + '/deployments') result = { deployments: [{ id: state.deployment, versions: state.active }] };
+      else if (url === script + '/versions/' + state.metadata.id) result = state.metadata;
       else if (url === script + '/content') {
-        if (state.change) state.active = [];
+        if (state.change) {
+          state.deployment = version.replace('1', '3');
+          state.active = [{ version_id: nextVersion, percentage: 100 }];
+          state.metadata = { ...state.metadata, id: nextVersion };
+        }
         return { status: state.status, content: state.content };
       } else throw new Error('unapproved request');
       return { status: 200, success: true, result, result_info: state.info };
@@ -56,7 +61,7 @@ async function fixture(t) {
     }
     return result;
   };
-  return { state, run, calls, profile, session };
+  return { state, run, calls, profile, session, messages };
 }
 
 test('pinned client and missing login stop before prompting or requesting, with no fallback', async t => {
@@ -83,19 +88,55 @@ test('route session binds one addition, exact equality and removal to complete r
   assert.equal((await run('routes', 'gone')).delta, -1);
 });
 
-for (const fault of ['truncation', 'wildcard', 'bypass', 'target', 'replacement', 'other field', 'duplicate', 'other route', 'lost']) {
+for (const mode of ['empty', 'present', 'add', 'gone']) {
+  test('route validation rejects staging Worker on another host in ' + mode, async t => {
+    const { state, run, messages } = await fixture(t);
+    if (mode === 'add') await run('routes', 'empty');
+    if (mode === 'gone') {
+      state.routes.push(route);
+      await run('routes', 'present');
+      state.routes.pop();
+    }
+    state.routes[0] = { ...other, script: route.script };
+    if (mode === 'present' || mode === 'add') state.routes.push(route);
+    const sent = messages.length;
+    await assert.rejects(run('routes', mode), refused);
+    assert.equal(messages.length, sent);
+  });
+}
+
+for (const [fault, initial, invalid] of [
+  ['wildcard', 'empty', [{ ...other, pattern: '*.ironafs.org/*' }]],
+  ['null script', 'empty', [{ ...other, script: null }]],
+  ['bypass', 'present', [{ ...route, script: null }]],
+  ['target', 'present', [{ ...route, script: 'changed' }]],
+  ['staging subpath', 'empty', [{ ...other, pattern: 'staging.ironafs.org/private/*' }]],
+  ['fail open', 'present', [{ ...route, request_limit_fail_open: true }]],
+  ['duplicate pattern', 'present', [route, { ...route, id: '3'.repeat(32) }]],
+]) {
+  for (const mode of [initial, 'add']) {
+    test('route validation rejects ' + fault + ' in ' + mode, async t => {
+      const { state, run, messages } = await fixture(t);
+      state.routes = [];
+      if (mode === 'add') await run('routes', 'empty');
+      state.routes = invalid;
+      const sent = messages.length;
+      await assert.rejects(run('routes', mode), refused);
+      // A rejected comparison would already have sent the invalid list.
+      assert.equal(messages.length, sent);
+    });
+  }
+}
+
+for (const fault of ['truncation', 'replacement', 'other field', 'other route', 'lost']) {
   test('route comparison rejects ' + fault, async t => {
     const { state, run, session } = await fixture(t);
     state.routes.push({ ...route });
     await run('routes', 'present');
     const current = state.routes[1];
     if (fault === 'truncation') state.info = { total_count: 4, total_pages: 2 };
-    if (fault === 'wildcard') current.pattern = '*.ironafs.org/*';
-    if (fault === 'bypass') current.script = null;
-    if (fault === 'target') current.script = 'changed';
     if (fault === 'replacement') current.id = '3'.repeat(32);
-    if (fault === 'other field') current.request_limit_fail_open = true;
-    if (fault === 'duplicate') state.routes.push({ ...route });
+    if (fault === 'other field') delete current.request_limit_fail_open;
     if (fault === 'other route') state.routes.shift();
     if (fault === 'lost') await session.close();
     await assert.rejects(run('routes'), refused);
@@ -133,6 +174,7 @@ for (const fault of ['split', 'percentage', 'active changed', 'tag', 'wrong vers
     if (fault === 'redirect') state.status = 302;
     if (fault === 'lookup') state.status = 404;
     await assert.rejects(run('bundle'), refused);
+    if (fault === 'active changed') assert.equal((await run('active')).version, nextVersion);
   });
 }
 

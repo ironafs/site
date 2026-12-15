@@ -18,7 +18,7 @@ function validate({ mode, routes, ...extra }) {
     ids.add(id);
     check(typeof match === 'string' && /^[a-z0-9.-]+\.ironafs\.org\/[a-z0-9_./-]*\*?$/.test(match) &&
       typeof target === 'string' && /^[a-z0-9-]{1,63}$/.test(target) && (open === undefined || typeof open === 'boolean'));
-    if (match.startsWith('staging.ironafs.org/')) check(match === pattern && target === script && open !== true);
+    if (match.startsWith('staging.ironafs.org/') || target === script) check(match === pattern && target === script && open !== true);
   }
   check(routes.filter(route => route.pattern === pattern).length <= 1);
 }

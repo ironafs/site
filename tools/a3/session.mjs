@@ -38,7 +38,7 @@ function receive(socket, use) {
 
 // The listener is only a comparison store. No API access, input prompts
 // or raw API responses cross this boundary.
-export async function listen(kind, compare, { base, signal } = {}) {
+export async function listen(kind, compare, { base, signal, output = process.stderr } = {}) {
   assertPrivate();
   const { dir, address } = endpoint(kind, base);
   check(!signal?.aborted);
@@ -62,10 +62,19 @@ export async function listen(kind, compare, { base, signal } = {}) {
     }
     return done;
   }
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(address, resolve);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(address, resolve);
+    });
+  } catch (error) {
+    if (error.code === 'EADDRINUSE') {
+      owned(address, false);
+      output.write('Session address in use. Remove a3-' + namespace + '/' + kind +
+        ' in the system temporary directory only if no session is listening. Restart with a fresh baseline.\n');
+    }
+    throw error;
+  }
   try {
     chmodSync(address, 0o600);
     owned(address, false);

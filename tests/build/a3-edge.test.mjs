@@ -145,6 +145,17 @@ for (const fault of ['redirect', 'ambiguous', 'site', 'generic', 'site denial', 
   });
 }
 
+test('a rejected gate prompt leaves refresh and gate available without sending a request', async t => {
+  const { state, run, rearm, check } = await setup(t);
+  await rearm();
+  state.live = true;
+  await assert.rejects(run('gate', 'mistyped'), refused);
+  await run('refresh');
+  await assert.rejects(run('gate'), refused);
+  assert.equal(state.calls.length, 0);
+  await check();
+});
+
 for (const fault of ['age', 'hit', 'robots', 'rate', 'body', 'home', 'wrong', 'none']) {
   test('gate stops on ' + fault + ' and preserves pins for immediate closure', async t => {
     const { state, check, rearm, run } = await setup(t);
@@ -155,6 +166,10 @@ for (const fault of ['age', 'hit', 'robots', 'rate', 'body', 'home', 'wrong', 'n
     await assert.rejects(check(), refused);
     assert.ok(state.calls.length <= 6);
     state.fail = () => false;
+    const count = state.calls.length;
+    await assert.rejects(run('refresh'), refused);
+    await assert.rejects(check(), refused);
+    assert.equal(state.calls.length, count);
     state.live = false;
     await run('closed', 'keyed', gate);
   });

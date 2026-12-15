@@ -41,7 +41,11 @@ export function sessionTests(kind, start, send) {
       const directory = join(base, readdirSync(base)[0]);
       assert.equal(lstatSync(directory).mode & 0o777, 0o700);
       assert.equal(lstatSync(listener.address).mode & 0o777, 0o600);
-      await assert.rejects(start(options));
+      const { output } = terminal();
+      await assert.rejects(start({ ...options, output }));
+      assert.ok(output.text.includes(listener.address.slice(base.length + 1)));
+      assert.match(output.text, /only if no session is listening/i);
+      assert.ok(lstatSync(listener.address).isSocket());
       await assert.rejects(send({ gate: 'a'.repeat(64) }, options));
       await assert.rejects(send({ extra: 'synthetic-credential' }, options));
       if (interrupted) controller.abort();

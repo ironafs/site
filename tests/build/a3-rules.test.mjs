@@ -104,11 +104,14 @@ for (const [label, code, text] of [
   ['API error', 1, 'API call failed ' + rotated], ['ambiguity', 2, 'foreign skip'],
   ['partial plan', 1, firewall + ' ironafs-staging-z5 add'], ['false equality', 0, ''],
 ]) test('plan refuses ' + label + ' and cannot arm a write', async t => {
-  const { run, options } = await setup(t);
+  const { run, options, children } = await setup(t);
   await run('inspect');
+  const execute = options.execute;
   options.execute = (_, parse) => parse({ code, stdout: Buffer.from(text + '\n') });
   await assert.rejects(run('plan'), refused);
+  options.execute = execute;
   await assert.rejects(run('apply'), refused);
+  assert.deepEqual(children, []);
 });
 
 test('partial writes retain Z5, require a fresh plan and accept only remaining adds', async t => {
