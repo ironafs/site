@@ -1,0 +1,124 @@
+name: deploy-staging
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the candidate on main
+        type: string
+        required: true
+      bootstrap:
+        description: First deploy before the staging route exists
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  eligible:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      mode: ${{ steps.eligible.outputs.mode }}
+      bootstrap: ${{ steps.eligible.outputs.bootstrap }}
+      sha: ${{ steps.eligible.outputs.sha }}
+      run_id: ${{ steps.eligible.outputs.run_id }}
+      run_attempt: ${{ steps.eligible.outputs.run_attempt }}
+      assets_artifact_id: ${{ steps.eligible.outputs.assets_artifact_id }}
+      inventory_artifact_id: ${{ steps.eligible.outputs.inventory_artifact_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: trusted/.nvmrc
+          package-manager-cache: false
+      - id: eligible
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UPSTREAM_PATH: ${{ github.event.workflow_run.path }}
+          UPSTREAM_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          UPSTREAM_EVENT: ${{ github.event.workflow_run.event }}
+          UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          UPSTREAM_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          UPSTREAM_SHA: ${{ github.event.workflow_run.head_sha }}
+          STAGING_DEPLOY: ${{ vars.STAGING_DEPLOY }}
+          DISPATCH_SHA: ${{ inputs.sha }}
+          DISPATCH_BOOTSTRAP: ${{ inputs.bootstrap }}
+          STAGING_BOOTSTRAP: ${{ vars.STAGING_BOOTSTRAP }}
+        run: bash trusted/tools/deploy/eligible.sh
+
+  deploy:
+    needs: eligible
+    if: ${{ needs.eligible.outputs.mode != '' && (needs.eligible.outputs.mode != 'auto' || github.run_attempt == '1') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ needs.eligible.outputs.mode == 'auto' && 'staging' || 'staging-manual' }}
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: trusted/.nvmrc
+          package-manager-cache: false
+      - id: candidate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEPLOY_MODE: ${{ needs.eligible.outputs.mode }}
+          APPROVED_SHA: ${{ needs.eligible.outputs.sha }}
+          APPROVED_RUN_ID: ${{ needs.eligible.outputs.run_id }}
+          APPROVED_RUN_ATTEMPT: ${{ needs.eligible.outputs.run_attempt }}
+          APPROVED_ASSETS_ARTIFACT_ID: ${{ needs.eligible.outputs.assets_artifact_id }}
+          APPROVED_INVENTORY_ARTIFACT_ID: ${{ needs.eligible.outputs.inventory_artifact_id }}
+          BOOTSTRAP: ${{ needs.eligible.outputs.bootstrap }}
+          STAGING_BOOTSTRAP: ${{ vars.STAGING_BOOTSTRAP }}
+        run: node trusted/tools/deploy/resolve.mjs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.candidate.outputs.ready == 'true'
+        with:
+          ref: ${{ steps.candidate.outputs.sha }}
+          path: candidate-src
+          persist-credentials: false
+      - name: Install pinned Wrangler
+        if: steps.candidate.outputs.ready == 'true'
+        working-directory: trusted/tools/deploy
+        run: npm ci --ignore-scripts
+      - name: Deploy the checked candidate
+        if: steps.candidate.outputs.ready == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_GATE_KEY: ${{ secrets.STAGING_GATE_KEY }}
+          SHA: ${{ steps.candidate.outputs.sha }}
+          RUN_ID: ${{ steps.candidate.outputs.run_id }}
+          RUN_ATTEMPT: ${{ steps.candidate.outputs.run_attempt }}
+          ASSETS_ARTIFACT_ID: ${{ steps.candidate.outputs.assets_artifact_id }}
+          INVENTORY_ARTIFACT_ID: ${{ steps.candidate.outputs.inventory_artifact_id }}
+          BOOTSTRAP: ${{ needs.eligible.outputs.bootstrap }}
+        shell: bash
+        run: |
+          args=()
+          if [[ "$BOOTSTRAP" == true ]]; then args+=(--bootstrap); fi
+          node trusted/tools/deploy/deploy.mjs \
+            --sha "$SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --assets-artifact-id "$ASSETS_ARTIFACT_ID" --inventory-artifact-id "$INVENTORY_ARTIFACT_ID" "${args[@]}"

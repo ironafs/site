@@ -23,6 +23,9 @@ It does use Google Analytics, under a regional default:
 A security flaw could let someone run their code in a visitor's browser, or
 send visitors to a site that is not IronAFS.
 
+The staging deploy credential can deploy, replace or delete any Worker on
+the Cloudflare account.
+
 ## Reporting a vulnerability
 
 Report it privately, never in a public issue. Either:

@@ -70,7 +70,7 @@ for (const [id, hostname] of [
 }
 
 test('there are exactly the four staging rules and three www copies', () => {
-  assert.equal(zoneRules.length, 7);
+  assert.equal(zoneRules.filter(rule => rule.phase !== 'firewall').length, 7);
   assert.equal(zoneRules.some(rule => rule.id === 'Z3' && rule.hosts.includes(www)), false);
 });
 

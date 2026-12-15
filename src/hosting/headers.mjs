@@ -25,6 +25,9 @@ export const policyHeaders = { ...securityHeaders, 'Cache-Control': cache.policy
 const staging = 'staging.ironafs.org';
 const www = 'www.ironafs.org';
 
+export const stagingGateHeader = 'X-IronAFS-Staging';
+export const stagingGateKeyPattern = /^[0-9a-f]{64}$/;
+
 // Each condition combines its path and statuses with AND. An except condition excludes only their intersection.
 const missing = {
   id: 'Z1', phase: 'response', when: { statuses: [404] },
@@ -47,6 +50,10 @@ export const zoneRules = [
     action: { set: { 'X-Robots-Tag': 'noindex' } },
   },
   { ...bypassPolicy, hosts: [staging] },
+  {
+    id: 'Z5', hosts: [staging], phase: 'firewall', when: { missingHeaderMatch: stagingGateHeader },
+    action: { block: true },
+  },
   { ...missing, hosts: [www] },
   { ...redirect, hosts: [www] },
   { ...bypassPolicy, hosts: [www] },
