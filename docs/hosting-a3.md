@@ -205,7 +205,8 @@ The ruleset itself contains the key. Never expand or export its expression.
   invokes **Close** and revocation.
 - Every data request to gated staging carries the key. The only exceptions
   are the two intentional M-E negatives and their repeats. Never send the
-  gate header to APIs, analytics, other hosts or the retired site. The
+  gate header to APIs, analytics or other hosts. Once Z5 is verified
+  absent, never send the gate header to staging either. The
   zone tool's Z5 definition goes only to the zone rules API. Non-browser
   probes never follow a redirect.
 - **Controller** starts `node tools/a3/read.mjs session` in a dedicated
@@ -583,10 +584,11 @@ confidence in ingress. This takes precedence over every restore and drain.
    route gone with no alternate match.
 2. **Controller**, before touching DNS, enters `closed` in the still-open
    session. Connect to the **already resolved addresses**, with no fresh
-   DNS lookup. Keep TLS verification, SNI and Host as in 5. Use the
-   correct key so a gate denial cannot stand in for route removal.
-   Require the known pre-route fallback on both paths, no Worker or
-   candidate response, on every pin. After retirement omit the key.
+   DNS lookup. Keep TLS verification, SNI and Host as in 5. Run `closed`
+   with the correct key while Z5 is present or its removal is uncertain.
+   Omit the key only after Z5 is verified absent. A 403 cannot prove
+   route removal. Require the known pre-route fallback on both paths
+   and no Worker or candidate response on every pin.
    Record status, signature match and absence of Worker for each pin by
    ordinal only. Without proof, keep DNS, stay in **Incident**, escalate
    to the owner and repeat containment checks only.
@@ -1067,8 +1069,13 @@ gate from 0 with **no mock**. Run `node tools/a3/browser.mjs analytics`.
    **Controller** continues at the helper's prompt. Load the candidate
    404 page at that path. It uses the shared analytics code. Require
    opt-in, no earlier Google request, then choose Allow.
-2. **Prove send first.** Require the real tag and a completed HTTPS
-   collection request to an allowed Google Analytics origin with
+2. **Prove send first.** On every request and redirect hop allow only
+   these exact non-staging origins without the gate header, as in
+   `src/hosting/headers.mjs:4`. Allow `https://www.googletagmanager.com`
+   for the tag and `https://www.google-analytics.com` or
+   `https://region1.google-analytics.com` for collection. Abort all
+   other non-staging origins. Require the real tag and a completed
+   HTTPS collection request with
    `en=page_view`, `tid` equal to the site's stream and decoded `dl`
    equal to the exact staging origin and test path. Check query and
    POST data in memory. Require a 2xx response and no gate field or key
@@ -1140,30 +1147,37 @@ use this same procedure through the last empty check only.
 
 1. **Owner** opens Actions › deploy-staging › all runs. Clear all filters.
    **Controller** runs `node tools/a3/candidate.mjs watch` read-only.
-   Enumerate **all pages and states**, with jobs and attempts. Check the
-   group queue, pending, requested, waiting for `staging-manual` review,
-   in progress, and `eligible` jobs started before the switch. Include
+   In the UI enumerate **all pages and states**, regardless of age.
+   Give `watch` the ids of older runs with unfinished work or recent
+   reruns. Check the group queue, pending and requested runs, runs
+   waiting for `staging-manual` review, running jobs and `eligible`
+   jobs started before the switch. Include
    manual runs, partial reruns and completed runs with unfinished jobs.
    Keep a list of every non-complete run or job.
 2. **Owner** opens each incomplete run › … › Cancel workflow › confirm.
    Do not approve a waiting deployment. Refresh through terminal state,
    including children and the deployment queue. A cancellation request
    is insufficient. Cancel **on sight** any arrival after the switch,
-   even a late `workflow_run` still in `eligible`. Repeat full scans
-   during the pause. The resolver and final in-process freshness check
+   even a late `workflow_run` still in `eligible`. Keep watching the UI
+   between API polls. The resolver and final in-process freshness check
    do **not** reread `STAGING_DEPLOY`. The drain is the only barrier.
-3. **Controller** also lists Actions › ci › all runs. Wait out all
-   in-flight upstream jobs. Reconcile every completion pending delivery
+3. **Controller** also lists Actions › ci › all runs in the UI. Include
+   older open runs, recent reruns and unmatched completions in `watch`.
+   Wait out all upstream jobs. Reconcile every completion pending delivery
    at the switch or observed since, by upstream run and attempt to its
    downstream event. Include failed and PR CI. Resolve any gaps before
    starting the quiet window. **Owner** keeps watching and cancelling.
 4. Require a continuous **30-minute minimum** after the latest switch,
    upstream completion, downstream arrival or terminal transition.
    Extend it through any longer known delivery or backlog window.
-   Refresh the UI at least every minute and rescan the lists. Restart
-   the clock on any activity. This is an operating minimum, no platform
-   bound. A missing delivery, queue incident, truncated list, outstanding
-   run, loss of watch or uncertain end to the delivery window blocks
+   Refresh both UI lists at least every minute. Require a bounded
+   `watch` scan at the start and final empty check of each drain. Between
+   them poll at most once every ten minutes, less often as the remaining
+   budget requires. Keep Off and keep watching the UI if a required scan
+   must wait for reset. Restart the clock on any activity.
+   No platform bound is assumed. A missing delivery, queue incident,
+   truncated list, outstanding run, loss of watch or uncertain end
+   to the delivery window blocks
    merge (P11). Never infer drainage from a timer alone.
 5. **Both** reread Off, the main head, active id and the lists. Require
    no incomplete run, no queued or waiting deployment, no old eligible
@@ -1196,7 +1210,9 @@ use this same procedure through the last empty check only.
    `refresh`, then repeats the keyed **fresh pair** from 15 on the
    still-active version. Both must pass immediately before removal or
    stop in **Held**. From the first attempted removal any failure or
-   ambiguity invokes **Close**. **Owner** runs
+   ambiguity invokes **Close**. Treat Z5 as retired only after verifying
+   its absence. If removal is uncertain, run `closed` with the key.
+   **Owner** runs
 
    ```sh
    node tools/a3/rules.mjs apply
@@ -1356,9 +1372,20 @@ coverage.
   `tests/build/deploy-run.test.mjs` layout. Check the actual summary
   ids, activation argument and bootstrap skip. Break labels, spacing,
   multiplicity and UUID format. No live upload or credential.
-  For watch, traverse unfiltered workflow runs for `ci.yml` and
-  `deploy-staging.yml` and each run's jobs for every attempt. Compare
-  with the owner's event and queue views. Test page shifts, throttling,
+  For `watch`, page through `ci.yml` and `deploy-staging.yml` runs
+  created since 30 minutes before Off was confirmed for this drain.
+  Include older runs by id from the UI if they have unfinished work,
+  a rerun in that window or an unmatched completion. Read jobs
+  only for open attempts and attempts active or completed in that
+  window. Keep unresolved jobs in scope until terminal. Reuse verified
+  terminal results only for the same unchanged attempt.
+  Use conditional GETs with each page's ETag in `If-None-Match`.
+  Budget every request, including a possible 304, against the reported
+  remaining allowance and reset time. Reserve a final scan before
+  scheduling another poll. Never certify a partial scan.
+  Compare with the owner's event and queue views. Test two drains
+  sharing a budget, long completed history, old reruns, ETag reuse,
+  budget exhaustion and reset, page shifts, throttling,
   missing correlations, stale eligible, waiting and queued jobs,
   cancellation still in progress, late arrivals and quiet-window reset.
   It never cancels or approves.
