@@ -17,7 +17,8 @@ export const version = '12345678-1234-4234-8234-123456789abc';
 export const nextVersion = version.replace('1', '2');
 export const route = { id: '1'.repeat(32), pattern: 'staging.ironafs.org/*', script: golden.name, request_limit_fail_open: false };
 export const other = { ...route, id: '2'.repeat(32), pattern: 'other.ironafs.org/*', script: 'other' };
-export const routes = '/client/v4/zones/' + zone + '/workers/routes?page=';
+export const routes = '/client/v4/zones/' + zone + '/workers/routes';
+const pages = routes + '?page=';
 export const script = '/client/v4/accounts/' + account + '/workers/scripts/' + golden.name;
 const module = { name: 'index.js', type: 'application/javascript+module', bytes: Buffer.from('export default {}\r\n') };
 const settings = { bindings: [{ type: 'assets', name: 'ASSETS' }], assets: golden.assets };
@@ -67,11 +68,15 @@ export async function fixture(t) {
     calls.push(path);
     if (state.respond?.(path, response)) return;
     const reply = { success: true, errors: [] };
-    if (path.startsWith(routes)) {
-      const page = Number(path.slice(routes.length));
-      const total = state.routes.length;
-      reply.result = state.routes.slice((page - 1) * state.size, page * state.size);
-      reply.result_info = { page, count: reply.result.length, total_count: total, total_pages: Math.ceil(total / state.size) || 1 };
+    if (path === routes || path.startsWith(pages)) {
+      const page = path === routes ? 1 : Number(path.slice(pages.length));
+      reply.messages = [];
+      if (state.unpaginated) reply.result = state.routes;
+      else {
+        const total = state.routes.length;
+        reply.result = state.routes.slice((page - 1) * state.size, page * state.size);
+        reply.result_info = { page, count: reply.result.length, total_count: total, total_pages: Math.ceil(total / state.size) || 1 };
+      }
       state.page?.(reply, page);
     } else if (path === script + '/deployments') reply.result = { deployments: state.deployments };
     else if (path === script + '/versions/' + state.metadata.id) reply.result = state.metadata;

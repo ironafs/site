@@ -9,6 +9,7 @@ import { sha } from '../fixtures/deploy.mjs';
 
 sessionTests('read', readSession, submitRoutes);
 
+const secondPage = routes + '?page=2';
 const deployments = script + '/deployments';
 const metadata = script + '/versions/' + version;
 const content = script + '/content';
@@ -22,7 +23,7 @@ test('each client prompts privately and uses authenticated GETs only for the fix
   assert.deepEqual(await run('active'), { version, sha, percentage: 100 });
   state.read += '-bundle';
   assert.deepEqual(await run('bundle'), { version, sha, percentage: 100, modules: dry.modules });
-  assert.deepEqual(calls, [routes + 1, routes + 2, routes + 1, routes + 2, deployments, metadata,
+  assert.deepEqual(calls, [routes, secondPage, routes, secondPage, deployments, metadata,
     deployments, metadata, content, deployments, metadata]);
   assert.deepEqual(messages, [{ mode: 'present', routes: [other, route] }]);
 });
@@ -31,7 +32,8 @@ test('private transport refuses other origins and paths before dispatch and filt
   const { calls, state } = await fixture(t);
   const get = (path, use = () => true) => privateApi.readGet(path, { read: state.read }, use);
   for (const path of ['https://second.invalid/', '//second.invalid/', 'http://api.cloudflare.com' + deployments,
-    '@second.invalid' + deployments, routes + '1&extra=value', script + '/settings', script + '/versions/' + version + '/..']) {
+    '@second.invalid' + deployments, routes + '/', routes + '?extra=value', routes + '?page=', routes + '?page=0',
+    routes + '?page=01', secondPage + '&extra=value', script + '/settings', script + '/versions/' + version + '/..']) {
     await assert.rejects(get(path), refused);
   }
   assert.equal(calls.length, 0);
@@ -86,7 +88,7 @@ for (const verb of ['routes', 'active', 'bundle']) {
 }
 
 for (const [verb, path, expected] of [
-  ['routes', routes + 1, [routes + 1]],
+  ['routes', routes, [routes]],
   ['active', deployments, [deployments]],
   ['active', metadata, [deployments, metadata]],
   ['bundle', content, [deployments, metadata, content]],
@@ -146,7 +148,7 @@ test('a reflected zone id is refused before the route message crosses IPC', asyn
   const zone = routes.split('/')[4];
   state.routes = [{ ...other, id: zone }];
   await assert.rejects(run('routes', 'empty'), refused);
-  assert.deepEqual(calls, [routes + 1, routes + 1]);
+  assert.deepEqual(calls, [routes, routes]);
   assert.equal(messages.length, 0);
 });
 
@@ -166,9 +168,64 @@ test('API errors on HTTP success cannot supply a route baseline', async t => {
   assert.equal(messages.length, 0);
 });
 
+test('routes read the documented unpaginated reply twice and still enforce the zone', async t => {
+  const { run, state, calls, messages } = await fixture(t);
+  state.unpaginated = true;
+  const example = { id: '023e105f4ecef8ad9ca31a8372d0c353', pattern: 'example.com/*', script: 'my-workers-script' };
+  state.routes = [example];
+  await assert.rejects(run('routes', 'empty'), refused);
+  assert.match(state.output, /Route comparison failed/);
+  assert.deepEqual(calls, [routes, routes]);
+  assert.equal(messages.length, 0);
+
+  state.routes = [{ ...example, pattern: other.pattern }];
+  assert.deepEqual(await run('routes', 'empty'), { count: 1, installed: false, delta: 0 });
+  assert.deepEqual(calls, [routes, routes, routes, routes]);
+  assert.deepEqual(messages, [{ mode: 'empty', routes: state.routes }]);
+});
+
+test('routes reject a changed script on the second unpaginated read before IPC', async t => {
+  const { run, state, calls, messages } = await fixture(t);
+  state.unpaginated = true;
+  state.page = reply => {
+    if (calls.length === 2) reply.result = [{ ...other, script: 'changed' }];
+  };
+  await assert.rejects(run('routes', 'empty'), refused);
+  assert.deepEqual(calls, [routes, routes]);
+  assert.equal(messages.length, 0);
+});
+
+for (const [fault, change] of [
+  ['a non-array result', reply => { reply.result = other; }],
+  ['duplicate ids', reply => { reply.result = [other, other]; }],
+  ['a next link', reply => { reply.next = 'more'; }],
+]) {
+  test('unpaginated routes reject ' + fault + ' before IPC', async t => {
+    const { run, state, messages } = await fixture(t);
+    state.unpaginated = true;
+    state.page = change;
+    await assert.rejects(run('routes', 'empty'), refused);
+    assert.equal(messages.length, 0);
+  });
+}
+
+for (const unpaginated of [true, false]) {
+  test('routes reject identical lists with pagination only on pass ' + (unpaginated ? 2 : 1), async t => {
+    const { run, state, calls, messages } = await fixture(t);
+    state.unpaginated = unpaginated;
+    state.page = () => { state.unpaginated = !unpaginated; };
+    await assert.rejects(run('routes', 'empty'), refused);
+    assert.deepEqual(calls, [routes, routes]);
+    assert.equal(messages.length, 0);
+  });
+}
+
 const third = { ...other, id: '3'.repeat(32), pattern: 'third.ironafs.org/*' };
 for (const [fault, change] of [
-  ['missing pagination', reply => { delete reply.result_info; }],
+  ['missing pagination on page two', (reply, page) => { if (page === 2) delete reply.result_info; }],
+  ['null pagination', reply => { reply.result_info = null; }],
+  ['missing page number', reply => { delete reply.result_info.page; }],
+  ['missing page count', reply => { delete reply.result_info.total_pages; }],
   ['truncation', reply => { reply.result_info.total_count = 4; }],
   ['skipped page', (reply, page) => { if (page === 2) reply.result_info.page = 3; }],
   ['repeated page', (reply, page) => { if (page === 2) reply.result_info.page = 1; }],
@@ -205,7 +262,7 @@ test('a torn addition at unchanged counts cannot replace the baseline', async t 
     if (pass === 2 && page === 2) reply.result[0] = { ...route, id: third.id };
   };
   await assert.rejects(run('routes', 'add'), refused);
-  assert.deepEqual(calls, [1, 1, 1, 2, 1, 2].map(n => routes + n));
+  assert.deepEqual(calls, [routes, routes, routes, secondPage, routes, secondPage]);
   assert.equal(messages.length, 1);
   state.routes.pop();
   assert.equal((await run('routes')).delta, 0);
