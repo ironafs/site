@@ -68,10 +68,19 @@ it:
      controller's session through an environment variable that is never
      printed;
    - it is deleted afterwards.
+5. **Create a separate read-only API token** before the controller's first
+   route read in A3. Give it only *Zone › Workers Routes › Read* on
+   `ironafs.org` and *Account › Workers Scripts › Read* on this account.
+   Set expiry 72 hours from creation. Keep it out of GitHub and delete
+   it after the rehearsal.
 
 **The deploy token is not a boundary.** It can deploy, replace or delete
 any Worker on the account, including production's in B. Its blast radius
 is the account's Workers. The gates below are what limit its use.
+
+**The read token cannot write.** Assume *Workers Scripts › Read* exposes
+every Worker's settings, versions and module content on the account,
+including production's after B.
 
 **The quota is shared.** On the free plan, the 100,000 Worker requests a
 day are counted across the account. After B, staging's policy requests
@@ -500,8 +509,8 @@ A1's defaults and exit codes:
 A2's code is tested against fakes and fixtures. The live platform is
 measured in A3 before `STAGING_DEPLOY` is turned on. Each measurement
 records the commit and the Worker version id.
-- **M-A, the token:** a deploy with static assets succeeds with *Workers
-  Scripts › Edit* alone, or else the extra permission it needs is named.
+- **M-A, the deploy token:** a deploy with static assets succeeds with
+  *Workers Scripts › Edit* alone, or the extra permission it needs is named.
 - **M-B, the rules:** the zone accepts Z1–Z5 as rendered. That covers:
   - `http.response.code` in response-header rules, the `in {307 308}` set,
     and `any(...)` over a request header;
@@ -510,13 +519,21 @@ records the commit and the Worker version id.
   - Z1 and Z2 applying to Workers static-asset 404s and redirects;
   - Z3's 429 exception.
 - **M-C, the deploy output:** the version-id line, and the dry run
-  matching the real deploy's bundle.
+  matching the deployed bundle for that active version. If the content
+  endpoint cannot bind the bytes to the version id, the comparison is
+  inconclusive and A3 stops.
 - **M-D, the route:** a redeploy with no `routes` in the configuration
-  leaves the dashboard route in place. Routes are read with the owner's
-  zone-level access, through the controller's `wrangler` login, never with
-  the deploy token, before and after a redeploy.
+  leaves the dashboard route in place. Immediately before and after the
+  redeploy the controller reads every page twice with the separate read
+  token. Stop on a missing page, a change between pages or a different
+  list on the second pass.
 - **M-E, the gate:** no key and a wrong key are both blocked, and the right
   key reaches the Worker.
+
+For `routes`, `active` and `bundle`, A3's `tools/a3/read.mjs` takes the
+read token at a no-echo prompt and sends it only on GET requests to
+`https://api.cloudflare.com`. Never use the deploy token for these
+reads. `wrangler` handles the pipeline and hand deploys only.
 
 ## The first deploy and the route (handoff to A3)
 
@@ -720,7 +737,7 @@ A fresh whole-change read of this design (GPT `gpt-6.2-sol`, xhigh), pinned to b
 | Eligibility before the concurrency group; the newest eligible SHA kept; freshness right before upload | Job `eligible`; the resolver inside the group; `deploy.mjs` step 4 |
 | A ready gate, off until A3 passes | `STAGING_DEPLOY`; the owner's manual path |
 | Install Z1–Z4 exactly as A1 defines them; no `www` rule before B | `tools/zone-rules.mjs`, exact staging refs only |
-| The token is not a boundary | "The owner's steps" |
+| The deploy token is not a boundary | "The owner's steps" |
 | The quota is shared | "The owner's steps"; Z5 |
 
 ## Requirements carried to A3 (#12)
