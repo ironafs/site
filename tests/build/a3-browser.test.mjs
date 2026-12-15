@@ -8,12 +8,10 @@ import { allFiles, dist, read } from './lib.mjs';
 import { root, temp } from '../fixtures/deploy.mjs';
 import { assetInventory } from '../../tools/deploy/files.mjs';
 import * as browser from '../../tools/a3/browser.mjs';
-import * as fixture from '../fixtures/a3-redirect.mjs';
+import { identity, receipts, second } from '../fixtures/a3-redirect.mjs';
+import { collectors, tagUrl as tag } from '../fixtures/analytics.mjs';
 
 const stage = 'https://staging.ironafs.org';
-const second = 'https://second.invalid';
-const tag = 'https://www.googletagmanager.com/gtag/js?id=G-RZM2LM714L';
-const collectors = ['https://www.google-analytics.com', 'https://region1.google-analytics.com'];
 const path = '/a3-view-0123456789abcdef/';
 const key = randomBytes(32).toString('hex');
 const old = randomBytes(32).toString('hex');
@@ -28,8 +26,8 @@ test('the npm test job installs the locked Chromium before running the fixture',
 });
 
 test('ephemeral TLS certificates match their pins and are distinct across listeners', () => {
-  const a = fixture.identity();
-  const b = fixture.identity();
+  const a = identity();
+  const b = identity();
   const certificate = new X509Certificate(a.cert);
   assert.ok(certificate.checkPrivateKey(a.key));
   assert.ok(certificate.verify(certificate.publicKey));
@@ -149,15 +147,26 @@ test('failed interception, continuation and new targets invalidate coverage', as
 
 test('a second receipt, distinct pauses, completed final response and absence of carry-over are all required', () => {
   for (const fault of ['none', 'no second', 'no first', 'wrong', 'duplicate', 'field', 'value', 'pause', 'response']) {
-    const receipts = fixture.receipts(key);
-    if (fault !== 'no first') receipts.receive(0, ['X-IRONAFS-staging', fault === 'wrong' ? old : key,
-      ...(fault === 'duplicate' ? [gate, key] : [])]);
-    if (fault !== 'no second') receipts.receive(1, fault === 'field' ? [gate, old] : ['other', fault === 'value' ? key : 'clean']);
-    const prove = () => receipts.prove(fault === 'pause' ? [1, 0] : [1, 1], fault !== 'response');
+    const proof = receipts(key);
+    if (fault !== 'no first') proof.receive(0, ['X-IRONAFS-staging', fault === 'wrong' ? old : key,
+      ...(fault === 'duplicate' ? [gate, key] : [])], '/');
+    if (fault !== 'no second') proof.receive(1, fault === 'field' ? [gate, old] : ['other', fault === 'value' ? key : 'clean'], '/');
+    const prove = () => proof.prove(fault === 'pause' ? [1, 0] : [1, 1], fault !== 'response');
     if (fault === 'none') assert.deepEqual(prove(), { first: 1, second: 1, intercepted: 2, clean: true, complete: true });
     else assert.throws(prove, /Redirect proof incomplete/);
   }
 });
+
+for (const hop of [0, 1]) {
+  for (const [where, target] of [['path', '/' + key], ['query', '/?id=' + old.toUpperCase()]]) {
+    test('redirect receipt rejects a reflected key in the ' + where + ' on hop ' + (hop + 1), () => {
+      const proof = receipts(key);
+      proof.receive(0, [gate, key], hop === 0 ? target : '/');
+      proof.receive(1, [], hop === 1 ? target : '/');
+      assert.throws(() => proof.prove([1, 1], true), /Redirect proof incomplete/);
+    });
+  }
+}
 
 test('a fresh fixture failure or unknown mode cannot prompt for a live key', async () => {
   let asked = false;
@@ -336,7 +345,7 @@ for (const [reason, url, allowed = true, headers = {}] of [
   ['alternate port', 'https://www.google-analytics.com:8443/g/collect'],
   ['collector lookalike', 'https://www.google-analytics.com.invalid/g/collect'],
   ['downgrade', 'http://www.google-analytics.com/g/collect'],
-  ['collection at tag origin', 'https://www.googletagmanager.com/g/collect'],
+  ['collection at tag origin', new URL(tag).origin + '/g/collect'],
   ['reflected header', collectors[0] + '/g/collect', true, { 'X-Other': key }],
 ]) {
   test('analytics blocks ' + reason, async () => {

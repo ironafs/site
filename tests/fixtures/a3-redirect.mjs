@@ -66,10 +66,11 @@ export function receipts(gate) {
   const counts = [0, 0];
   let clean = true;
   return {
-    receive(index, raw) {
+    receive(index, raw, url) {
       counts[index]++;
       let matches = 0;
       try {
+        clean &&= typeof url === 'string' && !url.includes(gate) && !/[a-f0-9]{64}/i.test(url);
         for (let i = 0; i < raw.length; i += 2) {
           const field = raw[i].toLowerCase() === stagingGateHeader.toLowerCase();
           if (field) matches++;
@@ -97,11 +98,11 @@ export async function redirectFixture(visit) {
   const proof = receipts(gate);
   const sites = {
     'https://staging.ironafs.org': (req, res) => {
-      proof.receive(0, req.rawHeaders);
+      proof.receive(0, req.rawHeaders, req.url);
       res.writeHead(302, { location: second + '/' }).end();
     },
     [second]: (req, res) => {
-      proof.receive(1, req.rawHeaders);
+      proof.receive(1, req.rawHeaders, req.url);
       res.writeHead(200, { 'content-type': 'text/html' }).end('<link rel="icon" href="data:,">done');
     },
   };

@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdtempSync, rmSync } from 'node:fs';
 import { request as http } from 'node:http';
 import { request as https } from 'node:https';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { stagingGateHeader, stagingGateKeyPattern } from '../../src/hosting/headers.mjs';
 import contract from '../../tests/fixtures/hosting-contract.json' with { type: 'json' };
-import { shaPattern } from '../deploy/resolve.mjs';
+import { shaPattern, uuid } from '../deploy/resolve.mjs';
 
 export const staging = 'https://staging.ironafs.org';
 const stopped = () => new Error('Private operation stopped');
@@ -145,10 +145,11 @@ export async function withHome(run, parent = tmpdir()) {
 // diagnostic. Reconstruct public observations field by field.
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const status = n => count(n) && n >= 100 && n < 600;
+const versionPattern = new RegExp('^' + uuid + '$');
 const publicFields = {
   count, status, ok: value => typeof value === 'boolean',
   sha: value => typeof value === 'string' && shaPattern.test(value),
-  version: value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value),
+  version: value => typeof value === 'string' && versionPattern.test(value),
   mode: value => ['opt-in', 'opt-out'].includes(value),
 };
 
@@ -283,9 +284,11 @@ function childEnvironment(role, inputs, home, args, keyless) {
   }
   for (const arg of args) {
     checkReflection(arg);
-    requireValue(!Object.values(inputs).some(value => arg.includes(value)) &&
-      !/^--(?:inspect|trace|debug|log|report|require|eval|tls-keylog|heapsnapshot)/.test(arg));
+    requireValue(!Object.values(inputs).some(value => arg.includes(value)) && !/^-[rep]/.test(arg) &&
+      !/^--(?:require|eval|print|import|experimental-loader|loader|use-openssl-ca)/.test(arg) &&
+      !/^--(?:inspect|trace|debug|log|report|tls-keylog|heapsnapshot)/.test(arg));
   }
+  requireValue(isAbsolute(args[0]) && lstatSync(args[0]).isFile());
   if (role === 'checker') {
     requireValue(keyless ? gate === undefined && !args.includes('--header-env') : !!gate);
     requireValue(args[1] === staging && args[2] === '--staging' && !args.includes('--connect') && !args.includes('--local'));

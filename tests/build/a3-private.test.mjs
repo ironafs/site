@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomBytes, createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import test from 'node:test';
 import { inspect } from 'node:util';
-import { command, root, server } from '../fixtures/deploy.mjs';
+import { command, root, server, temp } from '../fixtures/deploy.mjs';
 import * as api from '../../tools/a3/private.mjs';
 
 const key = randomBytes(32).toString('hex');
@@ -290,18 +290,16 @@ for (const result of ['safe', 'current', 'old', 'buffer', 'exception']) {
   });
 }
 
-function directory(t) {
-  mkdirSync(join(root, 'scratch'), { recursive: true });
-  const path = mkdtempSync(join(root, 'scratch/private-test-'));
-  t.after(() => rmSync(path, { recursive: true, force: true }));
-  return path;
+function probe(t) {
+  const cwd = temp(t);
+  const script = join(cwd, 'probe.mjs');
+  writeFileSync(script, "import { writeFileSync } from 'node:fs'; writeFileSync(new URL('ran', import.meta.url), 'x')");
+  return { cwd, script };
 }
 
 for (const name of ['withInputs', 'withReply', 'child']) {
   test(name + ' refuses unexpected Node flags before use', async t => {
-    const cwd = directory(t);
-    const script = join(cwd, 'probe.mjs');
-    writeFileSync(script, "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'x')");
+    const { cwd, script } = probe(t);
     const tty = terminal(key + '\r');
     let requests = 0;
     const origin = await server(t, (_, response) => { requests++; response.end(); });
@@ -328,7 +326,7 @@ for (const [role, inputs, names] of [
   ['dry', {}, []], ['public', {}, []],
 ]) {
   test('child isolation for ' + role + ' with ' + names.length + ' inputs', async t => {
-    const cwd = directory(t);
+    const cwd = temp(t);
     const script = join(cwd, 'probe.mjs');
     writeFileSync(script, [
       "import { createHash } from 'node:crypto';",
@@ -368,19 +366,50 @@ for (const [reason, args, gate = key, keyless = false] of [
   ['keyless --header-env', [staging, '--staging', '--header-env', 'STAGING_GATE_KEY'], null, true],
 ]) {
   test('checker refuses ' + reason + ' before spawn', async t => {
-    const cwd = directory(t);
-    const script = join(cwd, 'probe.mjs');
-    writeFileSync(script, "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'x')");
+    const { cwd, script } = probe(t);
     await assert.rejects(api.child({ role: 'checker', args: [script, ...args], cwd, temp: cwd,
       inputs: keyless ? {} : { gate }, keyless }, () => true), refused);
     assert.equal(existsSync(join(cwd, 'ran')), false);
   });
 }
 
+for (const option of ['-r', '-e', '-p', '--print', '--import', '--import=node:path',
+  '--experimental-loader', '--loader', '--use-openssl-ca']) {
+  test('child refuses the Node option ' + option + ' before spawn', async t => {
+    const { cwd, script } = probe(t);
+    await assert.rejects(api.child({ role: 'public', args: [script, option], cwd, temp: cwd }, () => true), refused);
+    assert.equal(existsSync(join(cwd, 'ran')), false);
+  });
+}
+
+for (const [role, inputs] of [
+  ['checker', { gate: key }], ['rules', { rules: credential }], ['wrangler', { deploy: credential, account }],
+  ['dry', {}], ['public', {}],
+]) {
+  test(role + ' requires an absolute script path first', async t => {
+    const { cwd: dir, script } = probe(t);
+    const cwd = process.cwd();
+    const args = [relative(cwd, script), ...(role === 'checker' ? [staging, '--staging'] : [])];
+    await assert.rejects(api.child({ role, inputs, args, cwd, temp: dir }, () => true), refused);
+    assert.equal(existsSync(join(dir, 'ran')), false);
+  });
+}
+
+for (const kind of ['leading option', 'directory', 'symlink', 'missing file']) {
+  test('child refuses a ' + kind + ' in place of the script', async t => {
+    const { cwd, script } = probe(t);
+    const link = join(cwd, 'link.mjs');
+    if (kind === 'symlink') symlinkSync(script, link);
+    const args = {
+      'leading option': ['--no-warnings', script], directory: [cwd], symlink: [link], 'missing file': [join(cwd, 'missing.mjs')],
+    };
+    await assert.rejects(api.child({ role: 'public', args: args[kind], cwd, temp: cwd }, () => true), refused);
+    assert.equal(existsSync(join(cwd, 'ran')), false);
+  });
+}
+
 test('child refuses mixed roles, invalid inputs and secrets in arguments before spawn', async t => {
-  const cwd = directory(t);
-  const script = join(cwd, 'probe.mjs');
-  writeFileSync(script, "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'x')");
+  const { cwd, script } = probe(t);
   for (const [role, inputs, arg] of [
     ['rules', { rules: credential }, credential], ['public', {}, old],
     ['wrangler', { deploy: credential, account, gate: key }, 'deploy'], ['public', { gate: key }, 'build'],
@@ -393,7 +422,7 @@ test('child refuses mixed roles, invalid inputs and secrets in arguments before 
 
 for (const mode of ['error', 'timeout', 'interrupt', 'exception', 'overflow']) {
   test('child ' + mode + ' suppresses output and removes the disposable home', async t => {
-    const cwd = directory(t);
+    const cwd = temp(t);
     const script = join(cwd, 'probe.mjs');
     writeFileSync(script, [
       "const reflected = process.env.STAGING_GATE_KEY;",
@@ -416,7 +445,7 @@ for (const mode of ['error', 'timeout', 'interrupt', 'exception', 'overflow']) {
 }
 
 test('the checker requires a gate or an explicit keyless selection and rejects raw parser results', async t => {
-  const cwd = directory(t);
+  const cwd = temp(t);
   const script = join(cwd, 'probe.mjs');
   writeFileSync(script, "process.stdout.write(process.env.STAGING_GATE_KEY ?? 'empty')");
   const options = { role: 'checker', args: [script, staging, '--staging'], temp: cwd, cwd };
@@ -429,7 +458,7 @@ test('the checker requires a gate or an explicit keyless selection and rejects r
 });
 
 test('executable arguments and nested outputs cannot carry a reflected gate', async t => {
-  const cwd = directory(t);
+  const cwd = temp(t);
   const script = join(cwd, 'probe.mjs');
   writeFileSync(script, "process.stdout.write('ready')");
   await assert.rejects(api.child({ role: 'public', cwd, temp: cwd, args: [script] }, () => ({ report: [old] })), refused);
@@ -445,7 +474,7 @@ for (const [name, reflected] of [
   ['twice encoded credential', encodeURIComponent(encoded(credential))],
 ]) {
   test('child rejects a reflected ' + name + ' in parsed output', async t => {
-    const cwd = directory(t);
+    const cwd = temp(t);
     const script = join(cwd, 'probe.mjs');
     writeFileSync(script, "process.stdout.write('ready')");
     let parsed = false;
@@ -459,7 +488,7 @@ for (const [name, reflected] of [
 }
 
 test('private output is suppressed even when a child and parser both fail', async t => {
-  const cwd = directory(t);
+  const cwd = temp(t);
   const script = join(cwd, 'probe.mjs');
   writeFileSync(script, [
     "process.stdout.write(process.env.STAGING_GATE_KEY);",
@@ -467,7 +496,7 @@ test('private output is suppressed even when a child and parser both fail', asyn
     "process.exitCode = 1;",
   ].join('\n'));
   const source = [
-    "import { child } from '../../tools/a3/private.mjs';",
+    `import { child } from ${JSON.stringify(import.meta.resolve('../../tools/a3/private.mjs'))};`,
     "import { randomBytes } from 'node:crypto';",
     "const [cwd, script] = process.argv.slice(2);",
     "const inputs = { gate: randomBytes(32).toString('hex') };",
@@ -487,7 +516,7 @@ test('private output is suppressed even when a child and parser both fail', asyn
 });
 
 test('inherited properties and private bytes cannot escape the child boundary', async t => {
-  const cwd = directory(t);
+  const cwd = temp(t);
   const script = join(cwd, 'probe.mjs');
   writeFileSync(script, "process.stdout.write('ready')");
   const options = { role: 'public', args: [script], cwd, temp: cwd };

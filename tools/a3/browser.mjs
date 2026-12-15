@@ -5,16 +5,15 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { consent } from '../../src/content/privacy.ts';
-import { measurementId, productionHost } from '../../src/data/analytics.ts';
+import { cookiePlan, measurementId, productionHost } from '../../src/data/analytics.ts';
 import { stagingGateHeader, stagingGateKeyPattern } from '../../src/hosting/headers.mjs';
 import { acceptedPolicy, policyPath } from '../../src/hosting/policy.mjs';
 import { redirectFixture, second, withSites } from '../../tests/fixtures/a3-redirect.mjs';
+import { collectors, mockTag, tagUrl } from '../../tests/fixtures/analytics.mjs';
 import { verifyInventory } from '../deploy/files.mjs';
 import { assertPrivate, checkedURL, checkReflection, gateHeaders, operation, staging, withHome, withInputs } from './private.mjs';
 
-const tagOrigin = 'https://www.googletagmanager.com';
-const tagUrl = tagOrigin + '/gtag/js?id=' + measurementId;
-const collection = ['https://www.google-analytics.com', 'https://region1.google-analytics.com'];
+const tagOrigin = new URL(tagUrl).origin;
 const gateName = stagingGateHeader.toLowerCase();
 const httpErrorPage = 'net::ERR_HTTP_RESPONSE_CODE_FAILURE';
 const incomplete = () => new Error('Browser observation incomplete');
@@ -261,11 +260,11 @@ export async function installGate(cdp, { mode, gate, frameId, path, candidate, s
         'Manifest', 'Ping', 'Other'].includes(resourceType));
       const external = url.origin !== staging;
       const tag = request.url === tagUrl && resourceType === 'Script' && request.method === 'GET';
-      const collect = collection.includes(url.origin) && ['/g/collect', '/collect'].includes(url.pathname);
+      const collect = collectors.includes(url.origin) && ['/g/collect', '/collect'].includes(url.pathname);
       const allowed = [];
       if (mode === 'fixture') allowed.push(second);
       if (state.allowed && tag && ['analytics', 'cookies'].includes(mode)) allowed.push(tagOrigin);
-      if (state.allowed && mode === 'analytics' && collect) allowed.push(...collection);
+      if (state.allowed && mode === 'analytics' && collect) allowed.push(...collectors);
       const headers = gateHeaders({ ...request, body }, gate, allowed);
       const params = { requestId, headers, interceptResponse: true };
       if (misses) {
@@ -279,7 +278,7 @@ export async function installGate(cdp, { mode, gate, frameId, path, candidate, s
         state.mocks++;
         await cdp.send('Fetch.fulfillRequest', {
           requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'text/javascript' }],
-          body: Buffer.from(mockTag).toString('base64'),
+          body: Buffer.from(mockTag + '\nwindow.cookieMockLoaded = true;').toString('base64'),
         });
         return;
       }
@@ -313,19 +312,17 @@ export async function installGate(cdp, { mode, gate, frameId, path, candidate, s
   }
 }
 
-const legacy = ['_ga', '_ga_RZM2LM714L'];
-const production = legacy.map(name => 'ironafs' + name);
-const active = legacy.map(name => 'ironafs_nonprod' + name);
 const host = new URL(staging).hostname;
+const { names: active, legacyNames: legacy, settings: expectedSettings } = cookiePlan(host);
+const { names: production } = cookiePlan(productionHost);
 const www = 'https://' + productionHost;
 
 export function cookieSettings(commands) {
   const initial = commands.filter(args => args[0] === 'set');
   const configured = commands.filter(args => args[0] === 'config');
   return initial.length === 1 && configured.length === 1 && configured[0][1] === measurementId &&
-    [initial[0][1], configured[0][2]].every(settings => settings?.cookie_prefix === 'ironafs_nonprod' &&
-      settings.cookie_domain === 'none' && settings.cookie_path === '/' &&
-      settings.cookie_expires === 2592000 && settings.cookie_update === false);
+    [initial[0][1], configured[0][2]].every(settings =>
+      Object.entries(expectedSettings).every(([name, value]) => settings?.[name] === value));
 }
 
 export function sameJar(actual, expected) {
@@ -333,19 +330,6 @@ export function sameJar(actual, expected) {
   const wanted = shape(expected);
   return actual.length === expected.length && shape(actual).every((entry, i) => entry === wanted[i]);
 }
-
-const mockTag = '(' + function () {
-  const commands = window.dataLayer.map(args => Array.from(args));
-  const [, initial] = commands.find(command => command[0] === 'set');
-  const [, id, configured] = commands.find(command => command[0] === 'config');
-  for (const [settings, suffix] of [[initial, '_ga'], [configured, '_ga_' + id.slice(2)]]) {
-    const name = settings.cookie_prefix + suffix;
-    if (settings.cookie_update === false && document.cookie.split('; ').some(cookie => cookie.startsWith(name + '='))) continue;
-    const domain = settings.cookie_domain === 'none' ? '' : '; Domain=ironafs.org';
-    document.cookie = name + '=mock; Path=' + settings.cookie_path + '; Max-Age=' + settings.cookie_expires + domain;
-  }
-  window.cookieMockLoaded = true;
-}.toString() + ')();';
 
 async function openOptIn(page, state, url, candidate) {
   const [policy, document] = await Promise.all([
@@ -400,7 +384,7 @@ async function cookies(page, context, state) {
   await page.locator('[data-analytics-banner]').getByRole('button', { name: consent.manage }).click();
   await dialog.locator('summary').click();
   const names = dialog.locator('tbody th code');
-  requireProof(await names.count() === 2);
+  requireProof(await names.count() === active.length);
   for (const [i, name] of active.entries()) {
     requireProof(await names.nth(i).isVisible() && await names.nth(i).textContent() === name);
   }

@@ -2,6 +2,7 @@ import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export const shaPattern = /^[0-9a-f]{40}$/;
+export const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 export const identityFields = ['sha', 'run_id', 'run_attempt', 'assets_artifact_id', 'inventory_artifact_id'];
 const digits = /^[0-9]+$/;
 const apiOrigin = 'https://api.github.com';
