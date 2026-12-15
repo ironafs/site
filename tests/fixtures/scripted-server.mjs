@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { extname } from 'node:path';
+import { readFileSync, readdirSync } from 'node:fs';
+import { extname, join, relative } from 'node:path';
 import { allFiles, read } from '../build/lib.mjs';
 import contract from './hosting-contract.json' with { type: 'json' };
 
@@ -13,8 +14,10 @@ export const spoofed = [
 export const isSpoofed = (request, headers) => Object.entries(headers)
   .every(([name, value]) => request.headers[name.toLowerCase()] === value);
 
-function routes() {
-  const files = allFiles();
+function routes(candidate) {
+  const files = candidate ? readdirSync(candidate, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => relative(candidate, join(entry.parentPath, entry.name))).sort() : allFiles();
   const cases = [];
   const add = (id, path, extra = {}) => cases.push({ id, path, ...extra });
   for (const file of files.filter(file => /(^|\/)index\.html$/.test(file))) {
@@ -40,7 +43,7 @@ function routes() {
 
 export const scriptedRoutes = routes;
 
-export function replyFor(probe, method, host, country) {
+export function replyFor(probe, method, host, country, readPage = read) {
   const values = contract.classes[probe.id];
   const headers = { ...contract.security, 'Cache-Control': contract.cache[values.cache] };
   if (probe.location || values.location) headers.Location = probe.location || values.location;
@@ -49,15 +52,16 @@ export function replyFor(probe, method, host, country) {
   if (host === 'staging.ironafs.org') headers[contract.classes.C14.header] = contract.classes.C14.value;
   let body = '';
   if (method !== 'HEAD') {
-    if (values.body === 'page') body = read(probe.file);
-    if (values.body === '404') body = read('404.html');
+    if (values.body === 'page') body = readPage(probe.file);
+    if (values.body === '404') body = readPage('404.html');
     if (values.body === 'policy') body = contract.policy.bodies[country];
   }
   return { status: values.status, headers, body };
 }
 
-export async function startScriptedServer({ change = () => {}, country = 'non-US' } = {}) {
-  const cases = routes();
+export async function startScriptedServer({ change = () => {}, country = 'non-US', candidate, staging = false } = {}) {
+  const cases = routes(candidate);
+  const readPage = candidate ? file => readFileSync(join(candidate, file), 'utf8') : read;
   const requests = [];
   const server = createServer((request, response) => {
     const { method } = request;
@@ -65,7 +69,7 @@ export async function startScriptedServer({ change = () => {}, country = 'non-US
     const probe = cases.find(probe => probe.path === request.url && (probe.id === 'C12') === ['POST', 'PUT'].includes(method));
     if (!probe) { response.writeHead(500).end(); return; }
     requests.push({ method, path: probe.path, host });
-    const answer = replyFor(probe, method, host, country);
+    const answer = replyFor(probe, method, staging ? 'staging.ironafs.org' : host, country, readPage);
     change(probe, request, answer);
     const fields = Object.entries(answer.headers).flatMap(([name, values]) => [values].flat().map(value => [name, value]));
     if (method === 'HEAD' && answer.body) {

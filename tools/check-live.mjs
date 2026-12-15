@@ -5,6 +5,7 @@ import { connect as tcpConnect, isIP } from 'node:net';
 import { extname, join, relative } from 'node:path';
 import { connect as tlsConnect } from 'node:tls';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stagingGateHeader, stagingGateKeyPattern } from '../src/hosting/headers.mjs';
 import contract from '../tests/fixtures/hosting-contract.json' with { type: 'json' };
 
 const { cache, classes, policy, security, weekExtensions } = contract;
@@ -16,7 +17,7 @@ const spoofed = [
   { 'X-Forwarded-For': '81.2.69.142' },
 ];
 
-function candidateProbes() {
+function candidateProbes(dist) {
   const files = readdirSync(dist, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile())
     .map(entry => relative(dist, join(entry.parentPath, entry.name))).sort();
@@ -57,7 +58,7 @@ function candidateProbes() {
 const hostname = url => url.hostname.replace(/^\[|\]$/g, '');
 const loopback = host => ['127.0.0.1', '::1', 'localhost'].includes(host);
 
-function endpoint(base, connect) {
+function endpoint(base, connect, headerEnv) {
   const url = new URL(base);
   if (url.pathname !== '/' || url.search || url.hash || url.username || url.password) {
     throw new Error('The base URL must be an origin without credentials');
@@ -70,11 +71,21 @@ function endpoint(base, connect) {
     !/^(?:\[[^\]]+\]|[^:/]+):\d+$/.test(connect))) throw new Error('--connect needs HOST:PORT');
   if (!secure && !loopback(hostname(target))) throw new Error('HTTP checks require a loopback address');
   const options = { host: hostname(target), port: Number(target.port || (secure ? 443 : 80)) };
-  return { address: options, host: url.host, secure };
+  let gate;
+  if (headerEnv !== undefined) {
+    if (url.origin !== target.origin || (url.origin !== 'https://staging.ironafs.org' && !loopback(hostname(url)))) {
+      throw new Error('--header-env requires the staging origin or a loopback origin');
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(headerEnv) || !stagingGateKeyPattern.test(process.env[headerEnv] ?? '')) {
+      throw new Error('--header-env requires a 64-character lowercase hexadecimal key');
+    }
+    gate = { [stagingGateHeader]: process.env[headerEnv] };
+  }
+  return { address: options, host: url.host, secure, gate };
 }
 
 function readReply(target, path, method, spoof) {
-  const headers = { Host: target.host, Connection: 'close', 'Accept-Encoding': 'identity', ...spoof };
+  const headers = { Host: target.host, Connection: 'close', 'Accept-Encoding': 'identity', ...spoof, ...target.gate };
   if (method === 'HEAD') return readHead(target, path, headers);
   const request = target.secure ? httpsRequest : httpRequest;
   return new Promise((resolve, reject) => {
@@ -138,8 +149,8 @@ function headerValues(raw, name) {
   return values;
 }
 
-export async function checkLive(base, { connect, staging = false, local = false, expectCountry, log = console.log } = {}) {
-  const target = endpoint(base, connect);
+export async function checkLive(base, { connect, staging = false, local = false, expectCountry, candidate = dist, headerEnv, log = console.log } = {}) {
+  const target = endpoint(base, connect, headerEnv);
   if (expectCountry !== undefined && !Object.hasOwn(policy.bodies, expectCountry)) throw new Error('Expected country must be US or non-US');
   let failures = 0;
   let limited = 0;
@@ -151,13 +162,14 @@ export async function checkLive(base, { connect, staging = false, local = false,
     const fail = detail => { failures++; log(label + ' failed: ' + detail); };
     const skip = detail => log(label + ' skip: ' + detail);
     let response;
-    try { response = await readReply(target, path, method, spoof); } catch (error) { fail(error.message); return; }
+    try { response = await readReply(target, path, method, spoof); } catch { fail('could not read the response'); return; }
     const { status, rawHeaders, body } = response;
     const values = name => headerValues(rawHeaders, name);
     const header = (name, expected) => {
       const actual = values(name);
       if (actual.length !== (expected === undefined ? 0 : 1) || actual[0] !== expected) {
-        fail(name + ' expected ' + (expected === undefined ? 'absent' : JSON.stringify(expected)) + ', received ' + JSON.stringify(actual));
+        fail(name + (expected === undefined ? ' must be absent' : ' must occur once with the contract value') +
+          ' (observed ' + actual.length + ' fields)');
       }
     };
     const rateLimited = path === policy.path && status === classes.C13.status;
@@ -178,11 +190,11 @@ export async function checkLive(base, { connect, staging = false, local = false,
     if (status !== probe.status) fail('status expected ' + probe.status + ', received ' + status);
     if (local && probe.zone) {
       const cached = values('Cache-Control');
-      skip('Cache-Control value and required presence; observed ' + JSON.stringify(cached));
+      skip('Cache-Control value and required presence; observed ' + cached.length + ' fields');
       if (cached.length > 1) fail('Cache-Control appeared more than once');
       for (const [name, value] of Object.entries(security)) {
         const observed = values(name);
-        skip(name + ' required presence; observed ' + JSON.stringify(observed));
+        skip(name + ' required presence; observed ' + observed.length + ' fields');
         if (observed.length) header(name, value);
       }
     } else {
@@ -205,29 +217,33 @@ export async function checkLive(base, { connect, staging = false, local = false,
     }
   }
 
-  for (const probe of candidateProbes()) {
+  for (const probe of candidateProbes(candidate)) {
     for (const method of probe.id === 'C12' ? ['POST', 'PUT'] : ['GET', 'HEAD']) await check(probe, method);
     if (probe.id === 'C11') for (const spoof of spoofed) await check(probe, 'GET', spoof);
   }
   if (failures) return 1;
-  if (limited) return 3;
-  log('Hosting contract passed');
-  return 0;
+  if (!limited) log('Hosting contract passed');
+  const mode = reference === policy.bodies.US ? 'opt-out' :
+    reference === policy.bodies['non-US'] ? 'opt-in' : 'none succeeded';
+  log('policy mode: ' + mode);
+  return limited ? 3 : 0;
 }
 
 function cli(args) {
   const [base, ...flags] = args;
-  if (!base) throw new Error('Usage: check-live.mjs <base-url> [--connect HOST:PORT] [--staging] [--local] [--expect-country US|non-US]');
+  if (!base) throw new Error('Usage: check-live.mjs <base-url> [--connect HOST:PORT] [--staging] [--local] [--expect-country US|non-US] [--candidate DIR] [--header-env NAME]');
   const options = {};
   while (flags.length) {
     const flag = flags.shift();
     if (flag === '--local') options.local = true;
     else if (flag === '--staging') options.staging = true;
-    else if (flag === '--connect' || flag === '--expect-country') {
+    else if (['--connect', '--expect-country', '--candidate', '--header-env'].includes(flag)) {
       const value = flags.shift();
       if (!value || value.startsWith('--')) throw new Error(flag + ' needs a value');
       if (flag === '--connect') options.connect = value;
-      else options.expectCountry = value;
+      else if (flag === '--expect-country') options.expectCountry = value;
+      else if (flag === '--candidate') options.candidate = value;
+      else options.headerEnv = value;
     } else throw new Error('Unknown option ' + flag);
   }
   return checkLive(base, options);

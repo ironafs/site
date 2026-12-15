@@ -57,9 +57,29 @@ dist-cloudflare/ build and these files from that same checked SHA:
 The local harness stages these inputs together and checks them as one
 candidate. It supplies empty request metadata in Miniflare's temporary cache
 to exercise the unknown-country default without the emulator's US fallback.
-The deploy pipeline must take the assets from the successful
-run for the checked SHA and obtain the Worker, its imports and the base
-configuration from a checkout of that exact SHA. The asset directory
-contains only public site files and the static header rules. Credentials,
-the validated deployment configuration and upload belong to the deploy
-pipeline.
+The deploy pipeline takes two artifacts from the successful
+run for the checked SHA and CI attempt. `dist-cloudflare-<sha>-<attempt>`
+unpacks as `candidate/assets/`, and `inventory-<sha>-<attempt>` supplies
+`inventory/inventory.json` with the paths, sizes and SHA-256 hashes. A
+partial CI rerun needs a full rerun if the current attempt did not produce
+both artifacts.
+
+The deploy job uses the workflow's own checkout at `trusted/` for tooling
+and the pinned Wrangler install. It takes the Worker, its imports and the
+base configuration from a checkout of that exact SHA at `candidate-src/`.
+It places the Worker and its imports under `candidate/` with their
+original paths and generates `candidate/wrangler.json` beside them. The
+asset directory contains only public site files and the static header
+rules.
+
+The owner configures both deploy environments for `main` with
+administrator bypass disabled and sets the required owner review on
+`staging-manual`. The owner uses the pre-approval job summary to check the
+manual candidate's SHA, CI run, attempt and artifact IDs. The
+`STAGING_BOOTSTRAP` setting is `open` for the first deploy and closed
+afterwards.
+
+The deploy queue retains pending jobs up to GitHub's queue limit. If the
+queue fills and the current head has not deployed, the owner can dispatch
+the current checked SHA after the queue has drained, or a later successful
+push to `main` can deploy its checked candidate.

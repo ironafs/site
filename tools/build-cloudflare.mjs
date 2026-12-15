@@ -3,6 +3,7 @@ import { extname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { cache, manifestType, securityHeaders, weekExtensions } from '../src/hosting/headers.mjs';
 import { policyPath } from '../src/hosting/policy.mjs';
+import { assetInventory } from './deploy/files.mjs';
 
 function literalRule(file) {
   const extension = extname(file).slice(1);
@@ -38,9 +39,12 @@ export function validateHeaders(rules) {
   }).join('\n') + '\n';
 }
 
-function assembleCloudflare(source, target) {
+function assembleCloudflare(source, target, manifest) {
   const inventory = readdirSync(source, { recursive: true, withFileTypes: true })
-    .filter(entry => !entry.isDirectory())
+    .filter(entry => {
+      if (entry.name.startsWith('.')) throw new Error('The Cloudflare build cannot include dot-files');
+      return !entry.isDirectory();
+    })
     .map(entry => {
       if (!entry.isFile()) throw new Error('Expected an ordinary build file: ' + entry.name);
       return relative(source, join(entry.parentPath, entry.name));
@@ -57,8 +61,9 @@ function assembleCloudflare(source, target) {
   rmSync(target, { recursive: true, force: true });
   cpSync(source, target, { recursive: true });
   writeFileSync(join(target, '_headers'), rules);
+  writeFileSync(manifest, JSON.stringify(assetInventory(target), null, 2) + '\n');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  assembleCloudflare(resolve('dist'), resolve('dist-cloudflare'));
+  assembleCloudflare(resolve('dist'), resolve('dist-cloudflare'), resolve('inventory.json'));
 }

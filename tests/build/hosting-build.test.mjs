@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allFiles, dist } from './lib.mjs';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
+import { assetInventory } from '../../tools/deploy/files.mjs';
 import { validateHeaders } from '../../tools/build-cloudflare.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -162,4 +165,44 @@ test('the same-SHA handoff names the Wrangler configuration and the full local W
   walk(config.main);
   assert.deepEqual(documented.sort(), [...inputs].sort());
   for (const file of inputs) assert.equal(existsSync(join(cloudflare, file)), false);
+});
+
+test('the external Cloudflare inventory records every asset size and SHA-256', () => {
+  assert.equal(existsSync(join(cloudflare, 'inventory.json')), false);
+  const entries = JSON.parse(readFileSync(join(root, 'inventory.json'), 'utf8'));
+  const actual = files(cloudflare).map(path => {
+    const bytes = readFileSync(join(cloudflare, path));
+    assert.ok(path.split('/').every(part => !part.startsWith('.')));
+    return { path, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  });
+  assert.deepEqual(entries, actual);
+  assert.ok(entries.some(file => file.path === '_headers'));
+});
+
+test('Cloudflare assembly fails on dot-files and dot-directories', t => {
+  const dir = temp(t);
+  mkdirSync(join(dir, 'dist/_astro/.hidden'), { recursive: true });
+  const build = () => execFileSync(process.execPath, [join(root, 'tools/build-cloudflare.mjs')], { cwd: dir, stdio: 'pipe' });
+  assert.throws(build, /cannot include dot-files/);
+  rmSync(join(dir, 'dist/_astro/.hidden'), { recursive: true });
+  writeFileSync(join(dir, 'dist/_astro/.hidden.js'), 'hidden fixture');
+  assert.throws(build, /cannot include dot-files/);
+});
+
+test('asset validation rejects files or counts over the platform limits', t => {
+  const dir = temp(t);
+  writeFileSync(join(dir, '_headers'), 'headers');
+  const large = join(dir, 'oversize');
+  writeFileSync(large, '');
+  truncateSync(large, 25 * 1024 * 1024 + 1);
+  assert.throws(() => assetInventory(dir), /size or count limit/);
+  rmSync(large);
+  // Simulate the oversized listing without creating 20,001 files on disk.
+  const listing = t.mock.method(fs, 'readdirSync', () => Array(20_001).fill('_headers'));
+  syncBuiltinESMExports();
+  try { assert.throws(() => assetInventory(dir), /size or count limit/); }
+  finally {
+    listing.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

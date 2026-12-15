@@ -31,6 +31,25 @@ jobs:
       - run: npm test
       - name: Hero bundle size (fails above 300 KB gzip)
         run: node tools/bundle-size.mjs
+      - name: Install pinned Wrangler
+        working-directory: tools/deploy
+        run: npm ci --ignore-scripts
+      - name: Dry run the staging candidate
+        run: node tools/deploy/deploy.mjs --dry-run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: dist-cloudflare-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist-cloudflare/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: inventory-${{ github.sha }}-${{ github.run_attempt }}
+          path: inventory.json
+          retention-days: 7
+          if-no-files-found: error
 
   # The browser suite, split across jobs. A hero intro runs on software GL, and one 1440x900 scene keeps a 2-core
   # runner busy: the chromium-desktop slices run one test at a time (two scenes at once starved each other into

@@ -5,6 +5,7 @@
 node_modules/
 dist/
 dist-cloudflare/
+/inventory.json
 .astro/
 test-results/
 playwright-report/
