@@ -1,79 +1,187 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { readCommand, readSession, submitRoutes } from '../../tools/a3/read.mjs';
-import { refused, sessionTests, terminal } from '../fixtures/a3.mjs';
-import { sha, temp } from '../fixtures/deploy.mjs';
-import golden from '../fixtures/staging-wrangler.json' with { type: 'json' };
+import * as privateApi from '../../tools/a3/private.mjs';
+import { readSession, submitRoutes } from '../../tools/a3/read.mjs';
+import { refused, sessionTests } from '../fixtures/a3.mjs';
+import { dry, fixture, nextVersion, other, route, routes, script, version } from '../fixtures/a3-read.mjs';
+import { sha } from '../fixtures/deploy.mjs';
 
-const zone = '9'.repeat(32);
-const account = '8'.repeat(32);
-const version = '12345678-1234-4234-8234-123456789abc';
-const nextVersion = version.replace('1', '2');
-const route = { id: '1'.repeat(32), pattern: 'staging.ironafs.org/*', script: golden.name, request_limit_fail_open: false };
-const other = { ...route, id: '2'.repeat(32), pattern: 'other.ironafs.org/*', script: 'other' };
-const module = { name: 'index.js', type: 'application/javascript+module' };
-const bytes = Buffer.from('export default {}');
-const settings = { bindings: [{ type: 'assets', name: 'ASSETS' }], assets: golden.assets };
-const dry = { sha, entry: module.name, modules: [{ ...module, digest: createHash('sha256').update(bytes).digest('base64') }], settings };
 sessionTests('read', readSession, submitRoutes);
 
-async function fixture(t) {
-  const base = temp(t);
-  const session = await readSession({ base });
-  t.after(() => session.close());
-  const calls = [];
-  const messages = [];
-  const state = {
-    routes: [other], deployment: version, active: [{ version_id: version, percentage: 100 }],
-    metadata: { id: version, annotations: { 'workers/tag': sha, 'workers/message': sha }, settings: structuredClone(settings) },
-    content: { version, entry: module.name, modules: [{ ...module, bytes: Buffer.from(bytes) }] },
-    status: 200,
-  };
-  const profile = {
-    signedIn: true,
-    async get(url, init) {
-      calls.push(url);
-      assert.deepEqual(init, { method: 'GET', redirect: 'error' });
-      const script = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/workers/scripts/' + golden.name;
-      let result;
-      if (url === 'https://api.cloudflare.com/client/v4/zones/' + zone + '/workers/routes') result = state.routes;
-      else if (url === script + '/deployments') result = { deployments: [{ id: state.deployment, versions: state.active }] };
-      else if (url === script + '/versions/' + state.metadata.id) result = state.metadata;
-      else if (url === script + '/content') {
-        if (state.change) {
-          state.deployment = version.replace('1', '3');
-          state.active = [{ version_id: nextVersion, percentage: 100 }];
-          state.metadata = { ...state.metadata, id: nextVersion };
-        }
-        return { status: state.status, content: state.content };
-      } else throw new Error('unapproved request');
-      return { status: 200, success: true, result, result_info: state.info };
-    },
-  };
-  const run = async (verb, mode = 'same') => {
-    const input = verb === 'routes' ? [zone, mode] : [account];
-    const result = await readCommand([verb], {
-      ...terminal(...input), base, profile, dry: () => dry, observe: message => messages.push(message),
-    });
-    for (const secret of [zone, account, 'auth', 'credential']) {
-      assert.ok(!JSON.stringify([result, messages]).includes(secret));
-    }
-    return result;
-  };
-  return { state, run, calls, profile, session, messages };
-}
+const deployments = script + '/deployments';
+const metadata = script + '/versions/' + version;
+const content = script + '/content';
 
-test('pinned client and missing login stop before prompting or requesting, with no fallback', async t => {
-  const { run, profile, calls } = await fixture(t);
-  profile.signedIn = false;
-  for (const verb of ['routes', 'active', 'bundle']) {
-    const tty = terminal(account);
-    await assert.rejects(readCommand([verb], tty), refused);
-    assert.equal(tty.output.text, '');
-    await assert.rejects(run(verb), refused);
+test('each client prompts privately and uses authenticated GETs only for the fixed endpoints', async t => {
+  const { run, state, calls, messages } = await fixture(t);
+  state.routes.push(route);
+  state.size = 1;
+  assert.deepEqual(await run('routes', 'present'), { count: 2, installed: true, delta: 0 });
+  state.read += '-active';
+  assert.deepEqual(await run('active'), { version, sha, percentage: 100 });
+  state.read += '-bundle';
+  assert.deepEqual(await run('bundle'), { version, sha, percentage: 100, modules: dry.modules });
+  assert.deepEqual(calls, [routes + 1, routes + 2, routes + 1, routes + 2, deployments, metadata,
+    deployments, metadata, content, deployments, metadata]);
+  assert.deepEqual(messages, [{ mode: 'present', routes: [other, route] }]);
+});
+
+test('private transport refuses other origins and paths before dispatch and filters reflected results', async t => {
+  const { calls, state } = await fixture(t);
+  const get = (path, use = () => true) => privateApi.readGet(path, { read: state.read }, use);
+  for (const path of ['https://second.invalid/', '//second.invalid/', 'http://api.cloudflare.com' + deployments,
+    '@second.invalid' + deployments, routes + '1&extra=value', script + '/settings', script + '/versions/' + version + '/..']) {
+    await assert.rejects(get(path), refused);
   }
   assert.equal(calls.length, 0);
+  await assert.rejects(get(deployments, () => ({ nested: [state.read] })), refused);
+  assert.deepEqual(calls, [deployments]);
+});
+
+for (const verb of ['routes', 'active', 'bundle']) {
+  test(verb + ' refuses an absent, empty or malformed read token without fallback', async t => {
+    const { run, calls, state } = await fixture(t);
+    for (state.read of [undefined, '', 'invalid input', 'a'.repeat(64)]) {
+      await assert.rejects(run(verb, 'empty'), refused);
+      assert.match(state.output, /read token.*required/i);
+    }
+    assert.equal(calls.length, 0);
+  });
+}
+
+for (const [verb, path, expected] of [
+  ['routes', routes + 1, [routes + 1]],
+  ['active', deployments, [deployments]],
+  ['active', metadata, [deployments, metadata]],
+  ['bundle', content, [deployments, metadata, content]],
+]) {
+  for (const status of [401, 403]) {
+    test(verb + ' stops on ' + status + ' at ' + path.split('/').at(-1) + ' without echo or fallback', async t => {
+      const { run, state, calls, messages } = await fixture(t);
+      state.respond = (url, reply) => {
+        if (url !== path) return;
+        reply.statusCode = status;
+        // A valid success body must not override the HTTP denial.
+        reply.setHeader('X-Error', 'Rejected ' + state.read);
+      };
+      await assert.rejects(run(verb, 'empty'), refused);
+      assert.match(state.output, /read token.*(expired|refused|rejected)/i);
+      assert.deepEqual(calls, expected);
+      assert.equal(messages.length, 0);
+    });
+  }
+}
+
+test('an expired token reflected in an API error stays private', async t => {
+  const { run, state, calls } = await fixture(t);
+  state.respond = (_, reply) => reply.writeHead(401).end(JSON.stringify({
+    success: false, errors: [{ message: 'Expired ' + state.read }],
+  }));
+  await assert.rejects(run('active'), refused);
+  assert.match(state.output, /read token.*expired/i);
+  assert.deepEqual(calls, [deployments]);
+});
+
+for (const location of ['https://second.invalid/', 'https://api.cloudflare.com' + deployments]) {
+  test('rejects redirect to ' + new URL(location).hostname + ' without following it', async t => {
+    const { run, state, calls } = await fixture(t);
+    state.respond = (_, reply) => {
+      reply.statusCode = 302;
+      reply.setHeader('Location', location);
+    };
+    await assert.rejects(run('active'), refused);
+    assert.deepEqual(calls, [deployments]);
+  });
+}
+
+test('reflected read token cannot become a route message or a version request', async t => {
+  const { run, state, calls, messages } = await fixture(t);
+  state.routes = [{ ...other, script: state.read }];
+  await assert.rejects(run('routes', 'empty'), refused);
+  assert.equal(messages.length, 0);
+  state.read = nextVersion;
+  state.deployments[0].versions[0].version_id = nextVersion;
+  await assert.rejects(run('active'), refused);
+  assert.equal(calls.at(-1), deployments);
+});
+
+test('a private value in a constructed request path stops before dispatch', async t => {
+  const { state, run, calls } = await fixture(t);
+  state.read = '8'.repeat(32);
+  await assert.rejects(run('active'), refused);
+  assert.equal(calls.length, 0);
+});
+
+test('API errors on HTTP success cannot supply a route baseline', async t => {
+  const { run, state, messages } = await fixture(t);
+  state.page = reply => { reply.success = false; };
+  await assert.rejects(run('routes', 'empty'), refused);
+  state.page = reply => { reply.errors = [{ message: state.read }]; };
+  await assert.rejects(run('routes', 'empty'), refused);
+  assert.equal(messages.length, 0);
+});
+
+const third = { ...other, id: '3'.repeat(32), pattern: 'third.ironafs.org/*' };
+for (const [fault, change] of [
+  ['missing pagination', reply => { delete reply.result_info; }],
+  ['truncation', reply => { reply.result_info.total_count = 4; }],
+  ['skipped page', (reply, page) => { if (page === 2) reply.result_info.page = 3; }],
+  ['repeated page', (reply, page) => { if (page === 2) reply.result_info.page = 1; }],
+  ['duplicate id across pages', (reply, page) => { if (page === 2) reply.result[0] = { ...third, id: other.id }; }],
+  ['changing total', (reply, page) => { if (page === 2) reply.result_info.total_count++; }],
+  ['changing page count', (reply, page) => { if (page === 2) reply.result_info.total_pages++; }],
+  ['non-integer page count', reply => { reply.result_info.total_pages = 1.5; }],
+  ['missing total', reply => { delete reply.result_info.total_count; }],
+  ['wrong page length', reply => { reply.result_info.count++; }],
+  ['cursor', reply => { reply.result_info.cursors = { after: 'more' }; }],
+  ['missing page data', (reply, page) => {
+    if (page === 2) { reply.result = []; reply.result_info.count = 0; }
+    reply.result_info.total_count = 2;
+  }],
+]) {
+  test('routes reject ' + fault + ' before IPC', async t => {
+    const { run, state, messages } = await fixture(t);
+    state.routes = [other, third, route];
+    state.size = 1;
+    state.page = change;
+    await assert.rejects(run('routes', 'present'), refused);
+    assert.equal(messages.length, 0);
+  });
+}
+
+test('a torn addition at unchanged counts cannot replace the baseline', async t => {
+  const { run, state, messages, calls } = await fixture(t);
+  await run('routes', 'empty');
+  state.routes.push(route);
+  state.size = 1;
+  let pass = 0;
+  state.page = (reply, page) => {
+    if (page === 1) pass++;
+    if (pass === 2 && page === 2) reply.result[0] = { ...route, id: third.id };
+  };
+  await assert.rejects(run('routes', 'add'), refused);
+  assert.deepEqual(calls, [1, 1, 1, 2, 1, 2].map(n => routes + n));
+  assert.equal(messages.length, 1);
+  state.routes.pop();
+  assert.equal((await run('routes')).delta, 0);
+});
+
+test('two passes must agree on page count even for the same complete list', async t => {
+  const { run, state, messages } = await fixture(t);
+  state.routes.push(route);
+  state.page = () => { state.size = 1; };
+  await assert.rejects(run('routes', 'present'), refused);
+  assert.equal(messages.length, 0);
+});
+
+test('the confirming pass must agree on every field even with identical route ids', async t => {
+  const { run, state, messages } = await fixture(t);
+  let pass = 0;
+  state.page = reply => {
+    if (++pass === 2) reply.result[0] = { ...other, request_limit_fail_open: true };
+  };
+  await assert.rejects(run('routes', 'empty'), refused);
+  assert.equal(messages.length, 0);
 });
 
 test('route session binds one addition, exact equality and removal to complete receipts', async t => {
@@ -128,13 +236,12 @@ for (const [fault, initial, invalid] of [
   }
 }
 
-for (const fault of ['truncation', 'replacement', 'other field', 'other route', 'lost']) {
+for (const fault of ['replacement', 'other field', 'other route', 'lost']) {
   test('route comparison rejects ' + fault, async t => {
     const { state, run, session } = await fixture(t);
     state.routes.push({ ...route });
     await run('routes', 'present');
     const current = state.routes[1];
-    if (fault === 'truncation') state.info = { total_count: 4, total_pages: 2 };
     if (fault === 'replacement') current.id = '3'.repeat(32);
     if (fault === 'other field') delete current.request_limit_fail_open;
     if (fault === 'other route') state.routes.shift();
@@ -143,62 +250,55 @@ for (const fault of ['truncation', 'replacement', 'other field', 'other route', 
   });
 }
 
-test('signed-in GET-only metadata and independent content binding, active on both sides', async t => {
-  const { run, calls } = await fixture(t);
-  assert.equal((await run('active')).version, version);
-  const result = await run('bundle');
-  assert.equal(result.version, version);
-  assert.equal(result.sha, sha);
-  assert.equal(result.modules[0].digest, dry.modules[0].digest);
-  assert.equal(calls.filter(url => url.endsWith('/deployments')).length, 3);
-});
-
-for (const fault of ['split', 'percentage', 'active changed', 'tag', 'wrong version', 'unbound', 'entry', 'type',
-  'missing module', 'extra module', 'same size', 'settings', 'bindings', 'redirect', 'lookup']) {
+for (const fault of ['split', 'percentage', 'active changed', 'message', 'tag', 'metadata version', 'wrong version',
+  'unbound', 'ambiguous version', 'entry', 'name', 'type', 'missing module', 'extra module', 'same size', 'settings', 'bindings', 'lookup']) {
   test('bundle rejects ' + fault, async t => {
-    const { run, state } = await fixture(t);
-    const { metadata, content } = state;
-    if (fault === 'split') state.active.push({ version_id: version, percentage: 1 });
-    if (fault === 'percentage') state.active[0].percentage = 99;
-    if (fault === 'active changed') state.change = true;
-    if (fault === 'tag') metadata.annotations['workers/tag'] = 'b'.repeat(40);
-    if (fault === 'wrong version') content.version = version.replace('1', '2');
+    const { run, state, calls } = await fixture(t);
+    const { metadata, content, deployments } = state;
+    if (fault === 'split') deployments[0].versions.push({ version_id: nextVersion, percentage: 1 });
+    if (fault === 'percentage') deployments[0].versions[0].percentage = 99;
+    if (fault === 'active changed') state.change = () => {
+      deployments[0] = { id: version.replace('1', '3'), versions: [{ version_id: nextVersion, percentage: 100 }] };
+      metadata.id = nextVersion;
+    };
+    if (fault === 'message') metadata.annotations['workers/message'] = 'b'.repeat(40);
+    if (fault === 'tag') metadata.annotations['workers/tag'] = metadata.annotations['workers/message'] = 'b'.repeat(40);
+    if (fault === 'metadata version') state.respond = (path, reply) => {
+      if (path.includes('/versions/')) return reply.end(JSON.stringify({ success: true, result: { ...metadata, id: nextVersion } }));
+    };
+    if (fault === 'wrong version') content.version = nextVersion;
     if (fault === 'unbound') delete content.version;
+    if (fault === 'ambiguous version') content.version = [version, version];
     if (fault === 'entry') content.entry = 'wrong.js';
+    if (fault === 'name') content.modules[0].name = 'wrong.js';
     if (fault === 'type') content.modules[0].type = 'text/plain';
     if (fault === 'missing module') content.modules = [];
-    if (fault === 'extra module') content.modules.push({ ...module, name: 'other.js', bytes });
+    if (fault === 'extra module') content.modules.push({ ...content.modules[0], name: 'other.js' });
     if (fault === 'same size') content.modules[0].bytes[0] ^= 1;
     if (fault === 'settings') metadata.settings.assets.binding = 'OTHER';
     if (fault === 'bindings') metadata.settings.bindings.pop();
-    if (fault === 'redirect') state.status = 302;
-    if (fault === 'lookup') state.status = 404;
+    if (fault === 'lookup') state.respond = (path, reply) => {
+      if (path.endsWith('/content')) reply.statusCode = 404;
+    };
     await assert.rejects(run('bundle'), refused);
-    if (fault === 'active changed') assert.equal((await run('active')).version, nextVersion);
+    if (fault === 'unbound') assert.match(state.output, /bundle inconclusive.*version/i);
+    if (fault === 'active changed') {
+      assert.equal(calls.at(-1), script + '/versions/' + nextVersion);
+      assert.equal((await run('active')).version, nextVersion);
+    }
   });
 }
 
 test('an unordered deployment history cannot identify the active version', async t => {
-  const { run, profile } = await fixture(t);
-  const get = profile.get;
-  profile.get = async (...args) => {
-    const reply = await get(...args);
-    if (args[0].endsWith('/deployments')) reply.result.deployments.push({ id: version, versions: [] });
-    return reply;
-  };
+  const { run, state } = await fixture(t);
+  state.deployments[0].created_on = '2026-12-15T01:00:00Z';
+  state.deployments.push({ id: nextVersion, created_on: '2026-12-15T02:00:00Z', versions: [] });
   await assert.rejects(run('active'), refused);
 });
 
 test('verified older deployment history does not contribute traffic to the active version', async t => {
-  const { run, profile } = await fixture(t);
-  const get = profile.get;
-  profile.get = async (...args) => {
-    const reply = await get(...args);
-    if (args[0].endsWith('/deployments')) {
-      reply.result.deployments[0].created_on = '2026-12-15T02:00:00Z';
-      reply.result.deployments.push({ id: version.replace('1', '3'), created_on: '2026-12-15T01:00:00Z', versions: [] });
-    }
-    return reply;
-  };
+  const { run, state } = await fixture(t);
+  state.deployments[0].created_on = '2026-12-15T02:00:00Z';
+  state.deployments.push({ id: nextVersion, created_on: '2026-12-15T01:00:00Z', versions: [] });
   assert.equal((await run('active')).version, version);
 });

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
-import { evidence, operation, profileGet, withInputs } from './private.mjs';
+import { evidence, operation, readGet, withInputs } from './private.mjs';
 import { exchange, hold, listen } from './session.mjs';
 import { httpComparison } from './http.mjs';
 import { dryBundle } from './candidate.mjs';
@@ -51,12 +51,43 @@ export async function submitRoutes(message, options) {
   return { count, delta, installed: present };
 }
 
-function complete({ success, result, result_info: info, errors, next }) {
-  check(success === true && !errors?.length && !next);
+function json({ body }) {
+  const { success, result, result_info: info, errors, next } = JSON.parse(body);
+  check(success === true && (errors === undefined || (Array.isArray(errors) && !errors.length)) &&
+    !next && !info?.cursor && !info?.cursors?.after);
+  return { result, info };
+}
+
+async function routePages(get, zone) {
+  const pages = [];
+  let total, count, received = 0;
+  for (let page = 1; ; page++) {
+    const path = '/client/v4/zones/' + zone + '/workers/routes?page=' + page;
+    const { result, info } = await get(path, json);
+    check(Array.isArray(result) && info?.page === page);
+    if (page === 1) {
+      total = info.total_count;
+      count = info.total_pages;
+      check(Number.isSafeInteger(total) && total >= 0 && Number.isSafeInteger(count) && count > 0);
+    }
+    check(info.total_count === total && info.total_pages === count);
+    check(info.count === undefined || info.count === result.length);
+    check(result.length || (total === 0 && count === 1));
+    received += result.length;
+    pages.push(result);
+    if (page === count) break;
+    check(received < total);
+  }
+  check(received === total);
+  return pages;
+}
+
+function complete(reply) {
+  const { result, info } = json(reply);
   if (info !== undefined) {
-    const list = Array.isArray(result) ? result : result.deployments;
+    const list = result.deployments;
     check(Array.isArray(list) && info.total_count === list.length && (info.page ?? 1) === 1 &&
-      (info.total_pages ?? 1) <= 1 && !info.cursor && !info.cursors?.after);
+      (info.total_pages ?? 1) <= 1);
   }
   return result;
 }
@@ -65,8 +96,7 @@ async function active(get) {
   const { deployment, version } = await get('/deployments', reply => {
     const { deployments } = complete(reply);
     check(Array.isArray(deployments) && deployments.length);
-    // Wrangler selects the first deployment. Require an unambiguous
-    // newest-first order when the endpoint includes older deployments.
+    // Require an unambiguous newest-first order if history is included.
     for (let i = 1; i < deployments.length; i++) {
       const times = [deployments[i - 1], deployments[i]].map(({ created_on }) => {
         check(typeof created_on === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(created_on));
@@ -86,54 +116,74 @@ async function active(get) {
   });
 }
 
-async function readWorker(verb, account, { profile, dry = dryBundle }) {
+async function modulesFrom({ headers, body }, version, expected, unbound) {
+  // P14 requires explicit evidence on this response, even if the two
+  // deployment reads agree. Never infer a version from an ETag or digest.
+  const binding = headers['cf-worker-version-id'];
+  if (binding?.length !== 1 || binding[0] !== version) unbound();
+  const entry = headers['cf-entrypoint'];
+  const type = headers['content-type'];
+  check(entry?.length === 1 && entry[0] === expected.entry && type?.length === 1 && /^multipart\/form-data;/i.test(type[0]));
+  const form = await new Response(body, { headers: { 'Content-Type': type[0] } }).formData();
+  const modules = [];
+  for (const [name, file] of form) {
+    check(file instanceof File && file.name === name);
+    const bytes = Buffer.from(await file.arrayBuffer());
+    try {
+      modules.push({ name, type: file.type, digest: createHash('sha256').update(bytes).digest('base64') });
+    } finally {
+      bytes.fill(0);
+    }
+  }
+  modules.sort((a, b) => a.name.localeCompare(b.name));
+  check(modules.length && same(modules, expected.modules));
+  return modules;
+}
+
+async function readWorker(verb, account, request, unbound, dry = dryBundle) {
   const prefix = '/client/v4/accounts/' + account + '/workers/scripts/' + script;
-  const get = (path, parse) => profileGet(profile, prefix + path, parse);
+  const get = (path, parse) => request(prefix + path, parse);
   const expected = verb === 'bundle' ? await dry() : undefined;
   const before = await active(get);
   const { version, sha } = before;
   if (verb === 'active') return { version, sha, percentage: 100 };
   check(sha === expected.sha && same(before.settings, expected.settings));
-  const modules = await get('/content', ({ content }) => {
-    // Require independent version evidence on the content response itself.
-    check(content.version === version && content.entry === expected.entry && Array.isArray(content.modules));
-    try {
-      const result = content.modules.map(({ name, type, bytes }) => {
-        check(Buffer.isBuffer(bytes));
-        return { name, type, digest: createHash('sha256').update(bytes).digest('base64') };
-      }).sort((a, b) => a.name.localeCompare(b.name));
-      check(result.length && same(result, expected.modules));
-      return result;
-    } finally {
-      for (const item of content.modules) if (Buffer.isBuffer(item?.bytes)) item.bytes.fill(0);
-    }
-  });
+  const modules = await get('/content', reply => modulesFrom(reply, version, expected, unbound));
   check(same(before, await active(get)));
   return { version, sha, modules, percentage: 100 };
 }
 
 export function readCommand(args, options = {}) {
+  let refusal = 'Read unavailable.';
   return operation(async signal => {
     const [verb] = args;
     check(args.length === 1);
     if (verb === 'session') return hold(readSession, { ...options, signal });
-    // Wrangler 4.173.1 does not export the authenticated route and
-    // version-bound content transport. There is no CLI profile override.
-    check(options.profile?.signedIn === true);
-    if (verb === 'routes') {
-      return withInputs(['zone', 'routes'], ({ zone, routes: mode }) =>
-        profileGet(options.profile, '/client/v4/zones/' + zone + '/workers/routes', reply =>
-          submitRoutes({ mode, routes: complete(reply) }, { ...options, secrets: [zone], signal })), { ...options, signal });
-    }
-    check(verb === 'active' || verb === 'bundle');
-    return withInputs(['account'], ({ account }) => readWorker(verb, account, options), { ...options, signal });
+    check(['routes', 'active', 'bundle'].includes(verb));
+    const fields = verb === 'routes' ? ['zone', 'routes', 'read'] : ['account', 'read'];
+    refusal = 'Read refused. Valid inputs and a read token are required.';
+    return withInputs(fields, async ({ zone, routes: mode, account, read }) => {
+      refusal = 'Read inconclusive. Check the read token permissions and the evidence.';
+      const denied = () => { refusal = 'Read token expired or rejected. Stop the read.'; };
+      const get = (path, parse) => readGet(path, { read, signal, denied }, parse);
+      if (verb === 'routes') {
+        const pages = await routePages(get, zone);
+        check(same(pages, await routePages(get, zone)));
+        return submitRoutes({ mode, routes: pages.flat() }, { ...options, secrets: [zone, read], signal });
+      }
+      const unbound = () => {
+        refusal = 'Bundle inconclusive. Content is not bound to the active version.';
+        throw new Error(refusal);
+      };
+      return readWorker(verb, account, get, unbound, options.dry);
+    }, { ...options, signal });
+  }).catch(error => {
+    (options.output ?? process.stderr).write(refusal + '\n');
+    throw error;
   });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try { console.log(JSON.stringify(await readCommand(process.argv.slice(2)))); }
-  catch {
-    console.error('Read unavailable. Wrangler 4.173.1 lacks authenticated route and version-bound content reads.');
-    process.exitCode = 1;
-  }
+  catch { process.exitCode = 1; }
 }

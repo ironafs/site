@@ -16,12 +16,14 @@ const stopped = () => new Error('Private operation stopped');
 const requireValue = ok => { if (!ok) throw stopped(); };
 const identifier = /^[a-f0-9]{32}$/;
 const credential = /^[\x21-\x7e]{1,4096}$/;
+const bearer = /^(?!.*[a-f0-9]{64})[A-Za-z0-9._~+/-]+=*$/i;
 const fields = {
   gate: ['Staging key', stagingGateKeyPattern],
   account: ['Account id', identifier],
   zone: ['Zone id', identifier],
   deploy: ['Deploy credential', credential],
   rules: ['Rules credential', credential],
+  read: ['Read token', bearer],
   confirm: ['Type continue', /^continue$/],
   finish: ['Type finish to end the session', /^finish$/],
   routes: ['Expected route state (empty, present, same, add, gone)', /^(empty|present|same|add|gone)$/],
@@ -568,16 +570,24 @@ export async function apiGet(origin, path, { rules, etag, signal }, parse) {
   }
 }
 
-// A signed-in client must own the entire request, including authentication.
-// Never accept an alternative base, a redirect or credentials from a caller.
-export async function profileGet(profile, path, parse) {
+const routePage = /^\/client\/v4\/zones\/[a-f0-9]{32}\/workers\/routes\?page=[1-9]\d*$/;
+const workerRead = new RegExp('^/client/v4/accounts/[a-f0-9]{32}/workers/scripts/ironafs-site-staging/(deployments|content|versions/' + uuid + ')$');
+
+// No configurable origin, redirect handling or credentials shared with
+// the rules and deploy clients. Only the parser sees content bytes.
+export async function readGet(path, { read, signal, denied }, parse) {
   try {
     assertPrivate();
-    requireValue(profile?.signedIn === true &&
-      /^\/client\/v4\/(zones\/[a-f0-9]{32}\/workers\/routes|accounts\/[a-f0-9]{32}\/workers\/scripts\/ironafs-site-staging\/(deployments|content|versions\/[a-f0-9-]{36}))$/.test(path));
-    const reply = await profile.get('https://api.cloudflare.com' + path, { method: 'GET', redirect: 'error' });
-    requireValue(reply.status === 200 && !reply.redirected);
-    return publicResult(await parse(reply));
+    requireValue(typeof read === 'string' && credential.test(read) && bearer.test(read) && !signal?.aborted);
+    checkReflection(path, [read]);
+    requireValue(routePage.test(path) || workerRead.test(path));
+    const url = new URL('https://api.cloudflare.com' + path);
+    const headers = { 'User-Agent': 'ironafs-site', Authorization: 'Bearer ' + read };
+    return await singleHop(url, { method: 'GET', headers, signal, timeout: 15_000, limit: 16 }, async (response, body) => {
+      if (response.statusCode === 401 || response.statusCode === 403) denied?.();
+      requireValue(response.statusCode === 200 && !response.rawTrailers.length);
+      return publicResult(await parse({ headers: response.headersDistinct, body }), [read]);
+    });
   } catch {
     throw stopped();
   }
