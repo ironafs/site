@@ -28,6 +28,7 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
+      - run: npx playwright install --with-deps chromium
       - run: npm test
       - name: Hero bundle size (fails above 300 KB gzip)
         run: node tools/bundle-size.mjs
