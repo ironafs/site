@@ -225,12 +225,18 @@ The ruleset itself contains the key. Never expand or export its expression.
   ids, versions, order and equality flags only. Neither session holds
   an input secret between commands. Loss of a baseline invalidates the
   comparison. End each session with `finish` at its prompt.
-- On **every** `routes` call read all pages twice. Require consecutive
-  pages, stable totals and page counts, unique route ids and the full
-  reported number of routes on each pass. Compare the complete lists,
-  including every routing field. A missing page, a change between pages
-  or any difference on the second pass makes the read inconclusive
-  (P13). Stop without updating the baseline.
+- On **every** `routes` call read the complete list twice. Start each
+  pass without a `page` parameter. If the reply omits `result_info`,
+  `result` is the whole list in one request
+  ([Cloudflare's List Worker Routes](https://developers.cloudflare.com/api/resources/workers/subresources/routes/methods/list/),
+  read 2026-12-15). Otherwise require page 1 and read each remaining
+  page in order. Require `page`, `total_count` and `total_pages` on
+  every page, stable totals and page counts and the full reported
+  number of routes. Require unique route ids on each pass. Compare the
+  complete lists, including every routing field. Partial paging data,
+  a missing page, a change of reply shape or any difference on the
+  second pass makes the read inconclusive (P13). Stop without updating
+  the baseline.
 
 ### Read before each step
 
@@ -1378,7 +1384,7 @@ signal. The time limits are rehearsal decisions.
 | P10 | The browser exposes cookie scope faithfully. The intended stream, active exclusion, observable collection and a timely independent Realtime control are available. | 1, 16–17. No exclusion by silence. |
 | P11 | Complete run, job and event listings, reliable correlation, cancellation and an observable end to late delivery allow a drain. | 19 and every pause. Stay off, no merge or resume on doubt. |
 | P12 | The read token in 1 can be issued at the stated scope and expiry. Zone › Workers Routes › Read permits GET of the zone's routes. Account › Workers Scripts › Read permits GET of the staging script's deployments, version metadata with settings and module content. | Stop in 1 for issuance or routes, 3 for the active version, 4 for content and at every affected repeat, including Close and the drain in 19. Never add a permission. |
-| P13 | The zone routes endpoint supports pagination with page numbers, totals and page counts sufficient to check completeness across both passes. | Stop in 1 and at every later route read, including 5, 7 and Close. On route uncertainty after a route attempt use Close. Keep DNS until proof. |
+| P13 | The zone routes endpoint returns the whole list without `result_info` or supplies page numbers, totals and page counts on every page. Both passes use the same form. | Stop in 1 and at every later route read, including 5, 7 and Close. On route uncertainty after a route attempt use Close. Keep DNS until proof. |
 | P14 | The script's content endpoint binds the returned module bytes to a version id independently of the deployment reads. | 4, 7. Mark M-C inconclusive. Stop in Idle after bootstrap or Held after redeploy. |
 
 ## Findings against A2
@@ -1477,11 +1483,15 @@ coverage.
   origin. Assert no token in output even when errors reflect it. Test
   missing and expired tokens and denial at each endpoint. Require no
   Wrangler call or fallback to the deploy token.
-  Read every page of `/client/v4/zones/<zone>/workers/routes` twice.
-  Test truncation, skipped and repeated pages, duplicate ids, changing
-  totals or page counts and different lists at unchanged counts. Reject
-  a torn read without replacing the baseline. Test route id replacement,
-  wildcard and target change. For the fixed staging script under
+  Start both passes at `/client/v4/zones/<zone>/workers/routes` without
+  a query. Test the documented reply without `result_info` and a
+  paginated list with `?page=N` only from page 2. Reject partial paging
+  data and a switch between forms within or between passes. Test
+  truncation, skipped and repeated pages and changing totals or page
+  counts. In both forms test duplicate ids and changes to routing
+  fields at unchanged counts. Reject a torn read without replacing the
+  baseline. Test route id replacement, wildcard and target change.
+  For the fixed staging script under
   `/client/v4/accounts/<account>/workers/scripts/ironafs-site-staging`
   read `/deployments`, `/versions/<id>` and, for `bundle`, `/content`.
   Test split traffic, active change during read, wrong entry, missing

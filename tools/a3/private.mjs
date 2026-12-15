@@ -578,7 +578,7 @@ export async function apiGet(origin, path, { rules, etag, signal }, parse) {
   }
 }
 
-const routePage = /^\/client\/v4\/zones\/[a-f0-9]{32}\/workers\/routes\?page=[1-9]\d*$/;
+const routePage = /^\/client\/v4\/zones\/[a-f0-9]{32}\/workers\/routes(?:\?page=[1-9]\d*)?$/;
 const workerRead = new RegExp('^/client/v4/accounts/[a-f0-9]{32}/workers/scripts/ironafs-site-staging/(deployments|content|versions/' + uuid + ')$');
 
 // No configurable origin, redirect handling or credentials shared with

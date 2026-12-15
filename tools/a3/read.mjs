@@ -51,20 +51,27 @@ export async function submitRoutes(message, options) {
   return { count, delta, installed: present };
 }
 
-function json({ body }) {
-  const { success, result, result_info: info, errors, next } = JSON.parse(body);
+function json({ headers, body }, routes = false) {
+  const reply = JSON.parse(body);
+  if (routes) {
+    check(!headers.link);
+    check(Object.keys(reply).every(key => ['success', 'errors', 'messages', 'result', 'result_info'].includes(key)));
+  }
+  const { success, result, result_info: info, errors, next } = reply;
   check(success === true && (errors === undefined || (Array.isArray(errors) && !errors.length)) &&
     !next && !info?.cursor && !info?.cursors?.after);
   return { result, info };
 }
 
 async function routePages(get, zone) {
+  const path = '/client/v4/zones/' + zone + '/workers/routes';
   const pages = [];
   let total, count, received = 0;
   for (let page = 1; ; page++) {
-    const path = '/client/v4/zones/' + zone + '/workers/routes?page=' + page;
-    const { result, info } = await get(path, json);
-    check(Array.isArray(result) && info?.page === page);
+    const { result, info } = await get(page === 1 ? path : path + '?page=' + page, reply => json(reply, true));
+    check(Array.isArray(result));
+    if (page === 1 && info === undefined) return { paginated: false, pages: [result] };
+    check(info?.page === page);
     if (page === 1) {
       total = info.total_count;
       count = info.total_pages;
@@ -79,7 +86,7 @@ async function routePages(get, zone) {
     check(received < total);
   }
   check(received === total);
-  return pages;
+  return { paginated: true, pages };
 }
 
 function complete(reply) {
@@ -173,10 +180,10 @@ export function readCommand(args, options = {}) {
       const denied = () => { refusal = 'Read token expired or rejected. Stop the read.'; };
       const get = (path, parse) => readGet(path, { read, signal, denied }, parse);
       if (verb === 'routes') {
-        const pages = await routePages(get, zone);
-        check(same(pages, await routePages(get, zone)));
+        const first = await routePages(get, zone);
+        check(same(first, await routePages(get, zone)));
         refusal = 'Route comparison failed. Check the local read session and baseline.';
-        return submitRoutes({ mode, routes: pages.flat() }, { ...options, secrets: [zone, read], signal });
+        return submitRoutes({ mode, routes: first.pages.flat() }, { ...options, secrets: [zone, read], signal });
       }
       const unbound = () => {
         refusal = 'Bundle inconclusive. Content is not bound to the active version.';
