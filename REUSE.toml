@@ -29,6 +29,8 @@ path = [
   "playwright.config.mjs",
   "tsconfig.json",
   "wrangler.jsonc",
+  "tools/deploy/package.json",
+  "tools/deploy/package-lock.json",
   "brand/README.md",
   "brand/src/*.py",
   "brand/src/*.cjs",

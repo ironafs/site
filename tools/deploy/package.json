@@ -1,0 +1,9 @@
+{
+  "name": "ironafs-site-deploy",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "description": "The deploy job's own wrangler, installed apart from the site's build.",
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
+}
