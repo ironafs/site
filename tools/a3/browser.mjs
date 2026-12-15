@@ -561,11 +561,14 @@ export async function synthetic(mode, sites, { candidate } = {}) {
   }
 }
 
-function checkedAssets() {
-  const root = fileURLToPath(new URL('../../scratch/a3/', import.meta.url));
+export function checkedAssets(repo = fileURLToPath(new URL('../..', import.meta.url))) {
+  const scratch = join(repo, 'scratch');
+  const root = join(scratch, 'a3');
   const assets = join(root, 'candidate/assets');
   const inventory = join(root, 'inventory/inventory.json');
-  for (const dir of [root, join(root, 'candidate'), join(root, 'inventory')]) requireProof(lstatSync(dir).isDirectory());
+  for (const dir of [scratch, root, join(root, 'candidate'), join(root, 'inventory')]) {
+    requireProof(lstatSync(dir).isDirectory());
+  }
   requireProof(lstatSync(inventory).isFile());
   verifyInventory(assets, inventory);
   const paths = new Set(JSON.parse(readFileSync(inventory, 'utf8')).map(entry => entry.path));

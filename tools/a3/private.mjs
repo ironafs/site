@@ -26,7 +26,8 @@ export function assertPrivate(settings = process.env, options = process.execArgv
   const unsafe = ['DEBUG', 'PWDEBUG', 'NODE_OPTIONS', 'NODE_DEBUG', 'NODE_DEBUG_NATIVE',
     'SSLKEYLOGFILE', 'NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_EXTRA_CA_CERTS', 'NODE_USE_ENV_PROXY',
     'NODE_V8_COVERAGE', 'NODE_REDIRECT_WARNINGS', 'PLAYWRIGHT_DEBUG_LOG', 'CHROME_LOG_FILE',
-    'PW_CHROMIUM_ATTACH_TO_OTHER', 'PLAYWRIGHT_CHROMIUM_USE_HEADLESS_NEW'];
+    'PW_CHROMIUM_ATTACH_TO_OTHER', 'PLAYWRIGHT_CHROMIUM_USE_HEADLESS_NEW',
+    'SELENIUM_REMOTE_URL', 'SELENIUM_REMOTE_HEADERS', 'SELENIUM_REMOTE_CAPABILITIES'];
   requireValue(!unsafe.some(name => settings[name]) && !options.length);
 }
 
@@ -118,10 +119,11 @@ async function prompt(name, { input = process.stdin, output = process.stderr, si
 export async function withInputs(names, use, options = {}) {
   const values = {};
   try {
-    assertPrivate(process.env, []);
+    assertPrivate();
     for (const name of names) values[name] = await prompt(name, options);
     requireValue(!options.signal?.aborted);
-    return await use(values);
+    const secrets = Object.entries(values).filter(([name]) => name !== 'confirm').map(([, value]) => value);
+    return publicResult(await use(values), secrets);
   } catch {
     throw stopped();
   } finally {
@@ -186,10 +188,14 @@ export function headerEvidence(raw, locations = []) {
   return { fields, counts, withheld };
 }
 
-export function checkReflection(text) {
+export function checkReflection(text, secrets = []) {
   requireValue(typeof text === 'string');
   for (let i = 0; i < 5; i++) {
     requireValue(!/[a-f0-9]{64}/i.test(text));
+    for (const secret of secrets) {
+      const candidate = identifier.test(secret) ? text.toLowerCase() : text;
+      requireValue(!candidate.includes(secret));
+    }
     if (!/%[\da-f]{2}/i.test(text)) return;
     text = text.replace(/%([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
   }
@@ -231,7 +237,7 @@ export async function withReply(address, { gate, origin = staging, signal, timeo
   const chunks = [];
   let body;
   try {
-    assertPrivate(process.env, []);
+    assertPrivate();
     const url = new URL(address);
     const local = ['127.0.0.1', '[::1]'].includes(url.hostname);
     requireValue(url.origin === origin && !url.username && !url.password && !url.hash &&
@@ -266,7 +272,7 @@ export async function withReply(address, { gate, origin = staging, signal, timeo
 
 function childEnvironment(role, inputs, home, args, keyless) {
   requireValue(Object.getPrototypeOf(inputs) === Object.prototype);
-  const env = { PATH: process.env.PATH ?? '', HOME: home };
+  const env = { PATH: process.env.PATH ?? '', HOME: home, TMPDIR: home };
   const { gate, account, deploy, rules } = inputs;
   const allowed = {
     checker: ['gate'], rules: ['rules', 'gate'], wrangler: ['account', 'deploy'], dry: [], public: [],
@@ -303,8 +309,7 @@ function childEnvironment(role, inputs, home, args, keyless) {
 function publicResult(value, secrets) {
   if (value == null || typeof value === 'boolean' || Number.isFinite(value)) return value;
   if (typeof value === 'string') {
-    checkReflection(value);
-    requireValue(!secrets.some(secret => value.includes(secret)));
+    checkReflection(value, secrets);
     return value;
   }
   if (Array.isArray(value)) return value.map(item => publicResult(item, secrets));
@@ -320,7 +325,7 @@ function publicResult(value, secrets) {
 // pass along exec errors, which may contain arguments or captured output.
 export function child({ role, command = process.execPath, args, cwd, inputs = {}, temp, signal, timeout = 60_000, keyless = false }, parse) {
   return withHome(async home => {
-    assertPrivate(process.env, []);
+    assertPrivate();
     requireValue(!signal?.aborted && isAbsolute(cwd) && isAbsolute(command));
     const env = childEnvironment(role, inputs, home, args, keyless);
     const group = process.platform !== 'win32';

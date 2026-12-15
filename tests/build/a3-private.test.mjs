@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { randomBytes, createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { inspect } from 'node:util';
@@ -15,6 +18,12 @@ const credential = randomBytes(30).toString('base64url');
 const staging = 'https://staging.ironafs.org';
 const clean = value => [key, old, account, credential].every(secret => !inspect(value, { depth: null }).includes(secret));
 const refused = error => clean(error) && error.message === 'Private operation stopped';
+
+// The Node test runner adds its own flags. Model a plain invocation in
+// this test process and supply unexpected flags only in the refusal test.
+const runnerArgs = process.execArgv;
+test.before(() => { process.execArgv = []; });
+test.after(() => { process.execArgv = runnerArgs; });
 
 function terminal(...answers) {
   const input = new EventEmitter();
@@ -70,6 +79,34 @@ test('no echo, one prompt per private input, wiped on return', async () => {
   assert.equal(ok, true);
   assert.deepEqual(Object.keys(held), []);
   tty.check(4);
+});
+
+for (const [name, field, value, result] of [
+  ['current gate', 'gate', key, inputs => inputs.gate],
+  ['old gate', 'gate', key, () => ({ nested: [old] })],
+  ['account', 'account', account, inputs => ({ id: inputs.account })],
+  ['zone', 'zone', account, inputs => ({ [inputs.zone]: true })],
+  ['deploy', 'deploy', credential, inputs => [inputs.deploy]],
+  ['rules', 'rules', credential, inputs => inputs.rules],
+  ['buffer', 'gate', key, () => Buffer.from('bytes')],
+  ['input object', 'account', account, inputs => inputs],
+]) {
+  test('withInputs rejects ' + name + ' in a result', async () => {
+    const tty = terminal(value + '\r');
+    let called = false;
+    await assert.rejects(api.withInputs([field], inputs => {
+      called = true;
+      return result(inputs);
+    }, tty), refused);
+    assert.ok(called);
+    tty.check();
+  });
+}
+
+test('withInputs permits the public confirmation word', async () => {
+  const tty = terminal('continue\r');
+  assert.equal(await api.withInputs(['confirm'], inputs => inputs.confirm, tty), 'continue');
+  tty.check();
 });
 
 for (const [name, answer] of [
@@ -195,11 +232,91 @@ test('a real redirect never carries a gate to a secondary server', async t => {
   assert.equal(secondary, 0);
 });
 
+test('withReply refuses unapproved URLs before dispatch and wipes received chunks', async t => {
+  // Keep both transports offline even if a broken guard admits an external URL.
+  const chunks = [];
+  const request = () => {
+    const req = new EventEmitter();
+    const chunk = Buffer.from('ok');
+    chunks.push(chunk);
+    req.end = () => {
+      req.emit('response', Object.assign([chunk], { statusCode: 200, complete: true, rawHeaders: [] }));
+      req.emit('close');
+    };
+    return req;
+  };
+  t.mock.method(http, 'request', request);
+  t.mock.method(https, 'request', request);
+  syncBuiltinESMExports();
+  try {
+    const other = 'https://second.invalid';
+    const ws = 'ws://127.0.0.1';
+    for (const [address, origin] of [
+      [other], [other, other], [staging + '.invalid'], [staging + ':8443'],
+      ['https://user@staging.ironafs.org'], ['https://:pass@staging.ironafs.org'],
+      [staging + '/#section'], ['http://staging.ironafs.org'], [ws, ws],
+    ]) {
+      await assert.rejects(api.withReply(address, { gate: key, origin }, () => true), refused);
+      assert.equal(chunks.length, 0);
+    }
+    for (const origin of ['http://127.0.0.1', 'https://127.0.0.1']) {
+      assert.ok(await api.withReply(origin, { gate: key, origin }, ({ body }) => body.toString() === 'ok'));
+    }
+    assert.equal(chunks.length, 2);
+    assert.ok(chunks.every(chunk => chunk.every(byte => byte === 0)));
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+for (const result of ['safe', 'current', 'old', 'buffer', 'exception']) {
+  test('withReply filters the result and wipes the body for ' + result, async t => {
+    const origin = await server(t, (_, response) => response.end(key));
+    let held;
+    let matched = false;
+    const reply = api.withReply(origin, { gate: key, origin }, ({ body }) => {
+      held = body;
+      matched = body.toString() === key;
+      if (result === 'current') return { value: body.toString() };
+      if (result === 'old') return { value: [old] };
+      if (result === 'buffer') return body;
+      if (result === 'exception') throw { message: key, cause: old };
+      return { size: body.length };
+    });
+    if (result === 'safe') assert.deepEqual(await reply, { size: 64 });
+    else assert.ok(await reply.then(() => false, refused));
+    assert.ok(matched && held.every(byte => byte === 0));
+  });
+}
+
 function directory(t) {
   mkdirSync(join(root, 'scratch'), { recursive: true });
   const path = mkdtempSync(join(root, 'scratch/private-test-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   return path;
+}
+
+for (const name of ['withInputs', 'withReply', 'child']) {
+  test(name + ' refuses unexpected Node flags before use', async t => {
+    const cwd = directory(t);
+    const script = join(cwd, 'probe.mjs');
+    writeFileSync(script, "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'x')");
+    const tty = terminal(key + '\r');
+    let requests = 0;
+    const origin = await server(t, (_, response) => { requests++; response.end(); });
+    const run = {
+      withInputs: () => api.withInputs(['gate'], () => true, tty),
+      withReply: () => api.withReply(origin, { gate: key, origin }, () => true),
+      child: () => api.child({ role: 'public', args: [script], cwd, temp: cwd }, () => true),
+    };
+    process.execArgv.push('--trace-warnings');
+    try { await assert.rejects(run[name](), refused); }
+    finally { process.execArgv.pop(); }
+    assert.equal(tty.output.text, '');
+    assert.equal(requests, 0);
+    assert.equal(existsSync(join(cwd, 'ran')), false);
+  });
 }
 
 const digest = value => createHash('sha256').update(value).digest('base64url');
@@ -232,7 +349,8 @@ for (const [role, inputs, names] of [
     assert.ok(clean(result));
     assert.deepEqual(result.args, args.slice(1).map(digest));
     const metrics = ['wrangler', 'dry'].includes(role);
-    assert.deepEqual(result.names, ['PATH', 'HOME', ...names, ...(metrics ? ['WRANGLER_SEND_METRICS'] : [])].sort());
+    assert.deepEqual(result.names, ['PATH', 'HOME', 'TMPDIR', ...names, ...(metrics ? ['WRANGLER_SEND_METRICS'] : [])].sort());
+    assert.equal(result.values[result.names.indexOf('TMPDIR')], result.values[result.names.indexOf('HOME')]);
     assert.equal(result.metrics, metrics ? 'false' : undefined);
     for (const [i, value] of Object.values(inputs).entries()) assert.equal(result.values[result.names.indexOf(names[i])], digest(value));
     assert.ok(held.every(byte => byte === 0));
@@ -240,13 +358,31 @@ for (const [role, inputs, names] of [
   });
 }
 
-test('child refuses mixed roles, invalid inputs, unapproved origins and secrets in arguments before spawn', async t => {
+for (const [reason, args, gate = key, keyless = false] of [
+  ['lookalike', [staging + '.invalid', '--staging']],
+  ['downgrade', ['http://staging.ironafs.org', '--staging']],
+  ['malformed gate', [staging, '--staging'], old.slice(1)],
+  ['--connect', [staging, '--staging', '--connect', '127.0.0.1:443']],
+  ['--local', [staging, '--staging', '--local']],
+  ['missing --staging', [staging]],
+  ['keyless --header-env', [staging, '--staging', '--header-env', 'STAGING_GATE_KEY'], null, true],
+]) {
+  test('checker refuses ' + reason + ' before spawn', async t => {
+    const cwd = directory(t);
+    const script = join(cwd, 'probe.mjs');
+    writeFileSync(script, "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'x')");
+    await assert.rejects(api.child({ role: 'checker', args: [script, ...args], cwd, temp: cwd,
+      inputs: keyless ? {} : { gate }, keyless }, () => true), refused);
+    assert.equal(existsSync(join(cwd, 'ran')), false);
+  });
+}
+
+test('child refuses mixed roles, invalid inputs and secrets in arguments before spawn', async t => {
   const cwd = directory(t);
   const script = join(cwd, 'probe.mjs');
   writeFileSync(script, "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'x')");
   for (const [role, inputs, arg] of [
-    ['checker', { gate: key }, staging + '.invalid'], ['checker', { gate: key }, 'http://staging.ironafs.org'],
-    ['rules', { rules: credential }, credential], ['public', {}, old], ['checker', { gate: old.slice(1) }, staging],
+    ['rules', { rules: credential }, credential], ['public', {}, old],
     ['wrangler', { deploy: credential, account, gate: key }, 'deploy'], ['public', { gate: key }, 'build'],
     ['dry', { deploy: credential }, 'deploy'], ['public', {}, '--inspect'], ['rules', { rules: credential }, '--trace-warnings'],
   ]) {
@@ -300,6 +436,28 @@ test('executable arguments and nested outputs cannot carry a reflected gate', as
   await assert.rejects(api.child({ role: 'public', cwd, temp: cwd, args: [script] }, () => ({ [key]: true })), refused);
 });
 
+const id = 'a' + account.slice(1);
+const encoded = value => '%' + value.charCodeAt(0).toString(16) + value.slice(1);
+for (const [name, reflected] of [
+  ['uppercase id', id.toUpperCase()],
+  ['encoded uppercase id', encoded(id.toUpperCase())],
+  ['encoded credential', encoded(credential)],
+  ['twice encoded credential', encodeURIComponent(encoded(credential))],
+]) {
+  test('child rejects a reflected ' + name + ' in parsed output', async t => {
+    const cwd = directory(t);
+    const script = join(cwd, 'probe.mjs');
+    writeFileSync(script, "process.stdout.write('ready')");
+    let parsed = false;
+    const inputs = { account: id, deploy: credential };
+    await assert.rejects(api.child({ role: 'wrangler', args: [script], inputs, cwd, temp: cwd }, () => {
+      parsed = true;
+      return { nested: ['prefix ' + reflected] };
+    }), refused);
+    assert.ok(parsed);
+  });
+}
+
 test('private output is suppressed even when a child and parser both fail', async t => {
   const cwd = directory(t);
   const script = join(cwd, 'probe.mjs');
@@ -309,9 +467,9 @@ test('private output is suppressed even when a child and parser both fail', asyn
     "process.exitCode = 1;",
   ].join('\n'));
   const source = [
-    "import { child } from './tools/a3/private.mjs';",
+    "import { child } from '../../tools/a3/private.mjs';",
     "import { randomBytes } from 'node:crypto';",
-    "const [cwd, script] = process.argv.slice(1);",
+    "const [cwd, script] = process.argv.slice(2);",
     "const inputs = { gate: randomBytes(32).toString('hex') };",
     "const args = [script, 'https://staging.ironafs.org', '--staging'];",
     "let parsed = false;",
@@ -320,11 +478,12 @@ test('private output is suppressed even when a child and parser both fail', asyn
     "  throw { message: inputs.gate };",
     "}); } catch (error) { if (parsed && error.message === 'Private operation stopped') process.exitCode = 7; }",
   ].join('\n');
-  const result = await command(process.execPath, ['--input-type=module', '-e', source, cwd, script],
-    { cwd: root, env: { PATH: process.env.PATH } });
+  const runner = join(cwd, 'run.mjs');
+  writeFileSync(runner, source);
+  const result = await command(process.execPath, [runner, cwd, script], { cwd: root, env: {} });
   assert.equal(result.code, 7);
   assert.ok(!result.stdout && !result.stderr);
-  assert.deepEqual(readdirSync(cwd), ['probe.mjs']);
+  assert.deepEqual(readdirSync(cwd).sort(), ['probe.mjs', 'run.mjs']);
 });
 
 test('inherited properties and private bytes cannot escape the child boundary', async t => {
@@ -353,3 +512,9 @@ test('debugging or inherited browser flags stop private operation setup', () => 
     assert.throws(() => api.assertPrivate({ [name]: '1' }, []), refused);
   }
 });
+
+for (const name of ['SELENIUM_REMOTE_URL', 'SELENIUM_REMOTE_HEADERS', 'SELENIUM_REMOTE_CAPABILITIES']) {
+  test('private operation refuses ' + name, () => {
+    assert.throws(() => api.assertPrivate({ [name]: '1' }, []), refused);
+  });
+}

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomBytes, X509Certificate } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import test from 'node:test';
 import { allFiles, dist, read } from './lib.mjs';
-import { root } from '../fixtures/deploy.mjs';
+import { root, temp } from '../fixtures/deploy.mjs';
+import { assetInventory } from '../../tools/deploy/files.mjs';
 import * as browser from '../../tools/a3/browser.mjs';
 import * as fixture from '../fixtures/a3-redirect.mjs';
 
@@ -35,6 +36,25 @@ test('ephemeral TLS certificates match their pins and are distinct across listen
   assert.notEqual(a.pin, b.pin);
 });
 
+for (const path of ['scratch', 'scratch/a3']) {
+  test('checked assets reject a symlink at ' + path, t => {
+    const repo = temp(t);
+    const assets = join(repo, 'scratch/a3/candidate/assets');
+    const inventory = join(repo, 'scratch/a3/inventory');
+    mkdirSync(assets, { recursive: true });
+    mkdirSync(inventory);
+    writeFileSync(join(assets, '404.html'), body);
+    writeFileSync(join(assets, '_headers'), '');
+    writeFileSync(join(inventory, 'inventory.json'), JSON.stringify(assetInventory(assets)));
+    assert.ok(browser.checkedAssets(repo).candidate.equals(body));
+    const dir = join(repo, path);
+    const moved = join(repo, 'moved');
+    renameSync(dir, moved);
+    symlinkSync(moved, dir, 'dir');
+    assert.throws(() => browser.checkedAssets(repo), failure);
+  });
+}
+
 test('recording, proxy inheritance, service workers and crash reporting stay off, only analytics is visible', () => {
   for (const mode of ['analytics', 'cookies', 'misses', 'fixture']) {
     const { launch, context } = browser.browserOptions(mode, root);
@@ -45,7 +65,11 @@ test('recording, proxy inheritance, service workers and crash reporting stay off
     assert.equal(context.acceptDownloads, false);
     assert.ok(!context.recordHar && !context.recordVideo && !context.ignoreHTTPSErrors && !context.extraHTTPHeaders);
     assert.ok(!launch.tracesDir && !launch.logger && !launch.proxy);
-    assert.ok(launch.args.includes('--disable-crash-reporter') && launch.args.includes('--disable-breakpad'));
+    for (const flag of ['--no-proxy-server', '--disable-quic', '--disable-background-networking',
+      '--disable-crash-reporter', '--disable-breakpad', '--disable-crashpad', '--disable-logging']) {
+      assert.ok(launch.args.includes(flag), flag);
+    }
+    assert.ok(launch.ignoreDefaultArgs.includes('--disable-popup-blocking'));
     assert.ok(launch.args.every(arg => !/ignore-certificate|net-log|enable-logging/.test(arg)));
     assert.ok(Object.keys(launch.env).every(name => ['HOME', 'PATH', 'TMPDIR', 'DISPLAY', 'XAUTHORITY'].includes(name)));
   }
@@ -306,15 +330,23 @@ test('cookie comparisons distinguish dotted Domain, host-only, lost, changed and
   assert.ok(!browser.sameJar([...expected, expected[0]], expected));
 });
 
-test('analytics blocks early requests, wrong destination, scheme, port, lookalike and header reflection', async () => {
-  for (const url of [tag, collectors[0] + '/g/collect', second, stage + '.invalid/', 'https://www.google-analytics.com:8443/',
-    'https://www.google-analytics.com.invalid/', 'http://www.google-analytics.com/', 'https://www.googletagmanager.com/g/collect']) {
+for (const [reason, url, allowed = true, headers = {}] of [
+  ['early tag', tag, false], ['early collection', collectors[0] + '/g/collect', false],
+  ['wrong destination', second + '/g/collect'], ['staging lookalike', stage + '.invalid/'],
+  ['alternate port', 'https://www.google-analytics.com:8443/g/collect'],
+  ['collector lookalike', 'https://www.google-analytics.com.invalid/g/collect'],
+  ['downgrade', 'http://www.google-analytics.com/g/collect'],
+  ['collection at tag origin', 'https://www.googletagmanager.com/g/collect'],
+  ['reflected header', collectors[0] + '/g/collect', true, { 'X-Other': key }],
+]) {
+  test('analytics blocks ' + reason, async () => {
     const { state, pause } = await session('analytics');
-    state.allowed = url !== tag && url !== collectors[0] + '/g/collect';
-    assert.equal((await pause(url, { type: 'Script' })).method, 'Fetch.failRequest');
+    state.allowed = allowed;
+    const request = url === tag ? { type: 'Script' } : { type: 'Ping', method: 'POST', headers };
+    assert.equal((await pause(url, request)).method, 'Fetch.failRequest');
     assert.throws(state.check, failure);
-  }
-});
+  });
+}
 
 const view = 'en=page_view&tid=G-RZM2LM714L&dl=' + encodeURIComponent(stage + path);
 for (const fault of ['none', 'GET', 'stream', 'event', 'location', 'duplicate', 'no tag', 'failed tag',
