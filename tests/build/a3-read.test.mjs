@@ -168,6 +168,14 @@ test('API errors on HTTP success cannot supply a route baseline', async t => {
   assert.equal(messages.length, 0);
 });
 
+test('routes accept the documented unpaginated envelope', async t => {
+  const { run, state, calls, messages } = await fixture(t);
+  state.unpaginated = true;
+  assert.deepEqual(await run('routes', 'empty'), { count: 1, installed: false, delta: 0 });
+  assert.deepEqual(calls, [routes, routes]);
+  assert.deepEqual(messages, [{ mode: 'empty', routes: [other] }]);
+});
+
 test('routes read the documented unpaginated reply twice and still enforce the zone', async t => {
   const { run, state, calls, messages } = await fixture(t);
   state.unpaginated = true;
@@ -195,10 +203,20 @@ test('routes reject a changed script on the second unpaginated read before IPC',
   assert.equal(messages.length, 0);
 });
 
+test('unpaginated routes reject a Link response header before IPC', async t => {
+  const { run, state, calls, messages } = await fixture(t);
+  state.unpaginated = true;
+  state.respond = (_, reply) => { reply.setHeader('Link', '<' + secondPage + '>; rel="next"'); };
+  await assert.rejects(run('routes', 'empty'), refused);
+  assert.deepEqual(calls, [routes]);
+  assert.equal(messages.length, 0);
+});
+
 for (const [fault, change] of [
   ['a non-array result', reply => { reply.result = other; }],
   ['duplicate ids', reply => { reply.result = [other, other]; }],
   ['a next link', reply => { reply.next = 'more'; }],
+  ['an unknown top-level key', reply => { reply.has_more = false; }],
 ]) {
   test('unpaginated routes reject ' + fault + ' before IPC', async t => {
     const { run, state, messages } = await fixture(t);

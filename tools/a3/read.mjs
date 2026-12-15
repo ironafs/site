@@ -51,8 +51,13 @@ export async function submitRoutes(message, options) {
   return { count, delta, installed: present };
 }
 
-function json({ body }) {
-  const { success, result, result_info: info, errors, next } = JSON.parse(body);
+function json({ headers, body }, routes = false) {
+  const reply = JSON.parse(body);
+  if (routes) {
+    check(!headers.link);
+    check(Object.keys(reply).every(key => ['success', 'errors', 'messages', 'result', 'result_info'].includes(key)));
+  }
+  const { success, result, result_info: info, errors, next } = reply;
   check(success === true && (errors === undefined || (Array.isArray(errors) && !errors.length)) &&
     !next && !info?.cursor && !info?.cursors?.after);
   return { result, info };
@@ -63,7 +68,7 @@ async function routePages(get, zone) {
   const pages = [];
   let total, count, received = 0;
   for (let page = 1; ; page++) {
-    const { result, info } = await get(page === 1 ? path : path + '?page=' + page, json);
+    const { result, info } = await get(page === 1 ? path : path + '?page=' + page, reply => json(reply, true));
     check(Array.isArray(result));
     if (page === 1 && info === undefined) return { paginated: false, pages: [result] };
     check(info?.page === page);
