@@ -2,9 +2,11 @@ import { spawn } from 'node:child_process';
 import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request as http } from 'node:http';
 import { request as https } from 'node:https';
-import { isIP } from 'node:net';
+import { connect as tcpConnect, isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { connect as tlsConnect } from 'node:tls';
+import { parseHead } from '../check-live.mjs';
 import { stagingGateHeader, stagingGateKeyPattern } from '../../src/hosting/headers.mjs';
 import contract from '../../tests/fixtures/hosting-contract.json' with { type: 'json' };
 import { shaPattern, uuid } from '../deploy/resolve.mjs';
@@ -295,13 +297,80 @@ async function receiveReply(address, { gate, origin, signal, timeout, tls }, use
   }
 }
 
-async function singleHop(url, { tls, headers, signal, timeout, limit }, parse) {
+// The HTTP client discards bytes after HEAD headers. Bound the entire
+// wire read, including the wait for EOF, before using the checker's parser.
+async function wireHead(url, { headers, signal, timeout }, use) {
+  const secure = url.protocol === 'https:';
+  const host = url.hostname;
+  const socket = secure
+    ? tlsConnect({ host, port: 443, servername: host, rejectUnauthorized: true, ALPNProtocols: ['http/1.1'], signal })
+    : tcpConnect({ host, port: Number(url.port), signal });
+  const timer = setTimeout(() => socket.destroy(stopped()), timeout);
+  const chunks = [];
+  let wire;
+  let length = 0;
+  try {
+    socket.once(secure ? 'secureConnect' : 'connect', () => {
+      const fields = Object.entries(headers).map(([name, value]) => name + ': ' + value);
+      socket.write(['HEAD ' + url.pathname + ' HTTP/1.1', ...fields, '', ''].join('\r\n'));
+    });
+    for await (const chunk of socket) {
+      chunks.push(chunk);
+      length += chunk.length;
+      requireValue(length <= 1024 * 1024);
+    }
+    requireValue(socket.readableEnded);
+    wire = Buffer.concat(chunks);
+    const reply = parseHead(wire);
+    requireValue(status(reply.status) && reply.status >= 200);
+    return await use(reply);
+  } finally {
+    clearTimeout(timer);
+    socket.destroy();
+    wire?.fill(0);
+    for (const chunk of chunks) chunk.fill(0);
+  }
+}
+
+export async function probeReply(path, { gate, keyless, method, extra = {}, signal, fixture }, use) {
+  try {
+    assertPrivate();
+    requireValue(!signal?.aborted && ['GET', 'HEAD', 'POST', 'PUT', 'OPTIONS'].includes(method));
+    const target = checkedURL(staging + path);
+    requireValue(target.origin === staging && target.pathname === path && /^\/[a-zA-Z0-9_./-]*$/.test(path) &&
+      !path.startsWith('//') && !path.includes('..'));
+    const url = fixture === undefined ? target : new URL(fixture + path);
+    requireValue(fixture === undefined || (url.origin === fixture && url.protocol === 'http:' &&
+      url.hostname === '127.0.0.1' && url.port && !url.username && !url.password));
+    const headers = { Host: target.hostname, Connection: 'close', 'Accept-Encoding': 'identity' };
+    for (const [name, value] of Object.entries(extra)) {
+      requireValue(['CF-IPCountry', 'X-Forwarded-For', 'X-IronAFS-A3-Probe', 'Accept', 'Sec-Fetch-Mode',
+        'Sec-Fetch-Dest'].includes(name) && /^[ -~]+$/.test(value));
+      checkReflection(value);
+      headers[name] = value;
+    }
+    if (keyless) requireValue(gate === undefined);
+    else for (const field of gateHeaders({ url: target.href }, gate)) headers[field.name] = field.value;
+    const consume = async reply => publicResult(await use(reply), gate ? [gate] : []);
+    const options = { headers, method, signal, timeout: 10_000, limit: 25 };
+    if (method === 'HEAD') return await wireHead(url, options, consume);
+    return await singleHop(url, options, (response, body) => {
+      requireValue(!response.rawTrailers.length);
+      return consume({ status: response.statusCode, rawHeaders: response.rawHeaders, body });
+    });
+  } catch {
+    throw stopped();
+  }
+}
+
+async function singleHop(url, { tls, headers, signal, timeout, limit, method }, parse) {
   const chunks = [];
   let body;
   try {
     const request = url.protocol === 'https:' ? https : http;
     const response = await new Promise((resolve, reject) => {
-      const req = request(url, { ...tls, agent: false, signal, headers, rejectUnauthorized: true });
+      const req = request(url, { ...tls, agent: false, signal, headers, method, rejectUnauthorized: true });
+      if (method) req.maxHeadersCount = 0;
       const timer = setTimeout(() => req.destroy(stopped()), timeout);
       req.once('close', () => clearTimeout(timer));
       req.once('error', reject);
@@ -329,7 +398,7 @@ function childEnvironment(role, inputs, home, args, keyless) {
   const { gate, account, deploy, rules } = inputs;
   const allowed = {
     checker: ['gate'], rules: ['rules', 'gate'], wrangler: ['account', 'deploy'], dry: [], public: [],
-    checkout: [], unpack: [],
+    checkout: [], fixture: [], unpack: [],
   };
   requireValue(Object.hasOwn(allowed, role));
   for (const [name, value] of Object.entries(inputs)) {
@@ -399,6 +468,26 @@ export function child({ role, command = process.execPath, args, cwd, inputs = {}
       requireValue(command === '/usr/bin/git' && args[0] === command &&
         ['rev-parse --verify HEAD^{commit}', 'status --porcelain --untracked-files=normal'].includes(args.slice(1).join(' ')));
       args = args.slice(1);
+    }
+    if (role === 'fixture') {
+      requireValue(command === '/usr/bin/git' && args[0] === command);
+      args = args.slice(1);
+      const [verb, ...rest] = args;
+      const kinds = ['rate', 'marker', 'absent', 'present'];
+      const input = path => ['worker/index.mjs', 'tools/a3/fixture.json'].includes(path) ||
+        /^public\/(?:_astro\/)?a3-[a-f0-9]{40}\.txt$/.test(path);
+      requireValue(
+        (verb === 'worktree' && rest.length === 5 && rest[0] === 'add' && rest[1] === '-b' &&
+          kinds.some(kind => rest[2] === 'a3-' + kind && rest[3] === join(cwd, 'scratch/a3', kind)) &&
+          shaPattern.test(rest[4])) ||
+        (verb === 'add' && rest[0] === '--' && rest.length > 1 && rest.slice(1).every(input)) ||
+        (verb === 'rev-list' && rest.join(' ') === '--parents --max-count=1 HEAD') ||
+        (verb === 'diff' && rest.length === 7 && rest.slice(0, 4).join(' ') === '--no-ext-diff --no-renames --name-only -z' &&
+          rest.slice(4, 6).every(sha => shaPattern.test(sha)) && rest[6] === '--') ||
+        (verb === 'ls-tree' && rest[0] === '-z' && shaPattern.test(rest[1]) && rest[2] === '--' &&
+          rest.length > 3 && rest.slice(3).every(path => input(path) ||
+            ['wrangler.jsonc', 'src/hosting/headers.mjs', 'src/hosting/policy.mjs'].includes(path))) ||
+        (verb === 'log' && rest.join(' ') === '-1 --format=%(trailers:key=Assisted-by) -- tools/a3/hand.mjs'));
     }
     if (role === 'unpack') {
       requireValue(command === '/usr/bin/python3' && args.length === 3 && args[0].endsWith('/tools/deploy/unpack.py') &&

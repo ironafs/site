@@ -55,6 +55,8 @@ function candidateProbes(dist) {
   return probes;
 }
 
+export { candidateProbes, parseHead, spoofed };
+
 const hostname = url => url.hostname.replace(/^\[|\]$/g, '');
 const loopback = host => ['127.0.0.1', '::1', 'localhost'].includes(host);
 

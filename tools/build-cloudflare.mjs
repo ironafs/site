@@ -39,7 +39,7 @@ export function validateHeaders(rules) {
   }).join('\n') + '\n';
 }
 
-function assembleCloudflare(source, target, manifest) {
+export function assembleCloudflare(source, target, manifest) {
   const inventory = readdirSync(source, { recursive: true, withFileTypes: true })
     .filter(entry => {
       if (entry.name.startsWith('.')) throw new Error('The Cloudflare build cannot include dot-files');

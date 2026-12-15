@@ -10,7 +10,7 @@ import { apiGet, child, choice, evidence, operation, publicResult, withHome } fr
 import { budget, watchCommand, watcher } from './watch.mjs';
 import golden from '../../tests/fixtures/staging-wrangler.json' with { type: 'json' };
 
-export { budget, watcher };
+export { budget, watcher, checked, digest, head, localHead, manifest, protectedInputs, workspace };
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const repository = 'ironafs/site';
 const check = ok => { if (!ok) throw new Error('Candidate incomplete'); };
@@ -212,19 +212,26 @@ export function dryBundle(repo = root) {
   return publicResult(result);
 }
 
+export function pinnedWrangler(repo) {
+  check(read(ordinaryFile(repo, 'tools/deploy/node_modules/wrangler/package.json')).version === '4.173.1');
+  return ordinaryFile(repo, wrangler);
+}
+
+export async function guardedDry({ repo, execute = child, signal }, cwd, temp) {
+  const args = [pinnedWrangler(repo), 'deploy', '--config', join(cwd, 'wrangler.json'),
+    '--dry-run', '--outdir', join(temp, 'out')];
+  await execute({ role: 'dry', cwd, args, guard: ordinaryFile(repo, guard), signal },
+    ({ code }) => { check(code === 0); return true; });
+}
+
 async function dry(options, selected) {
-  const { repo, execute = child, signal } = options;
+  const { repo, signal } = options;
   const dir = workspace(repo);
   const receipt = checked(repo, dir);
   check(sameIdentity(receipt.identity, selected.identity) &&
-    same(receipt.archives, selected.artifacts.map(item => item.digest)) &&
-    read(ordinaryFile(repo, 'tools/deploy/node_modules/wrangler/package.json')).version === '4.173.1');
+    same(receipt.archives, selected.artifacts.map(item => item.digest)));
   return withHome(async temp => {
-    const cwd = join(dir, 'candidate');
-    const args = [ordinaryFile(repo, wrangler), 'deploy', '--config', join(cwd, 'wrangler.json'),
-      '--dry-run', '--outdir', join(temp, 'out')];
-    await execute({ role: 'dry', cwd, args, guard: ordinaryFile(repo, guard), signal },
-      ({ code }) => { check(code === 0); return true; });
+    await guardedDry(options, join(dir, 'candidate'), temp);
     check(same(receipt, checked(repo, dir)) && !signal.aborted);
     const result = manifest(temp, receipt);
     writeFileSync(join(temp, 'bundle.json'), JSON.stringify({ receipt, result }), { flag: 'wx' });

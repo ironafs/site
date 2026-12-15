@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
 import { evidence, operation, profileGet, withInputs } from './private.mjs';
 import { exchange, hold, listen } from './session.mjs';
+import { httpComparison } from './http.mjs';
 import { dryBundle } from './candidate.mjs';
 
 const script = 'ironafs-site-staging';
@@ -24,9 +25,11 @@ function validate({ mode, routes, ...extra }) {
 }
 
 function comparison() {
+  const compareHttp = httpComparison();
   let baseline;
   const others = routes => routes.filter(route => route.pattern !== pattern);
   return message => {
+    if (Object.hasOwn(message, 'observation')) return compareHttp(message);
     validate(message);
     const { mode, routes } = message;
     const present = routes.some(route => route.pattern === pattern);
