@@ -5,17 +5,10 @@ import { extname, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { createGzip } from 'node:zlib';
+import { securityHeaders } from '../../src/hosting/headers.mjs';
+import { policyBodies, policyMediaType, policyPath } from '../../src/hosting/policy.mjs';
 
 const root = fileURLToPath(new URL('../../dist/', import.meta.url));
-const csp = "default-src 'self'; script-src 'self' https://www.googletagmanager.com; style-src 'self'; img-src 'self' data: https://www.google-analytics.com https://region1.google-analytics.com https://www.googletagmanager.com; font-src 'self'; connect-src 'self' https://www.google-analytics.com https://region1.google-analytics.com https://www.googletagmanager.com; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const headers = {
-  'Content-Security-Policy': csp,
-  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'strict-origin-when-cross-origin',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-  'Cross-Origin-Opener-Policy': 'same-origin',
-};
 const types = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -48,10 +41,18 @@ function acceptsGzip(header = '') {
 }
 
 createServer(async (request, response) => {
-  for (const [name, value] of Object.entries(headers)) response.setHeader(name, value);
+  for (const [name, value] of Object.entries(securityHeaders)) response.setHeader(name, value);
 
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+    if (pathname === policyPath && request.headers.referer?.endsWith('/privacy/?policy=redirect')) {
+      response.writeHead(307, { Location: '/privacy/policy-target' }).end();
+      return;
+    }
+    if (pathname === '/privacy/policy-target') {
+      response.writeHead(200, { 'Content-Type': policyMediaType }).end(policyBodies.US);
+      return;
+    }
     const path = resolve(root, `.${pathname}`);
     const inside = path === resolve(root) || path.startsWith(`${resolve(root)}${sep}`);
     let file;

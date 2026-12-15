@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
@@ -33,7 +35,8 @@ jobs:
   # The browser suite, split across jobs. A hero intro runs on software GL, and one 1440x900 scene keeps a 2-core
   # runner busy: the chromium-desktop slices run one test at a time (two scenes at once starved each other into
   # timeouts), and are split by spec so each stays well under its timeout; so does chromium-phone (its frame-rate
-  # specs need the CPU). Every spec runs on chromium-desktop, where the story's enhanced assertions live, and
+  # specs need the CPU). The host-specific cookie spec runs on chromium-hosts. The other specs run on
+  # chromium-desktop, where the story's enhanced assertions live, and
   # tests/build/ci-matrix.test.mjs fails when any test of any project runs in no slice. Specs are named by path
   # (`tests/e2e/x.spec.mjs`): Playwright reads each name as a pattern, and a bare `layout` also selects layout-v2.
   # Sizes, one worker, measured locally on 2026-11-22 (a 2-core runner takes about 2-3x): console clearance 220 s in
@@ -77,6 +80,9 @@ jobs:
           - name: chromium-desktop, privacy
             browser: chromium
             args: --project=chromium-desktop --workers=1 tests/e2e/privacy.spec.mjs
+          - name: chromium-hosts, cookie isolation
+            browser: chromium
+            args: --project=chromium-hosts --workers=1 tests/e2e/cookie-hosts.spec.mjs
           - name: chromium-desktop, layout and budgets
             browser: chromium
             args: --project=chromium-desktop --workers=1 tests/e2e/layout-v2.spec.mjs tests/e2e/budgets.spec.mjs

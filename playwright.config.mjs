@@ -5,6 +5,7 @@ const chromium = {
   browserName: 'chromium',
   launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] },
 };
+const testIgnore = ['cookie-hosts.spec.mjs'];
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -22,11 +23,21 @@ export default defineConfig({
     {
       name: 'chromium-nowebgl',
       testMatch: ['hero-shell.spec.mjs', 'rustword.spec.mjs'],
+      testIgnore,
       use: { browserName: 'chromium', launchOptions: { args: ['--disable-gpu', '--disable-webgl'] }, viewport: { width: 1440, height: 900 } },
     },
-    { name: 'chromium-desktop', use: { ...chromium, viewport: { width: 1440, height: 900 } } },
-    { name: 'webkit-desktop', use: { browserName: 'webkit', viewport: { width: 1440, height: 900 } } },
-    { name: 'chromium-phone', use: { ...chromium, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
-    { name: 'webkit-phone', use: { browserName: 'webkit', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
+    { name: 'chromium-desktop', testIgnore, use: { ...chromium, viewport: { width: 1440, height: 900 } } },
+    { name: 'webkit-desktop', testIgnore, use: { browserName: 'webkit', viewport: { width: 1440, height: 900 } } },
+    { name: 'chromium-phone', testIgnore, use: { ...chromium, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
+    { name: 'webkit-phone', testIgnore, use: { browserName: 'webkit', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
+    {
+      name: 'chromium-hosts',
+      testMatch: ['cookie-hosts.spec.mjs'],
+      use: {
+        ...chromium,
+        viewport: { width: 1440, height: 900 },
+        launchOptions: { args: [...chromium.launchOptions.args, '--no-proxy-server', '--host-resolver-rules=MAP *.ironafs.org 127.0.0.1'] },
+      },
+    },
   ],
 });
