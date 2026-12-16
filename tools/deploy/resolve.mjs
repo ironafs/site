@@ -87,27 +87,27 @@ export async function resolveCandidate(client, expectedSha) {
     run.path === '.github/workflows/ci.yml' && run.status === 'completed' && run.conclusion === 'success' &&
     run.event === 'push' && run.head_branch === 'main' && run.head_repository?.full_name === client.repository &&
     run.head_sha === sha);
-  const identities = eligible.map(run => ({
+  const [newest] = eligible.map(run => ({
     run_id: numeric(run.id, 'run_id'), run_attempt: numeric(run.run_attempt, 'run_attempt'),
   })).sort((a, b) => Number(b.run_id) - Number(a.run_id));
-  for (const { run_id, run_attempt } of identities) {
-    const artifacts = await pages(client, '/actions/runs/' + run_id + '/artifacts', 'artifacts');
-    const named = prefix => artifacts.filter(artifact =>
-      artifact.name === prefix + '-' + sha + '-' + run_attempt && artifact.expired === false);
-    const assets = named('dist-cloudflare');
-    const inventory = named('inventory');
-    if (assets.length !== 1 || inventory.length !== 1) continue;
-    const result = {
-      sha, run_id, run_attempt,
-      assets_artifact_id: numeric(assets[0].id, 'assets_artifact_id'),
-      inventory_artifact_id: numeric(inventory[0].id, 'inventory_artifact_id'),
-    };
-    validateIdentity(result);
-    if (await mainHead(client) !== sha) throw new ResolutionError('The head of main moved during resolution');
-    return result;
+  if (!newest) throw new ResolutionError('The head of main has no successful CI push run');
+  const { run_id, run_attempt } = newest;
+  const artifacts = await pages(client, '/actions/runs/' + run_id + '/artifacts', 'artifacts');
+  const named = prefix => artifacts.filter(artifact =>
+    artifact.name === prefix + '-' + sha + '-' + run_attempt && artifact.expired === false);
+  const assets = named('dist-cloudflare');
+  const inventory = named('inventory');
+  if (assets.length !== 1 || inventory.length !== 1) {
+    throw new ResolutionError('Expected exactly one unexpired artifact of each kind for the latest CI attempt');
   }
-  if (!eligible.length) throw new ResolutionError('The head of main has no successful CI push run');
-  throw new ResolutionError('Expected exactly one unexpired artifact of each kind for the latest CI attempt');
+  const result = {
+    sha, run_id, run_attempt,
+    assets_artifact_id: numeric(assets[0].id, 'assets_artifact_id'),
+    inventory_artifact_id: numeric(inventory[0].id, 'inventory_artifact_id'),
+  };
+  validateIdentity(result);
+  if (await mainHead(client) !== sha) throw new ResolutionError('The head of main moved during resolution');
+  return result;
 }
 
 function identityLines(candidate) {

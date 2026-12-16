@@ -413,15 +413,25 @@ test('version parser refuses a missing, malformed or ambiguous version id', asyn
   }
 });
 
-for (const failWrangler of ['upload', 'deploy']) {
-  test('failed versions ' + failWrangler + ' stops before the next command', async t => {
-    const { run } = await fixture(t, { failWrangler });
-    const result = await run();
-    assert.equal(result.code, 1);
-    assert.deepEqual(result.calls.map(call => call.args[1]), failWrangler === 'upload' ? ['upload'] : ['upload', 'deploy']);
-    assert.equal(result.summary, '');
-  });
-}
+test('failed versions upload stops before the next command', async t => {
+  const { run } = await fixture(t, { failWrangler: 'upload' });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.deepEqual(result.calls.map(call => call.args[1]), ['upload']);
+  assert.equal(result.summary, '');
+});
+
+test('failed versions deploy reports the uploaded version and unknown activation before exiting 1', async t => {
+  const { run, checkedSha } = await fixture(t, { failWrangler: 'deploy' });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.deepEqual(result.calls.map(call => call.args[1]), ['upload', 'deploy']);
+  for (const item of [
+    'SHA: ' + checkedSha, 'CI run: 91', 'CI attempt: 2', 'Assets artifact: 101', 'Inventory artifact: 102',
+    'Wrangler: ' + pin, 'Worker version: ' + version,
+  ]) assert.ok(result.summary.split('\n').includes('- ' + item), item);
+  assert.match(result.summary, /activation result is unknown[^\n]*check the active version in the Cloudflare dashboard/i);
+});
 
 test('after activation every check writes a summary, failure exits 1 and rate limiting warns', async t => {
   for (const [checkCode, checkOutput, policy] of [

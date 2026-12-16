@@ -118,6 +118,16 @@ test('an older success cannot replace the latest attempt of the same run', async
   assert.deepEqual((await run()).values, { ...identity, run_attempt: '3', assets_artifact_id: '111', inventory_artifact_id: '112' });
 });
 
+test('an older successful run cannot supply artifacts missing from the newest successful run', async t => {
+  const { state, run } = await fixture(t);
+  state.runs = [workRun(), workRun(sha, { id: 92, run_attempt: 1 })];
+  state.onCall = (path, res) => {
+    if (path === '/actions/runs/92/artifacts') return res.writeHead(200).end(JSON.stringify({ artifacts: [] }));
+  };
+  refused(await run(), /Expected exactly one unexpired artifact of each kind for the latest CI attempt/);
+  assert.deepEqual(state.calls.map(call => call.path).filter(path => path.endsWith('/artifacts')), ['/actions/runs/92/artifacts']);
+});
+
 test('each malformed identity field fails without partial output', async t => {
   const { state, run } = await fixture(t);
   for (const [field, breakField] of Object.entries({

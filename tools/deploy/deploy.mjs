@@ -167,13 +167,7 @@ async function deploy(args) {
   await checkIdentity();
   const activation = await runWrangler('versions', 'deploy', version + '@100%', '--yes',
     '--config', config, '--message', identity.sha);
-  if (activation.code !== 0) throw new DeployError('Wrangler activation failed');
-
-  const check = await child(process.execPath, [join(trusted, 'tools/check-live.mjs'),
-    staging, '--staging', '--candidate', assets], candidate);
-  const last = check.stdout.trimEnd().split('\n').at(-1);
-  const policy = /^policy mode: (opt-in|opt-out|none succeeded)$/.exec(last)?.[1] ?? 'unavailable';
-  summary([
+  const summaryLines = [
     'Staging deploy', '',
     '- SHA: ' + identity.sha,
     '- CI run: ' + identity.run_id,
@@ -182,6 +176,18 @@ async function deploy(args) {
     '- Inventory artifact: ' + identity.inventory_artifact_id,
     '- Wrangler: ' + pin,
     '- Worker version: ' + version,
+  ];
+  if (activation.code !== 0) {
+    summary([...summaryLines, '- Activation result is unknown. Check the active version in the Cloudflare dashboard.'].join('\n'));
+    throw new DeployError('Wrangler activation failed');
+  }
+
+  const check = await child(process.execPath, [join(trusted, 'tools/check-live.mjs'),
+    staging, '--staging', '--candidate', assets], candidate);
+  const last = check.stdout.trimEnd().split('\n').at(-1);
+  const policy = /^policy mode: (opt-in|opt-out|none succeeded)$/.exec(last)?.[1] ?? 'unavailable';
+  summary([
+    ...summaryLines,
     '- check-live exit: ' + check.code,
     '- Policy mode: ' + policy,
   ].join('\n'));
