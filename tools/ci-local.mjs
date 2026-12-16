@@ -3,10 +3,10 @@
 // free port. Prints each slice's counts and exits non-zero when any test failed, or when a name filter matches no slice.
 //   PORT=4617 node tools/ci-local.mjs [--out <dir>] [name filter]
 //   PORT=4617 node tools/ci-local.mjs chromium-hosts
-// --hardware is the phone long-task gate, which CI's GPU-less runners cannot run: budgets.spec on
+// --hardware is the phone long-task and at-rest menu tap gate, which CI's GPU-less runners cannot run: budgets.spec on
 // chromium-phone with BUDGET_HW=1 (the host's GPU). It builds the checkout first (dist/ is untracked: an older build
 // would be measured under this commit's name), and fails if the build fails, the tree has uncommitted changes, HEAD
-// moves during the run, or the long-task test did not run and pass (not skipped, not filtered out). It prints the
+// moves during the run, or either test did not run and pass (not skipped, not filtered out). It prints the
 // commit the build was made from, the renderer, the browser and the measured values, for the PR.
 //   PORT=4617 node tools/ci-local.mjs --hardware
 import { spawnSync } from 'node:child_process';
@@ -63,13 +63,18 @@ if (hardware) {
     for (const child of suite.suites ?? []) walk(child);
   };
   for (const suite of report.suites) walk(suite);
-  const gate = results.filter(r => r.title.startsWith('hardware GL: long-task time'));
+  const gate = [
+    ['long-task', 'hardware GL: long-task time'],
+    ['at-rest tap', 'hardware GL: at rest'],
+  ].map(([name, prefix]) => ({ name, runs: results.filter(r => r.title.startsWith(prefix)) }));
   const moved = head() !== sha || uncommitted() !== dirty;
   console.log(`hardware gate: commit ${sha}, built from it by this run${dirty ? ' (with uncommitted changes)' : ''}${moved ? ' (the checkout changed during the run)' : ''}`);
   for (const r of results) console.log(`  ${r.status}: ${r.title}`);
-  for (const a of new Map(gate.flatMap(r => r.annotations).map(a => [`${a.type}\n${a.description}`, a])).values()) console.log(`  ${a.type}: ${a.description}`);
-  const ok = run.status === 0 && gate.length === 1 && gate[0].status === 'passed' && !dirty && !moved;
-  console.log(ok ? 'hardware gate: PASSED' : `hardware gate: FAILED (${gate.length ? `the long-task test ${gate[0].status}` : 'the long-task test did not run'}${dirty ? ', uncommitted changes' : ''}${moved ? ', the checkout changed' : ''})`);
+  const annotations = gate.flatMap(({ runs }) => runs.flatMap(r => r.annotations));
+  for (const a of new Map(annotations.map(a => [`${a.type}\n${a.description}`, a])).values()) console.log(`  ${a.type}: ${a.description}`);
+  const ok = run.status === 0 && gate.every(({ runs }) => runs.length === 1 && runs[0].status === 'passed') && !dirty && !moved;
+  const outcomes = gate.map(({ name, runs }) => `the ${name} test ${runs.map(r => r.status).join('/') || 'did not run'}`).join(', ');
+  console.log(ok ? 'hardware gate: PASSED' : `hardware gate: FAILED (${outcomes}${dirty ? ', uncommitted changes' : ''}${moved ? ', the checkout changed' : ''})`);
   process.exit(ok ? 0 : 1);
 }
 

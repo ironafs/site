@@ -7,13 +7,14 @@ import { warmUp } from './util.mjs';
 // tests/build/sizes.test.mjs.
 //
 // Two modes:
-// - By default (CI, every local run) the projects' software GL (SwiftShader) draws. LCP, CLS, the menu tap and the
-//   pictures are measured here.
-// - BUDGET_HW=1 selects the host's GPU (Metal on macOS, ANGLE on Vulkan elsewhere) and adds the long-task budget and a
-//   tap during the scene's build. Under software GL the GPU's work runs on the CPU and the main thread waits on it
-//   (the scene's start cost 1.2-2.0 s of long-task time on SwiftShader, 2026-11-22): that is the emulator's time, not a
-//   phone's, so outside this mode the long-task test is skipped, saying why. `node tools/ci-local.mjs --hardware`
-//   runs this mode and fails unless the long-task test ran and passed.
+// - By default (CI, every local run) the projects' software GL (SwiftShader) draws. LCP, CLS and the pictures are
+//   measured here.
+// - BUDGET_HW=1 selects the host's GPU (Metal on macOS, ANGLE on Vulkan elsewhere) and adds the long-task budget and
+//   the menu tap budgets at rest and during the scene's build. Under software GL the GPU's work runs on the CPU and
+//   the main thread waits on it (the scene's start cost 1.2-2.0 s of long-task time on SwiftShader, 2026-11-22):
+//   that is the emulator's time, not a phone's, so outside this mode the long-task test is skipped, saying why.
+//   `node tools/ci-local.mjs --hardware` runs this mode and fails unless both the long-task test and the at-rest tap
+//   test ran and passed.
 // Before each timed visit a throwaway generic page (not this site, and none of its shaders) warms the GPU process and
 // the rasterizer's shader cache, as a visitor's browser has them (util.mjs warmUp; ).
 const HW = !!process.env.BUDGET_HW;
@@ -107,6 +108,27 @@ const watchMenuEvents = () => {
   new PerformanceObserver(record).observe({ type: 'first-input', buffered: true });
 };
 
+async function tapMenuAtRest(page, info) {
+  await phoneProfile(page);
+  await page.addInitScript(watchMenuEvents);
+  await page.goto('/');
+  await page.waitForSelector('html[data-menu-ready]');
+  // The console sets this after the hero loader starts. The server-rendered hero is already cooled.
+  await expect(page.locator('html')).toHaveAttribute('data-intro', 'typing');
+  await expect(page.locator('#hero')).toHaveAttribute('data-phase', 'cooled', { timeout: 60_000 });
+  await page.locator('#menu-button').tap();
+  await expect(page.locator('#menu')).toHaveJSProperty('open', true);
+  // Event Timing measures from the input to the next paint after its handlers, the frame that shows the open dialog.
+  // The tap is the page's first input, so its `first-input` entry is reported even for a tap under 16 ms.
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 100)))));
+  const events = await page.evaluate(() => window.__events);
+  const durations = events.map(e => `${e.name} (${e.type}) ${e.duration} ms`).join(', ');
+  console.log(`menu tap: ${durations}`);
+  info.annotations.push({ type: 'menu tap', description: durations });
+  expect(events.filter(e => e.type === 'first-input'), 'the tap was measured (its first-input entry)').toHaveLength(1);
+  return events;
+}
+
 /** The renderer string of the hero's own WebGL context (its canvas returns the context it already has). */
 const heroRenderer = page => page.evaluate(() => {
   const gl = document.querySelector('#hero canvas.hero-canvas')?.getContext('webgl2');
@@ -152,24 +174,25 @@ test.describe('phone profile (chromium-phone, 4x CPU, Fast 4G, first visit, 3D i
     expect(perf.cls, 'CLS').toBeLessThanOrEqual(0.05);
   });
 
-  test('at rest after the intro, a tap on #menu-button paints the open dialog within 150 ms', async ({ page }) => {
+  // At the tap, all 20 hosted runs had no hero canvas. With 4x CPU slowdown, timings still ranged from 56 to 232 ms
+  // within one job and from 120 to 232 ms across runs. Local runs without WebGL took 48 to 64 ms, and on a fast
+  // machine with a live SwiftShader scene the tap took about 240 ms. The timing budget runs on the host GPU.
+  test('at rest after the intro, a tap on #menu-button opens the dialog and is measured', async ({ page }, info) => {
     test.setTimeout(90_000);
-    await phoneProfile(page);
-    await page.addInitScript(watchMenuEvents);
-    await page.goto('/');
-    await page.waitForSelector('html[data-menu-ready]');
-    // The console sets this after the hero loader starts. The server-rendered hero is already cooled.
-    await expect(page.locator('html')).toHaveAttribute('data-intro', 'typing');
-    await expect(page.locator('#hero')).toHaveAttribute('data-phase', 'cooled', { timeout: 60_000 });
-    await page.locator('#menu-button').tap();
-    await expect(page.locator('#menu')).toHaveJSProperty('open', true);
-    // Event Timing: from the input to the next paint after its handlers (the frame that shows the open dialog);
-    // events quicker than 16 ms are not reported as `event` entries, which is within budget too, but the tap is the
-    // page's first input, so its `first-input` entry is always there: no entry means nothing was measured.
-    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 100)))));
-    const events = await page.evaluate(() => window.__events);
-    console.log(`menu tap: ${events.map(e => `${e.name} (${e.type}) ${e.duration} ms`).join(', ')}`);
-    expect(events.filter(e => e.type === 'first-input'), 'the tap was measured (its first-input entry)').toHaveLength(1);
+    await tapMenuAtRest(page, info);
+  });
+
+  test('hardware GL: at rest after the intro, a tap on #menu-button paints the open dialog within 150 ms', async ({}, info) => {
+    test.skip(!HW, 'measured with the host GPU only (BUDGET_HW=1): software GL tap times vary with the runner');
+    test.setTimeout(90_000);
+    const { browser, page, firstVisit } = await coldPage(info);
+    const events = await tapMenuAtRest(page, info);
+    const renderer = await heroRenderer(page);
+    console.log(`menu tap renderer: ${renderer}`);
+    info.annotations.push({ type: 'renderer', description: renderer });
+    expect(isHardwareRenderer(renderer), `a known hardware GPU (add a new one to HARDWARE_GPU deliberately); renderer: "${renderer}"`).toBe(true);
+    firstVisit();
+    await browser.close();
     for (const e of events) expect(e.duration, e.name).toBeLessThanOrEqual(150);
   });
 
