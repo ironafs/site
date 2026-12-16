@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { noticeKey } from '../../src/data/analytics.ts';
+import { consent } from '../../src/content/privacy.ts';
 
 // The console opens in the first viewport. Scroll to the copy below the art and check every text line against
 // its actual backdrop. These checks run with the analytics notice dismissed so the screenshot samples the hero.
@@ -129,6 +130,17 @@ for (const width of [360, 180]) {
     await page.setViewportSize({ width, height: 640 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto('/');
+    // The walk starts from a settled page: web fonts in, the analytics policy check finished (its result replaces the
+    // notice's pending line, which can re-wrap the notice), and the notice's clearance (a ResizeObserver, a rendering
+    // update later) applied to the page's bottom padding. WebKit reveals a focused control at the next rendering
+    // update; a clearance change in that same update shortens the page and the reveal is lost.
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForFunction(pending => {
+      const notice = document.querySelector('[data-analytics-banner]');
+      if (!notice || notice.hidden || getComputedStyle(notice).position !== 'fixed') return true;
+      if (notice.querySelector('[data-analytics-notice-status]')?.textContent === pending) return false;
+      return parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--analytics-clearance')) === Math.ceil(notice.getBoundingClientRect().height);
+    }, consent.pending, { polling: 'raf' });
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     const result = await page.evaluate(async () => {
       const header = document.getElementById('site-header');

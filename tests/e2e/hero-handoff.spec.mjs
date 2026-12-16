@@ -138,9 +138,9 @@ test.describe('desktop, enhanced', () => {
   });
 
   test('the scene is never restarted: one canvas, no return to the chip, frames keep coming', async ({ page }) => {
-    // At about 0.1 s of scene time per second under software GL (hero-melt.spec.mjs),
-    // the intro can take over 120 s to cool. Keep one deadline for setup, scrolling and cooling.
-    test.setTimeout(180_000);
+    // Under software GL, the intro took about 135 s to cool on a hosted runner.
+    // Slower runners have exceeded the 180 s deadline. The 30 s poll below still catches a stalled clock.
+    test.setTimeout(300_000);
     // a first visit: the visitor scrolls during the intro, which plays on in the raised position
     await page.addInitScript(() => {
       window.__phases = [];

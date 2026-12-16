@@ -137,6 +137,8 @@ function draw(scene: HTMLElement): void {
   const route: Point[] = [];
   const visits: { el: HTMLElement; at: number }[] = [];
   const links: { path: SVGPathElement; label: HTMLElement; dot: HTMLElement; start: number; end: number }[] = [];
+  const css = sheet();
+  const rules: string[] = [];
   const names: string[] = [];
   let distance = 0;
   const add = (p: Point) => {
@@ -202,9 +204,8 @@ function draw(scene: HTMLElement): void {
       return `${(travelled / total * 100).toFixed(4)}% { transform: translate(${round(p[0])}px, ${round(p[1])}px); }`;
     });
     const name = `ember-${os}-${j}`;
-    const css = sheet();
     if (css) {
-      css.insertRule(`@keyframes ${name} { ${frames.join(' ')} }`, css.cssRules.length);
+      rules.push(`@keyframes ${name} { ${frames.join(' ')} }`);
       names.push(name);
       dot.style.setProperty('animation-name', `${name}, emberVisibility`);
     }
@@ -215,6 +216,9 @@ function draw(scene: HTMLElement): void {
     dot.style.setProperty('--ember-range', `contain ${startAt.toFixed(3)}% contain ${endAt.toFixed(3)}%`);
     links.push({ path, label, dot, start, end });
   });
+  // Finish measuring all boxes before changing the sheet. After a rule insertion WebKit can sample the
+  // scene's translate transition again, putting later boxes ahead of the scene origin measured above.
+  if (css) for (const rule of rules) css.insertRule(rule, css.cssRules.length);
   animationNames.set(scene, names);
 
   const base = (index * 100) / 3, span = 100 / 3;
