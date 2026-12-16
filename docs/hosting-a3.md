@@ -258,13 +258,12 @@ both before and after every step, subtest, dispatch and restore.
   message. Before and after each sample, **Owner** reads the four
   dashboard lists in 2. Require zero IP Access rules at zone scope and
   account scope (all websites), and zero Zone Lockdown and User Agent
-  Blocking rules for the zone. **Controller** runs
+  Blocking rules for the zone (P15). **Controller** runs
   `node tools/a3/read.mjs routes` and `node tools/a3/read.mjs active`
   before and after. Reconcile all reads. A non-empty or unverified list
-  makes the sample inconclusive (P15). Stop in **Held** with verified
-  ingress behind Z5. Use **Close** if ingress cannot be trusted.
-  During 5–6 take these readings in the order given there, with no delay
-  before M-E.
+  makes the sample inconclusive. Invoke **Close** immediately.
+  In 5–6 read the four lists before 5.1 and after `gate` in 6. Start
+  `gate` immediately after the route read in 5.4.
 - **Controller** runs `node tools/a3/candidate.mjs head`. Call its full
   SHA **H**. Require agreement with the local checkout and the owner's
   repository Code › main › latest commit. Require a successful completed
@@ -383,14 +382,18 @@ Leave room for one firewall, one cache and three response rules.
 Before the first `inspect`, **Owner** reads the four complete dashboard
 lists (P15). Expect zone › Security › WAF › Tools for zone IP Access,
 Zone Lockdown and User Agent Blocking. Expect Tools › IP Access rules ›
-All websites for account IP Access. Require zero rules in each
-list. **Controller** records the four counts only. Never record
-addresses, ranges, ASNs, countries or user agents.
+All websites for account IP Access. Require each list empty as in P15
+before any installation write. **Controller** records each count or
+status. Never record addresses, ranges, ASNs, countries, user agents or
+rule contents.
 
-At each check, stop in **Idle** for any rule of any action or if P15 is
-false or unknown. Stop before proceeding with any installation write.
-**Controller** records the stop before **Owner** removes any rule.
-Restart 2 from the beginning.
+At each four-list check, stop for any rule of any action or if P15 is
+false or unknown. Before ingress stop in **Idle**. From the first route
+attempt invoke **Close** immediately. **Controller** records the stop
+and the counts or statuses. **Owner** reviews the scope of any rule
+found, decides whether it may be removed and records the reason in the
+Record. If a rule must stay, keep the rehearsal stopped pending a
+reviewed amendment.
 
 ```sh
 node tools/a3/rules.mjs inspect
@@ -426,16 +429,18 @@ node tools/a3/rules.mjs inspect
   Save managed refs, order and projection equality, never expressions.
 
 After the final `inspect`, **Owner** repeats the four dashboard checks.
-**Owner** deletes the rules credential.
+**Owner** deletes the rules credential even on a stop.
 
 These are installation receipts. Before there is a Worker, record H and
 `no Worker yet`. Do not award a measurement. After 3, **Owner** repeats
 inspect and verify with a fresh one-day credential. Repeat the four
 dashboard checks before and after. Compare the same phase versions to
-the receipts, record H and the bootstrap id and delete the credential.
+the receipts and record H and the bootstrap id. Delete the credential
+even on a stop.
 Complete M-B only after 8–11 and 12. Any refusal, mismatch or unavailable
 evidence (P4, P15) stops in **Idle**. Preserve Z5 on a partial write.
-After review, re-plan against the actual state before retrying.
+After review, resume at the failed check. Keep any first pre-install
+receipt. Re-plan against the actual state before retrying a write.
 
 ## Dispatch
 
@@ -580,6 +585,10 @@ entry point and the original empty staging route read. Before adding a
 route, have the owner ready at the removal control with the read token
 available for the immediate checks.
 
+Before 5.1, **Owner** repeats the four dashboard checks in 2 (P15).
+Stop in **Idle** on a non-empty or unverified list. Add DNS only after
+all four checks pass.
+
 1. **Owner** opens `ironafs.org` › DNS › Records › Add record. Set type
    AAAA, name `staging`, value `100::`, proxy status Proxied, TTL Auto.
    Save. Refresh and verify that single record. Do not create a custom
@@ -654,6 +663,11 @@ policy. Record H, id, status matrix, attribution and body checks.
 A wrong outcome fails. An unclassified block, propagation uncertainty,
 429 or missing observation is inconclusive (P6, P7). Both invoke **Close**
 immediately. Do not wait for another deploy, DNS expiry or a second try.
+
+After `gate` and its attribution checks pass, **Owner** repeats the four
+dashboard checks in 2 before recording an M-E pass. A non-empty or
+unverified list makes M-E inconclusive (P15). Invoke **Close**
+immediately.
 
 ### Close
 
@@ -875,11 +889,13 @@ a fixture SHA, push a fixture or build in a credentialed process.
    Recheck H, CI identity, F and snapshots before both calls. Use only
    the unique validated upload id for activation. No other upload target.
 5. **Controller** repeats the route and active reads and `gate`.
-   **Owner** verifies 100% active, tag and message F. Record parent,
-   fixture SHA, inventory and bundle digests, id, commands, times and
-   comparisons. No intervening deploy or rule change. Failure or doubt
-   after any upload invokes Restore. If gate or route is suspect, Close
-   first. P1, P3, P5, P6, P12 and P13 apply.
+   **Owner** verifies 100% active, tag and message F and repeats the four
+   dashboard checks in 2. Invoke **Close** first on a non-empty or
+   unverified list (P15). Record parent, fixture SHA, inventory and
+   bundle digests, id, commands, times and comparisons. No intervening
+   deploy or rule change. Failure or doubt after any upload invokes
+   Restore. If gate or route is suspect, Close first. P1, P3, P5, P6,
+   P12, P13 and P15 apply.
 
 ### Restore
 
@@ -895,8 +911,10 @@ the original outcome separately. A successful restore cannot erase it.
    for that main SHA through `staging-manual`, bootstrap false. Never
    promote the old id by hand. **Controller** reads routes again.
 3. **Owner** verifies the new main version, SHA and 100% activation.
-   **Controller** repeats `gate`, `node tools/a3/http.mjs contract` and
-   `node tools/a3/http.mjs restored`. Require the unmodified policy,
+   **Controller** repeats `gate`. **Owner** repeats the four dashboard
+   checks in 2. Invoke **Close** under 4 on a non-empty or unverified
+   list (P15). **Controller** runs `node tools/a3/http.mjs contract`
+   and `node tools/a3/http.mjs restored`. Require the unmodified policy,
    absent fixture headers, normal OPTIONS 405 and both X paths back to
    404. In 12 run `restored` on both exits. Require unchanged routes.
    Record **restored SHA and version id** and check results in that
@@ -925,9 +943,10 @@ the cause of a future platform 429.
 
 Save F, id, method, marker presence, raw fields and status for each,
 then **Restore**. Wrong robots or a broken control fails. A 429 without
-the marker or unknown origin is inconclusive (P7). Stop in **Held**
-after restore. Combine these observations with 2, 8–10 and the Z4 result
-in 12 for M-B.
+the marker or unknown origin is inconclusive (P7). Stop in **Held** after
+Restore only with Z5 verified and the four lists verified empty at that
+restore (P15). Otherwise follow **Close** as in Restore. Combine these
+observations with 2, 8–10 and the Z4 result in 12 for M-B.
 
 ## 12. M5. Policy isolation and Z4
 
@@ -1224,8 +1243,9 @@ main deployment, the analytics exclusion, no links and both checks in
 the pause. **Owner** creates a fresh read token as in 1. **Controller**
 repeats the fixture and candidate checks in 0 and starts fresh read
 sessions with the owner. If evidence or a control is unavailable, stop
-in **Held**. Leave Z5 in place. A failed gate check always invokes
-**Close**.
+in **Held** only with Z5 verified and the four lists verified empty
+at that check (P15). Otherwise invoke **Close**. Leave Z5 in place.
+A failed gate check always invokes **Close**.
 
 ### Pause and drain
 
@@ -1280,9 +1300,11 @@ use this same procedure through the last empty check only.
 
 ### Change, verify and resume
 
-1. **Controller** uses `rearm` in 5 after the drain, then repeats 15
-   against the still-gated active version. **Owner** checks the empty
-   lists again and opens the reviewed retirement PR › checks and
+1. After the drain, **Owner** repeats the four dashboard checks in 2.
+   Invoke **Close** immediately on a non-empty or unverified list (P15).
+   **Controller** uses `rearm` in 5, then repeats 15 against the
+   still-gated active version. **Owner** checks the empty run lists
+   again and opens the reviewed retirement PR › checks and
    approvals › Squash and merge ›
    verify the approved message › Confirm. Require the ref
    `ironafs-staging-z5` moved from managed to retired, removal of the
@@ -1294,17 +1316,22 @@ use this same procedure through the last empty check only.
    edge session open. Repeat the drain. The merged SHA is now H for
    Dispatch. The still-active version must remain at the pre-merge
    SHA and id. Record both identities. Any drift, failed check or
-   inconclusive observation stops in **Held**. Recheck Off.
+   inconclusive observation stops in **Held** only with Z5 verified and
+   the four lists verified empty at that check (P15). Otherwise invoke
+   **Close**. Recheck Off.
 3. **Owner** uses a fresh one-day rules credential as in 1. From the
    reviewed merged checkout run `node tools/a3/rules.mjs plan`.
    Require just the Z5 retirement. No key input
-   to the rules tool for the retired list. **Controller** enters
-   `refresh`, then repeats the keyed **fresh pair** from 15 on the
-   still-active version. Both must pass immediately before removal or
-   stop in **Held**. From the first attempted removal any failure or
-   ambiguity invokes **Close**. Treat Z5 as retired only after verifying
-   its absence. If removal is uncertain, run `closed` with the key.
-   **Owner** runs
+   to the rules tool for the retired list. **Owner** repeats the four
+   dashboard checks in 2 before removal. Invoke **Close** immediately on
+   a non-empty or unverified list (P15). **Controller** enters `refresh`,
+   then repeats the keyed **fresh pair** from 15 on the still-active
+   version. Both must pass immediately before removal. On failure stop
+   in **Held** only with Z5 and the four empty lists verified at that
+   check. Otherwise invoke **Close**. From the first attempted removal
+   any failure or ambiguity invokes **Close**. Treat Z5 as retired only
+   after verifying its absence. If removal is uncertain, run `closed`
+   with the key. **Owner** runs
 
    ```sh
    node tools/a3/rules.mjs apply
@@ -1313,8 +1340,10 @@ use this same procedure through the last empty check only.
    ```
 
    Require apply and verify 0, Z5 absent, Z1–Z4 intact and all foreign
-   entries preserved. Delete the rules credential. **Controller**
-   verifies the route unchanged.
+   entries preserved. **Owner** repeats the four dashboard checks in 2.
+   Invoke **Close** immediately on a non-empty or unverified list (P15).
+   Delete the rules credential. **Controller** verifies the route
+   unchanged.
 4. **Owner**, Off, runs full Dispatch at the merged SHA, bootstrap false.
    Only this approved run is exempt from cancellation. Require the
    keyless staging hostname check to run and pass without a warning.
@@ -1351,6 +1380,7 @@ warning, substitute a local test or silently discard an attempt.
   drain and leave no route or DNS. Keep verified rules, including Z5,
   even after a partial apply. A Worker may exist without a route.
 - **Held.** Off, drained, verified Z5 and route, current version identified.
+  Z5 verification requires the four dashboard lists verified empty (P15).
   Restore any hand version by Restore. A failed ordinary check can
   leave the identified main deployment behind Z5. Mark it unchecked.
   No automatic rollback. Recheck the gate if it is in doubt or Close
@@ -1407,7 +1437,12 @@ signal. The time limits are rehearsal decisions.
 | P12 | The read token in 1 can be issued at the stated scope and expiry. Zone › Workers Routes › Read permits GET of the zone's routes. Account › Workers Scripts › Read permits GET of the staging script's deployments, version metadata with settings and module content. | Stop in 1 for issuance or routes, 3 for the active version, 4 for content and at every affected repeat, including Close and the drain in 19. Never add a permission. |
 | P13 | The zone routes endpoint returns the whole list without `result_info` or supplies page numbers, totals and page counts on every page. Both passes use the same form. | Stop in 1 and at every later route read, including 5, 7 and Close. On route uncertainty after a route attempt use Close. Keep DNS until proof. |
 | P14 | The script's content endpoint binds the returned module bytes to a version id independently of the deployment reads. | 4, 7. Mark M-C inconclusive. Stop in Idle after bootstrap or Held after redeploy. |
-| P15 | The dashboard lists zone and account IP Access rules, Zone Lockdown and User Agent Blocking completely. An empty list means no rule of that kind applies to the zone. These are the only non-ruleset features that let a request past custom rules. | Stop in 2 before any write and at every Gated check. Never infer emptiness from a missing view. |
+| P15 | The dashboard shows complete zone and account IP Access, Zone Lockdown and User Agent Blocking lists. Empty means no such rule applies to the zone. Only these non-ruleset features can bypass custom rules. | 2 before and after writes and after 3, 5–6, every Gated check, 11 Hand deployment, Restore in 11–13, 19. Stop in Idle before ingress. Close from the first route attempt. Never infer emptiness from a missing view. |
+
+**P15.** If the dashboard states that a feature is unavailable on this
+zone's plan, record `not offered on plan` and treat its list as empty.
+Require that statement on screen. A missing, failed or ambiguous view
+is `unknown`. Stop as above.
 
 ## Findings against A2
 
@@ -1599,6 +1634,7 @@ Scope names / bootstrap / mode / command kind / exit / warnings
 Inventory and module SHA-256 / dry comparison / validated version line
 Rule refs, order, counts, status and numeric code / unchanged foreign rules
 Counts for zone and account IP Access, Zone Lockdown and User Agent Blocking
+Dashboard list statuses / rule removal decision and reason
 Route pattern and target / delta and identity equality / pin count and checks
 Method, public test path, class, status / raw fields below / body check
 Exit class / spoof kind / mode / marker distinct count / effective Z4 action
