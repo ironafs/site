@@ -20,7 +20,10 @@ const pageErrors = page => {
 /** The poster, a complete console and cooled, with no canvas and no live scene. */
 async function expectFallback(page) {
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled', { timeout: 30_000 });
-  await expect(page.locator('#hero canvas')).toHaveCount(0, { timeout: 15_000 });
+  // Ending the scene removes the canvas and disposes the renderer in one task. Under software GL that dispose holds
+  // the main thread: about 0.55 s on a fast machine, 12 to 13 s on a hosted runner. Nothing can observe the removal
+  // until it finishes.
+  await expect(page.locator('#hero canvas')).toHaveCount(0, { timeout: 30_000 });
   await expect(hero(page)).not.toHaveAttribute('data-scene', /.*/);
   await expect.poll(() => posterOpacity(page)).toBe(1);
   await expect.poll(() => typed(page)).toEqual(LINES);
