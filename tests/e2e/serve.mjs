@@ -5,7 +5,7 @@ import { extname, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { createGzip } from 'node:zlib';
-import { securityHeaders } from '../../src/hosting/headers.mjs';
+import { policyHeaders, securityHeaders } from '../../src/hosting/headers.mjs';
 import { policyBodies, policyMediaType, policyPath } from '../../src/hosting/policy.mjs';
 
 const root = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -47,6 +47,11 @@ createServer(async (request, response) => {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
     if (pathname === policyPath && request.headers.referer?.endsWith('/privacy/?policy=redirect')) {
       response.writeHead(307, { Location: '/privacy/policy-target' }).end();
+      return;
+    }
+    if (pathname === policyPath) {
+      const country = request.headers.referer?.endsWith('/privacy/?policy=opt-out') ? 'US' : 'non-US';
+      response.writeHead(200, { ...policyHeaders, 'Content-Type': policyMediaType }).end(policyBodies[country]);
       return;
     }
     if (pathname === '/privacy/policy-target') {

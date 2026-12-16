@@ -2,52 +2,83 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { artifactsFor, command, githubFixture, lines, newer, node, repo, root, sha, temp, token, workRun } from '../fixtures/deploy.mjs';
+import { artifactsFor, command, githubFixture, lines, newer, node, repo, sha, temp, token, workRun } from '../fixtures/deploy.mjs';
 
 const identity = {
   sha, run_id: '91', run_attempt: '2', assets_artifact_id: '101', inventory_artifact_id: '102',
 };
-const ready = { deploy: 'true', ...identity, ready: 'true' };
 
 async function fixture(t) {
   const dir = temp(t);
   const { state, env: apiEnv } = await githubFixture(t);
   const output = join(dir, 'outputs');
   const summary = join(dir, 'summary');
-  const env = { ...apiEnv, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, DEPLOY_MODE: 'auto', WORKFLOW_SHA: sha };
-  const run = async (overrides, eligible = false) => {
+  const env = {
+    ...apiEnv, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary,
+    GITHUB_REF: 'refs/heads/main', GITHUB_SHA: sha, SHA: sha,
+  };
+  const run = async (overrides, args = []) => {
     for (const file of [output, summary]) writeFileSync(file, '');
-    const options = { env: { ...env, ...overrides } };
-    const result = eligible
-      ? await command('bash', [join(root, 'tools/deploy/eligible.sh')], options)
-      : await node('tools/deploy/resolve.mjs', [], options);
+    const result = await node('tools/deploy/resolve.mjs', args, { env: { ...env, ...overrides } });
     const raw = readFileSync(output, 'utf8');
-    return { ...result, raw, values: lines(raw), summary: readFileSync(summary, 'utf8') };
+    const message = readFileSync(summary, 'utf8');
+    assert.ok(![result.stdout, result.stderr, raw, message].some(text => text.includes(token)));
+    return { ...result, raw, values: lines(raw), summary: message };
   };
   return { state, run };
 }
 
-test('resolver selects head and only a completed successful CI push from this repository and main', async t => {
+function refused(result, reason) {
+  assert.equal(result.code, 1);
+  assert.equal(result.raw, '');
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, reason);
+}
+
+test('dispatch writes exactly the checked identity and shows it for approval', async t => {
   const { state, run } = await fixture(t);
-  const pass = await run({ UPSTREAM_SHA: newer });
+  const pass = await run();
   assert.equal(pass.code, 0, pass.stderr);
-  assert.deepEqual(pass.values, ready);
-  assert.ok(pass.raw.endsWith('ready=true\n'));
+  assert.deepEqual(pass.values, identity);
+  assert.ok(pass.summary.includes(pass.raw.trimEnd()));
   assert.deepEqual(state.calls.map(c => c.url), [
     '/repos/' + repo + '/git/ref/heads/main',
     '/repos/' + repo + '/actions/workflows/ci.yml/runs?head_sha=' + sha + '&per_page=100&page=1',
     '/repos/' + repo + '/actions/runs/91/artifacts?per_page=100&page=1',
+    '/repos/' + repo + '/git/ref/heads/main',
   ]);
   assert.ok(state.calls.every(c => c.headers.authorization === 'Bearer ' + token));
+});
+
+test('dispatch requires the main ref, a full lowercase SHA and the same workflow commit before lookup', async t => {
+  const { state, run } = await fixture(t);
+  refused(await run({ GITHUB_REF: 'refs/heads/other' }), /refs\/heads\/main/);
+  for (const SHA of [undefined, '', sha.slice(1), sha.toUpperCase(), sha + '\n', 'g'.repeat(40)]) {
+    refused(await run({ SHA, GITHUB_SHA: SHA }), /SHA/);
+  }
+  refused(await run({ GITHUB_SHA: newer }), /workflow/);
+  refused(await run({}, ['--head']), /arguments/);
+  assert.deepEqual(state.calls, []);
+});
+
+test('an older successful commit and a head superseded during artifact lookup are both refused', async t => {
+  const { state, run } = await fixture(t);
+  state.head = newer;
+  refused(await run(), /head of main/);
+  state.head = sha;
+  state.onCall = path => { if (path === '/actions/runs/91/artifacts') state.head = newer; };
+  refused(await run(), /head of main/);
+  assert.equal(state.calls.at(-1).path, '/git/ref/heads/main');
+});
+
+test('resolver requires a completed successful CI push from this repository and main', async t => {
+  const { state, run } = await fixture(t);
   for (const [field, value] of Object.entries({
     path: '.github/workflows/other.yml', status: 'in_progress', conclusion: 'failure',
     event: 'pull_request', head_branch: 'other', head_repository: { full_name: 'other/site' }, head_sha: newer,
   })) {
     state.runs = [workRun(sha, { [field]: value })];
-    const no = await run();
-    assert.equal(no.code, 0, field);
-    assert.deepEqual(no.values, { deploy: 'false' }, field);
-    assert.match(no.summary, /no successful CI attempt/);
+    refused(await run(), /successful CI/);
   }
 });
 
@@ -59,7 +90,7 @@ test('resolver refuses each missing, duplicate or expired artifact', async t => 
       if (broken === 'missing') state.artifacts.splice(index, 1);
       if (broken === 'duplicate') state.artifacts.push({ ...state.artifacts[index], id: 9001 });
       if (broken === 'expired') state.artifacts[index].expired = true;
-      assert.deepEqual((await run()).values, { deploy: 'false' }, index + ' ' + broken);
+      refused(await run(), /artifact/);
     }
   }
 });
@@ -67,18 +98,40 @@ test('resolver refuses each missing, duplicate or expired artifact', async t => 
 test('a partial CI rerun cannot reuse either prior artifact and a full rerun publishes its own pair', async t => {
   const { state, run } = await fixture(t);
   state.runs = [workRun(sha, { run_attempt: 3 })];
-  assert.deepEqual((await run()).values, { deploy: 'false' });
+  refused(await run(), /artifact/);
   const [assets, inventory] = artifactsFor(sha, 3).map(item => ({ ...item, id: item.id + 10 }));
   state.artifacts.push(assets);
-  assert.deepEqual((await run()).values, { deploy: 'false' });
+  refused(await run(), /artifact/);
   state.artifacts.push(inventory);
-  assert.deepEqual((await run()).values, { ...ready, run_attempt: '3', assets_artifact_id: '111', inventory_artifact_id: '112' });
+  assert.deepEqual((await run()).values, { ...identity, run_attempt: '3', assets_artifact_id: '111', inventory_artifact_id: '112' });
 });
 
-test('each malformed identity field fails with ready unset and no partial output', async t => {
+test('an older success cannot replace the latest attempt of the same run', async t => {
+  const { state, run } = await fixture(t);
+  const latest = workRun(sha, { run_attempt: 3, conclusion: 'failure' });
+  state.runs = [workRun(), latest];
+  refused(await run(), /successful CI/);
+  latest.conclusion = 'success';
+  state.runs.reverse();
+  refused(await run(), /artifact/);
+  state.artifacts.push(...artifactsFor(sha, 3).map(item => ({ ...item, id: item.id + 10 })));
+  assert.deepEqual((await run()).values, { ...identity, run_attempt: '3', assets_artifact_id: '111', inventory_artifact_id: '112' });
+});
+
+test('an older successful run cannot supply artifacts missing from the newest successful run', async t => {
+  const { state, run } = await fixture(t);
+  state.runs = [workRun(), workRun(sha, { id: 92, run_attempt: 1 })];
+  state.onCall = (path, res) => {
+    if (path === '/actions/runs/92/artifacts') return res.writeHead(200).end(JSON.stringify({ artifacts: [] }));
+  };
+  refused(await run(), /Expected exactly one unexpired artifact of each kind for the latest CI attempt/);
+  assert.deepEqual(state.calls.map(call => call.path).filter(path => path.endsWith('/artifacts')), ['/actions/runs/92/artifacts']);
+});
+
+test('each malformed identity field fails without partial output', async t => {
   const { state, run } = await fixture(t);
   for (const [field, breakField] of Object.entries({
-    sha: () => { state.head = sha + '\nready=true'; },
+    sha: () => { state.head = sha + '\nextra=true'; },
     run_id: () => { state.runs[0].id = '91'; },
     run_attempt: () => { state.runs[0].run_attempt = 3.25; },
     assets_artifact_id: () => { state.artifacts[0].id = null; },
@@ -88,92 +141,14 @@ test('each malformed identity field fails with ready unset and no partial output
     state.runs = [workRun()];
     state.artifacts = artifactsFor();
     breakField();
-    const result = await run();
-    assert.equal(result.code, 1, field);
-    assert.deepEqual(result.values, {}, field);
+    refused(await run(), new RegExp(field));
   }
 });
 
-const upstream = {
-  GITHUB_EVENT_NAME: 'workflow_run', UPSTREAM_PATH: '.github/workflows/ci.yml', UPSTREAM_CONCLUSION: 'success',
-  UPSTREAM_EVENT: 'push', UPSTREAM_BRANCH: 'main', UPSTREAM_REPOSITORY: repo, UPSTREAM_SHA: sha, STAGING_DEPLOY: 'on',
-};
-test('eligibility checks each upstream field and the exact case-sensitive switch', async t => {
+test('lookup failures give a reason without echoing the API response', async t => {
   const { state, run } = await fixture(t);
-  assert.deepEqual((await run(upstream, true)).values, { mode: 'auto', bootstrap: 'false' });
-  for (const [name, value] of [
-    ['UPSTREAM_PATH', 'other'], ['UPSTREAM_CONCLUSION', 'failure'], ['UPSTREAM_EVENT', 'pull_request'],
-    ['UPSTREAM_BRANCH', 'main; printf injected >&2'], ['UPSTREAM_REPOSITORY', 'other/site'], ['UPSTREAM_SHA', newer],
-    ...['ON', 'On', 'on ', 'off', ''].map(value => ['STAGING_DEPLOY', value]),
-  ]) {
-    const no = await run({ ...upstream, [name]: value }, true);
-    assert.equal(no.code, 0);
-    assert.equal(no.stderr, '');
-    assert.deepEqual(no.values, {}, name + '=' + value);
-  }
-  state.onCall = (path, res) => res.writeHead(500).end();
-  assert.equal((await run(upstream, true)).code, 1);
-});
-
-const manual = {
-  GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
-  DISPATCH_SHA: sha, DISPATCH_BOOTSTRAP: 'false', STAGING_BOOTSTRAP: '', STAGING_DEPLOY: 'off',
-};
-
-test('manual approval binds every pre-review field and aborts if the head or CI identity changes', async t => {
-  const { state, run } = await fixture(t);
-  const eligible = await run(manual, true);
-  assert.deepEqual(eligible.values, { mode: 'manual', bootstrap: 'false', ...identity });
-  for (const [field, value] of Object.entries(identity)) assert.match(eligible.summary, new RegExp(field + '=' + value));
-  const approval = {
-    DEPLOY_MODE: 'manual', BOOTSTRAP: 'false',
-    ...Object.fromEntries(Object.entries(identity).map(([field, value]) => ['APPROVED_' + field.toUpperCase(), value])),
-  };
-  assert.deepEqual((await run(approval)).values, ready);
-  state.head = newer;
-  assert.deepEqual((await run(approval)).values, { deploy: 'false' });
-  state.head = sha;
-  state.artifacts[0].id++;
-  assert.deepEqual((await run(approval)).values, { deploy: 'false' });
-  state.artifacts = artifactsFor();
-  state.onCall = path => { if (path === '/actions/runs/91/artifacts') state.head = newer; };
-  assert.deepEqual((await run(approval)).values, { deploy: 'false' });
-});
-
-test('manual dispatch requires main and a full SHA, and bootstrap is refused once closed', async t => {
-  const { run } = await fixture(t);
-  for (const overrides of [
-    { GITHUB_REF: 'refs/heads/other' }, { DISPATCH_SHA: '' }, { DISPATCH_SHA: newer },
-    ...['OPEN', 'open ', 'closed', ''].map(STAGING_BOOTSTRAP => ({ DISPATCH_BOOTSTRAP: 'true', STAGING_BOOTSTRAP })),
-  ]) assert.deepEqual((await run({ ...manual, ...overrides }, true)).values, {});
-  assert.deepEqual((await run({ ...manual, DISPATCH_BOOTSTRAP: 'true', STAGING_BOOTSTRAP: 'open' }, true)).values,
-    { mode: 'manual', bootstrap: 'true', ...identity });
-  const approved = Object.fromEntries(Object.entries(identity).map(([field, value]) => ['APPROVED_' + field.toUpperCase(), value]));
-  assert.deepEqual((await run({ ...approved, DEPLOY_MODE: 'manual', BOOTSTRAP: 'true', STAGING_BOOTSTRAP: 'closed' })).values,
-    { deploy: 'false' });
-  assert.deepEqual((await run({ ...approved, DEPLOY_MODE: 'manual', BOOTSTRAP: 'true', STAGING_BOOTSTRAP: 'open' })).values, ready);
-});
-
-test('resolver rejects invalid job controls and automatic bootstrap before looking up a candidate', async t => {
-  const { state, run } = await fixture(t);
-  for (const value of [undefined, '', 'AUTO', 'manua']) {
-    const result = await run({ DEPLOY_MODE: value, BOOTSTRAP: 'true', STAGING_BOOTSTRAP: 'open' });
-    assert.equal(result.code, 1);
-    assert.deepEqual(result.values, {});
-  }
-  for (const value of ['TRUE', 'false ', '1']) {
-    const result = await run({ BOOTSTRAP: value });
-    assert.equal(result.code, 1);
-    assert.deepEqual(result.values, {});
-  }
-  for (const setting of ['closed', 'open']) {
-    const result = await run({ BOOTSTRAP: 'true', STAGING_BOOTSTRAP: setting });
-    assert.equal(result.code, 0);
-    assert.deepEqual(result.values, { deploy: 'false' });
-    assert.match(result.summary, /Bootstrap requires a manual deploy/);
-  }
-  assert.deepEqual(state.calls, []);
-  assert.deepEqual((await run({ BOOTSTRAP: '' })).values, ready);
+  state.onCall = (_, res) => res.writeHead(500).end(token);
+  refused(await run(), /HTTP 500/);
 });
 
 test('the subprocess fixture reports signal termination as a failure', async () => {

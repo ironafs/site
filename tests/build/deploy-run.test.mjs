@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
-import { githubFixture, newer, node, repo, root, server, temp, token } from '../fixtures/deploy.mjs';
+import { command, githubFixture, newer, node, repo, root, server, temp, token } from '../fixtures/deploy.mjs';
 import golden from '../fixtures/staging-wrangler.json' with { type: 'json' };
 
 const apiToken = 'synthetic-cloudflare-token';
 const account = 'synthetic-cloudflare-account';
-const gate = 'c'.repeat(64);
 const version = '12345678-1234-4234-8234-123456789abc';
-const provisional = readFileSync(join(root, 'tests/fixtures/wrangler-version.txt'), 'utf8');
+const pin = '4.0.123';
 const inputs = ['wrangler.jsonc', 'worker/index.mjs', 'src/hosting/headers.mjs', 'src/hosting/policy.mjs'];
 const baseAssets = { _headers: 'headers', 'index.html': 'page' };
 const childPaths = {
@@ -43,7 +42,7 @@ function write(path, data) {
   writeFileSync(path, data);
 }
 
-// Store distinct synthetic commit objects in the temporary fixture repositories.
+// Store synthetic commit objects in the temporary fixture repositories.
 function checkout(path, label) {
   mkdirSync(path, { recursive: true });
   const git = (args, input) => execFileSync('git', ['-C', path, ...args], {
@@ -67,8 +66,9 @@ async function fixture(t, options = {}) {
   const runner = join(dir, 'runner');
   const candidate = join(runner, 'candidate');
   mkdirSync(runner);
-  const checkedSha = checkout(source, 'candidate source');
-  const workflowSha = checkout(trusted, 'trusted workflow');
+  const checkedSha = checkout(trusted, 'main');
+  checkout(source, options.wrongCheckout ? 'different commit' : 'main');
+  write(join(trusted, 'tools/deploy/package.json'), JSON.stringify({ devDependencies: { wrangler: pin } }));
   for (const file of inputs) {
     mkdirSync(dirname(join(source, file)), { recursive: true });
     copyFileSync(join(root, file), join(source, file));
@@ -98,94 +98,125 @@ async function fixture(t, options = {}) {
     } else res.writeHead(404).end();
   });
   const { state, env } = await githubFixture(t, checkedSha);
+  let lookups = 0;
   state.onCall = (path, res) => {
-    if (path === '/actions/runs/91/artifacts') options.duringLookup?.(state, { runner, candidate });
+    if (path === '/actions/runs/91/artifacts') options.duringLookup?.(state, { runner, lookup: ++lookups });
     const match = /^\/actions\/artifacts\/(10[12])\/zip$/.exec(path);
     if (!match) return false;
     if (options.direct) res.writeHead(200).end(match[1] === '101' ? assetZip : manifestZip);
     else res.writeHead(302, { Location: origin + signed + match[1] }).end();
     return true;
   };
+  // macOS may add its process encoding after exec receives the allowlisted environment.
+  const git = join(dir, 'bin/git');
+  write(git, `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const names = Object.keys(process.env).filter(name => name !== '__CF_USER_TEXT_ENCODING');
+fs.appendFileSync('git-calls', JSON.stringify({ args, names }) + '\\n');
+const path = process.env.PATH.split(':').slice(1).join(':');
+process.stdout.write(require('node:child_process').execFileSync('git', args, { env: { PATH: path } }));
+`);
+  chmodSync(git, 0o700);
+  const path = dirname(git) + ':' + env.PATH;
   const recording = `
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
 fs.appendFileSync(path.join(process.cwd(), '../subprocesses'), JSON.stringify({
-  entry: process.argv[1], args, cwd: process.cwd(), env: process.env,
+  entry: process.argv[1], args, cwd: process.cwd(),
+  names: Object.keys(process.env).filter(name => name !== '__CF_USER_TEXT_ENCODING').sort(),
+  path: process.env.PATH, home: process.env.HOME, metrics: process.env.WRANGLER_SEND_METRICS,
+  credentials: process.env.CLOUDFLARE_API_TOKEN === ${JSON.stringify(apiToken)} &&
+    process.env.CLOUDFLARE_ACCOUNT_ID === ${JSON.stringify(account)},
 }) + '\\n');
-console.error(Object.values(process.env).join(' '));
+console.error('child diagnostic');
 `;
   write(join(trusted, childPaths.wrangler), recording + `
-if (args[0] === 'deploy') console.log(${JSON.stringify(options.versionLine ?? provisional)});
 if (args[1] === 'upload') console.log(${JSON.stringify(options.versionLine ?? 'Worker Version ID: ' + version)});
+if (args[1] === ${JSON.stringify(options.failWrangler)}) process.exitCode = 1;
 `);
   write(join(trusted, childPaths.check), "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\n" +
-    recording + '\nconsole.log("policy mode: opt-in");\nprocess.exitCode = ' + (options.checkCode ?? 0) + ';');
+    recording + 'console.log(' + JSON.stringify(options.checkOutput ?? 'policy mode: opt-in') + ');\nprocess.exitCode = ' +
+    (options.checkCode ?? 0) + ';');
   const summaryFile = join(runner, 'summary');
   write(summaryFile, '');
   const callArgs = [
-    '--sha', options.wrongCheckout ? workflowSha : checkedSha, '--run-id', '91', '--run-attempt', '2',
+    '--sha', checkedSha, '--run-id', '91', '--run-attempt', '2',
     '--assets-artifact-id', '101', '--inventory-artifact-id', '102',
   ];
   const run = async (args = callArgs) => {
     const result = await node('tools/deploy/deploy.mjs', args, {
       cwd: dir, env: {
-        ...env, GITHUB_WORKSPACE: workspace, RUNNER_TEMP: runner, GITHUB_STEP_SUMMARY: summaryFile,
-        CLOUDFLARE_API_TOKEN: apiToken, CLOUDFLARE_ACCOUNT_ID: account, STAGING_GATE_KEY: gate, CARRY_ME: 'unexpected',
+        ...env, PATH: path, GITHUB_REF: 'refs/heads/main', GITHUB_SHA: checkedSha,
+        GITHUB_WORKSPACE: workspace, RUNNER_TEMP: runner, GITHUB_STEP_SUMMARY: summaryFile,
+        CLOUDFLARE_API_TOKEN: apiToken, CLOUDFLARE_ACCOUNT_ID: account, CARRY_ME: 'unexpected',
       },
     });
     const records = join(runner, 'subprocesses');
     const calls = existsSync(records) ? readFileSync(records, 'utf8').trimEnd().split('\n').map(JSON.parse) : [];
+    const gitLog = join(runner, 'git-calls');
+    const gitCalls = existsSync(gitLog) ? readFileSync(gitLog, 'utf8').trimEnd().split('\n').map(JSON.parse) : [];
     const summary = readFileSync(summaryFile, 'utf8');
-    for (const value of [token, apiToken, account, gate, signed]) {
+    for (const value of [token, apiToken, account, signed, 'child diagnostic']) {
       assert.ok(![result.stdout, result.stderr, summary].some(text => text.includes(value)), 'diagnostics leaked synthetic data');
     }
-    return { ...result, summary, calls };
+    return { ...result, summary, calls, gitCalls };
   };
-  return { run, callArgs, checkedSha, workflowSha, trusted, runner, candidate, state, downloadCalls, origin, signed };
+  return { run, callArgs, checkedSha, path, source, trusted, runner, candidate, state, downloadCalls, signed };
+}
+
+function checkSummary(summary, sha, code, policy) {
+  for (const item of [
+    'SHA: ' + sha, 'CI run: 91', 'CI attempt: 2', 'Assets artifact: 101', 'Inventory artifact: 102',
+    'Wrangler: ' + pin, 'Worker version: ' + version, 'check-live exit: ' + code, 'Policy mode: ' + policy,
+  ]) assert.ok(summary.split('\n').includes('- ' + item), item);
 }
 
 test('the handoff scopes credentials and activates only the checked uploaded version', async t => {
-  const { run, candidate, checkedSha, workflowSha, trusted, state, downloadCalls, signed } = await fixture(t, { reverseInventory: true });
-  assert.notEqual(workflowSha, checkedSha);
+  const { run, candidate, checkedSha, path, source, trusted, state, downloadCalls, signed } = await fixture(t, { reverseInventory: true });
   const result = await run();
   assert.equal(result.code, 0, result.stderr);
   const config = join(candidate, 'wrangler.json');
   const common = ['--config', config, '--tag', checkedSha, '--message', checkedSha];
   assert.equal(result.calls.length, 3);
-  if (process.platform === 'darwin') {
-    // macOS can insert its process encoding after exec receives the explicit environment.
-    for (const call of result.calls) delete call.env.__CF_USER_TEXT_ENCODING;
-  }
   const [upload, activate, check] = result.calls;
   assert.deepEqual(upload.args, ['versions', 'upload', ...common]);
   assert.deepEqual(activate.args, ['versions', 'deploy', version + '@100%', '--yes', '--config', config, '--message', checkedSha]);
-  assert.deepEqual(check.args, ['https://staging.ironafs.org', '--staging', '--candidate', join(candidate, 'assets'), '--header-env', 'STAGING_GATE_KEY']);
+  assert.deepEqual(check.args, ['https://staging.ironafs.org', '--staging', '--candidate', join(candidate, 'assets')]);
   for (const call of [upload, activate]) {
     assert.equal(call.cwd, candidate);
     assert.equal(call.entry, join(trusted, childPaths.wrangler));
-    const { HOME: home, ...env } = call.env;
-    assert.match(home, /\/wrangler-home-/);
-    assert.deepEqual(readdirSync(home), []);
-    assert.deepEqual(env, { PATH: process.env.PATH, CLOUDFLARE_API_TOKEN: apiToken,
-      CLOUDFLARE_ACCOUNT_ID: account, WRANGLER_SEND_METRICS: 'false' });
+    assert.match(call.home, /\/wrangler-home-/);
+    assert.deepEqual(readdirSync(call.home), []);
+    assert.deepEqual(call.names, ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN', 'HOME', 'PATH', 'WRANGLER_SEND_METRICS']);
+    assert.equal(call.credentials, true);
+    assert.equal(call.path, path);
+    assert.equal(call.metrics, 'false');
   }
   assert.equal(check.entry, join(trusted, childPaths.check));
   assert.equal(check.cwd, candidate);
-  assert.deepEqual(check.env, { PATH: process.env.PATH, STAGING_GATE_KEY: gate });
+  assert.deepEqual(check.names, ['PATH']);
+  assert.equal(check.path, path);
+  assert.deepEqual(result.gitCalls, Array(3).fill({
+    names: ['PATH'], args: ['-C', source, 'rev-parse', '--verify', 'HEAD^{commit}'],
+  }));
   assert.equal(downloadCalls.length, 2);
   for (const [i, call] of downloadCalls.entries()) {
     assert.equal(call.url, signed + (101 + i));
     assert.ok(!Object.hasOwn(call.headers, 'authorization'));
     assert.ok(!JSON.stringify(call).includes(token));
   }
+  const lookup = ['/git/ref/heads/main', '/actions/workflows/ci.yml/runs', '/actions/runs/91/artifacts', '/git/ref/heads/main'];
   assert.deepEqual(state.calls.map(call => call.path), [
-    '/actions/artifacts/101/zip', '/actions/artifacts/102/zip',
-    ...Array(2).fill(['/git/ref/heads/main', '/actions/workflows/ci.yml/runs', '/actions/runs/91/artifacts', '/git/ref/heads/main']).flat(),
+    ...lookup, '/actions/artifacts/101/zip', '/actions/artifacts/102/zip', ...lookup, ...lookup,
   ]);
   assert.ok(state.calls.every(call => call.url.startsWith('/repos/' + repo + '/') && call.headers.authorization === 'Bearer ' + token));
   assert.ok(state.calls.filter(call => call.path.endsWith('/runs')).every(call => call.url.includes('head_sha=' + checkedSha)));
-  assert.match(result.summary, new RegExp(checkedSha + '[\\s\\S]*91[\\s\\S]*' + version + '[\\s\\S]*opt-in'));
+  checkSummary(result.summary, checkedSha, 0, 'opt-in');
+  assert.equal(existsSync(join(candidate, 'wrangler.jsonc')), false);
+  for (const file of inputs.slice(1)) assert.deepEqual(readFileSync(join(candidate, file)), readFileSync(join(source, file)));
+  for (const [file, body] of Object.entries(baseAssets)) assert.equal(readFileSync(join(candidate, 'assets', file), 'utf8'), body);
   const actual = JSON.parse(readFileSync(config, 'utf8'));
   assert.deepEqual(actual, golden);
   assert.equal(resolve(dirname(config), actual.main), join(candidate, 'worker/index.mjs'));
@@ -214,39 +245,74 @@ test('all five validated identity arguments are required before any download', a
   assert.deepEqual(state.calls, []);
 });
 
-test('a push during the final artifact lookup prevents starting Wrangler', async t => {
-  const { run, state } = await fixture(t, { duringLookup: current => { current.head = newer; } });
+test('a push before preparation stops the job before copying or downloading', async t => {
+  const { state, run, candidate, downloadCalls } = await fixture(t);
+  state.head = newer;
   const result = await run();
-  assert.equal(result.code, 0);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /head of main/);
   assert.deepEqual(result.calls, []);
-  assert.match(result.summary, /head of main moved/);
-  assert.equal(state.calls.at(-1).path, '/git/ref/heads/main');
+  assert.deepEqual(downloadCalls, []);
+  assert.equal(existsSync(candidate), false);
 });
 
-test('head movement before lookup and between upload and activation are both caught', async t => {
-  await t.test('before lookup', async t => {
-    const { state, run } = await fixture(t);
-    state.head = newer;
-    const result = await run();
-    assert.equal(result.code, 0);
-    assert.deepEqual(result.calls, []);
-    assert.match(result.summary, /head of main moved/);
-  });
-  await t.test('after upload', async t => {
-    const { run } = await fixture(t, {
-      duringLookup: (current, { runner }) => { if (existsSync(join(runner, 'subprocesses'))) current.head = newer; },
+test('each identity check catches a push during its artifact lookup before the next Wrangler call', async t => {
+  for (const [index, step] of [1, 5, 7].entries()) {
+    await t.test('step ' + step, async t => {
+      const { run, state, downloadCalls } = await fixture(t, {
+        duringLookup(current, { lookup }) {
+          if (lookup === index + 1) current.head = newer;
+        },
+      });
+      const result = await run();
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /head of main/);
+      assert.equal(state.calls.at(-1).path, '/git/ref/heads/main');
+      assert.equal(downloadCalls.length, step === 1 ? 0 : 2);
+      assert.deepEqual(result.calls.map(call => call.args[1]), step === 7 ? ['upload'] : []);
+      assert.equal(result.summary, '');
     });
-    const result = await run();
-    assert.equal(result.code, 0);
-    assert.deepEqual(result.calls.map(call => call.args[1]), ['upload']);
-    assert.match(result.summary, /head of main moved/);
+  }
+});
+
+test('a push between the initial check and upload prevents upload', async t => {
+  const { run, state } = await fixture(t, { duringDownload: () => { state.head = newer; } });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /head of main/);
+  assert.deepEqual(result.calls, []);
+});
+
+test('a push during upload is caught on the first head read after upload', async t => {
+  const { run, state, runner } = await fixture(t);
+  const lookup = state.onCall;
+  state.onCall = (path, res) => {
+    if (path === '/git/ref/heads/main' && existsSync(join(runner, 'subprocesses'))) state.head = newer;
+    return lookup(path, res);
+  };
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /head of main/);
+  assert.deepEqual(result.calls.map(call => call.args[1]), ['upload']);
+  assert.equal(result.summary, '');
+});
+
+test('a changed artifact after upload leaves the version inactive', async t => {
+  const { run } = await fixture(t, {
+    duringLookup(current, { runner }) {
+      if (existsSync(join(runner, 'subprocesses'))) current.artifacts[0].id++;
+    },
   });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.deepEqual(result.calls.map(call => call.args[1]), ['upload']);
+  assert.equal(result.summary, '');
 });
 
 test('every same-SHA run or artifact identity change fails before Wrangler', async t => {
   for (const field of ['run_id', 'run_attempt', 'assets_artifact_id', 'inventory_artifact_id']) {
     await t.test(field, async t => {
-      const { run, state } = await fixture(t);
+      const { run, state, downloadCalls } = await fixture(t);
       if (field === 'run_id') state.runs[0].id++;
       if (field === 'run_attempt') {
         state.runs[0].run_attempt++;
@@ -256,6 +322,7 @@ test('every same-SHA run or artifact identity change fails before Wrangler', asy
       if (field === 'inventory_artifact_id') state.artifacts[1].id++;
       const result = await run();
       assert.equal(result.code, 1);
+      assert.deepEqual(downloadCalls, []);
       assert.deepEqual(result.calls, []);
     });
   }
@@ -267,13 +334,17 @@ test('invalid downloads, archive entries, assets, protected inputs and configs n
     assert.equal(existsSync(join(candidate, 'assets')), false);
     assert.equal(downloadCalls.length, 1);
   };
-  const refusedSnapshot = ({ state }) => assert.equal(state.calls.length, 2);
+  const refusedSnapshot = ({ state }) => assert.equal(state.calls.length, 6);
   const cases = [
     ['API 200', { direct: true }, ({ state, downloadCalls }) => {
-      assert.equal(state.calls.length, 1);
+      assert.equal(state.calls.length, 5);
       assert.equal(downloadCalls.length, 0);
     }],
     ['second redirect', { secondRedirect: true }, ({ downloadCalls }) => assert.equal(downloadCalls.length, 1)],
+    ['assets already exist', { duringDownload: ({ candidate }) => mkdirSync(join(candidate, 'assets')) }],
+    ['inventory already exists', { duringDownload: ({ candidate }) => mkdirSync(join(dirname(candidate), 'inventory')) }],
+    ['file size differs', { assets: { ...baseAssets, 'index.html': 'extra bytes' } }],
+    ['_headers unlisted', { manifest: { 'index.html': 'page' } }],
     ['file missing', { assets: { _headers: baseAssets._headers } }],
     ['_headers absent and omitted from inventory', { assets: { 'index.html': 'page' }, manifest: { 'index.html': 'page' } }],
     ['file contents differ at the same size', { assets: { ...baseAssets, 'index.html': 'swap' } }],
@@ -298,6 +369,19 @@ test('invalid downloads, archive entries, assets, protected inputs and configs n
       },
     }, refusedSnapshot],
     ...['build', 'route', 'routes', 'kv_namespaces', 'env', 'triggers'].map(key => [key, { config: conf => { conf[key] = {}; } }]),
+    ...Object.entries({
+      name: 'other', main: 'other.mjs', compatibility_date: '2026-1-1', workers_dev: true, preview_urls: true,
+      observability: { enabled: true },
+    }).map(([key, value]) => [key, { config: conf => { conf[key] = value; } }]),
+    ...Object.entries({
+      directory: './other', binding: 'OTHER', not_found_handling: 'none', html_handling: 'none',
+      run_worker_first: ['/other'],
+    }).map(([key, value]) => [key, { config: conf => { conf.assets[key] = value; } }]),
+    ['non-string date', { config: conf => { conf.compatibility_date = [conf.compatibility_date]; } }],
+    ['non-array policy path', { config: conf => { conf.assets.run_worker_first = conf.assets.run_worker_first[0]; } }],
+    ['extra Worker path', { config: conf => { conf.assets.run_worker_first.push('/other'); } }],
+    ['missing key', { config: conf => { delete conf.assets.binding; } }],
+    ['missing observability', { config: conf => { delete conf.observability; } }],
     ['nested assets key', { config: conf => { conf.assets.additional = true; } }],
     ['nested observability key', { config: conf => { conf.observability.logs = { enabled: true }; } }],
   ];
@@ -308,39 +392,84 @@ test('invalid downloads, archive entries, assets, protected inputs and configs n
       assert.equal(result.code, 1);
       assert.deepEqual(result.calls, []);
       assert.equal(existsSync(join(setup.runner, 'candidate/escape')), false);
+      if (options.config) assert.match(result.stderr, /configuration is outside the allowlist/);
       check?.(setup);
     });
   }
 });
 
-test('version parser rejects missing and malformed ids, and bootstrap skips the staging check', async t => {
-  for (const versionLine of ['No version', 'Worker Version ID: invalid-id']) {
-    await t.test(versionLine, async t => {
+test('version parser refuses a missing, malformed or ambiguous version id', async t => {
+  const valid = 'Worker Version ID: ' + version;
+  for (const [label, versionLine] of [
+    ['missing', 'No version'], ['malformed', 'Worker Version ID: invalid-id'], ['ambiguous', valid + '\n' + valid],
+  ]) {
+    await t.test(label, async t => {
       const { run } = await fixture(t, { versionLine });
       const result = await run();
       assert.equal(result.code, 1);
       assert.equal(result.calls.length, 1);
+      assert.match(result.stderr, /version id/);
     });
   }
-  await t.test('bootstrap', async t => {
-    const { run, callArgs, candidate, checkedSha } = await fixture(t);
-    const result = await run([...callArgs, '--bootstrap']);
-    assert.equal(result.code, 0, result.stderr);
-    assert.deepEqual(result.calls.map(call => call.args), [
-      ['deploy', '--config', join(candidate, 'wrangler.json'), '--tag', checkedSha, '--message', checkedSha],
-    ]);
-    assert.match(result.summary, /Bootstrap: true[\s\S]*Policy mode: skipped/);
-  });
 });
 
-test('failed hosting checks fail the job and exit 3 warns', async t => {
-  for (const checkCode of [1, 3]) {
-    await t.test(String(checkCode), async t => {
-      const { run } = await fixture(t, { checkCode });
+test('failed versions upload stops before the next command', async t => {
+  const { run } = await fixture(t, { failWrangler: 'upload' });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.deepEqual(result.calls.map(call => call.args[1]), ['upload']);
+  assert.equal(result.summary, '');
+});
+
+test('failed versions deploy reports the uploaded version and unknown activation before exiting 1', async t => {
+  const { run, checkedSha } = await fixture(t, { failWrangler: 'deploy' });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.deepEqual(result.calls.map(call => call.args[1]), ['upload', 'deploy']);
+  for (const item of [
+    'SHA: ' + checkedSha, 'CI run: 91', 'CI attempt: 2', 'Assets artifact: 101', 'Inventory artifact: 102',
+    'Wrangler: ' + pin, 'Worker version: ' + version,
+  ]) assert.ok(result.summary.split('\n').includes('- ' + item), item);
+  assert.match(result.summary, /activation result is unknown[^\n]*check the active version in the Cloudflare dashboard/i);
+});
+
+test('after activation every check writes a summary, failure exits 1 and rate limiting warns', async t => {
+  for (const [checkCode, checkOutput, policy] of [
+    [1, 'could not read the response', 'unavailable'], [1, 'policy mode: opt-out', 'opt-out'],
+    [3, 'policy mode: none succeeded', 'none succeeded'], [3, '', 'unavailable'],
+  ]) {
+    await t.test(checkCode + ' ' + policy, async t => {
+      const { run, checkedSha } = await fixture(t, { checkCode, checkOutput });
       const result = await run();
       assert.equal(result.code, checkCode === 1 ? 1 : 0, result.stderr);
       assert.equal(result.calls.length, 3);
+      checkSummary(result.summary, checkedSha, checkCode, policy);
       if (checkCode === 3) assert.match(result.stdout, /::warning::/);
     });
   }
+});
+
+test('dry run lays out and bundles the local build without credentials', async t => {
+  const dir = temp(t);
+  const runner = join(dir, 'runner');
+  mkdirSync(runner);
+  for (const file of [...inputs, 'tools/deploy/deploy.mjs', 'tools/deploy/files.mjs', 'tools/deploy/resolve.mjs',
+    'tests/fixtures/loopback-only.mjs']) write(join(dir, file), readFileSync(join(root, file)));
+  for (const [file, data] of Object.entries(baseAssets)) write(join(dir, 'dist-cloudflare', file), data);
+  write(join(dir, 'inventory.json'), inventory(baseAssets));
+  write(join(dir, childPaths.wrangler), `
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const cwd = process.cwd();
+assert.deepEqual(process.argv.slice(2), ['deploy', '--config', path.join(cwd, 'wrangler.json'), '--dry-run',
+  '--outdir', path.join(path.dirname(cwd), 'out')]);
+assert.deepEqual(require(path.join(cwd, 'wrangler.json')), ${JSON.stringify(golden)});
+assert.equal(process.env.WRANGLER_SEND_METRICS, 'false');
+console.log('bundled');
+`);
+  const result = await command(process.execPath, [join(dir, 'tools/deploy/deploy.mjs'), '--dry-run'], {
+    env: { PATH: process.env.PATH, RUNNER_TEMP: runner },
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'bundled');
 });

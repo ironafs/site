@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com> -->
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# Hosting checks and candidate handoff
+# Hosting checks
 
 ## Response assertions
 
@@ -43,43 +43,9 @@ that exact host or to a registrable domain. This preserves the host-only
 clearing rule and protects cookies shared with other hosts. Production
 clears in order at host-only, Domain=www.ironafs.org, and Domain=ironafs.org.
 
-## Checked inputs
+## Local Worker harness
 
-The candidate identity is the full SHA of the checkout that passed CI.
-The candidate consists of the assets from that checkout's
-dist-cloudflare/ build and these files from that same checked SHA:
-
-- wrangler.jsonc
-- worker/index.mjs
-- src/hosting/headers.mjs
-- src/hosting/policy.mjs
-
-The local harness stages these inputs together and checks them as one
-candidate. It supplies empty request metadata in Miniflare's temporary cache
-to exercise the unknown-country default without the emulator's US fallback.
-The deploy pipeline takes two artifacts from the successful
-run for the checked SHA and CI attempt. `dist-cloudflare-<sha>-<attempt>`
-unpacks as `candidate/assets/`, and `inventory-<sha>-<attempt>` supplies
-`inventory/inventory.json` with the paths, sizes and SHA-256 hashes. A
-partial CI rerun needs a full rerun if the current attempt did not produce
-both artifacts.
-
-The deploy job uses the workflow's own checkout at `trusted/` for tooling
-and the pinned Wrangler install. It takes the Worker, its imports and the
-base configuration from a checkout of that exact SHA at `candidate-src/`.
-It places the Worker and its imports under `candidate/` with their
-original paths and generates `candidate/wrangler.json` beside them. The
-asset directory contains only public site files and the static header
-rules.
-
-The owner configures both deploy environments for `main` with
-administrator bypass disabled and sets the required owner review on
-`staging-manual`. The owner uses the pre-approval job summary to check the
-manual candidate's SHA, CI run, attempt and artifact IDs. The
-`STAGING_BOOTSTRAP` setting is `open` for the first deploy and closed
-afterwards.
-
-The deploy queue retains pending jobs up to GitHub's queue limit. If the
-queue fills and the current head has not deployed, the owner can dispatch
-the current checked SHA after the queue has drained, or a later successful
-push to `main` can deploy its checked candidate.
+The local harness stages the Worker, its imports, `wrangler.jsonc` and
+`dist-cloudflare/` together. It supplies empty request metadata in
+Miniflare's temporary cache to exercise the unknown-country default
+without the emulator's US fallback.

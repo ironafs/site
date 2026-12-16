@@ -10,6 +10,7 @@ import { dirname, extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allFiles, dist } from './lib.mjs';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
+import { workerInputs } from '../../tools/deploy/deploy.mjs';
 import { assetInventory } from '../../tools/deploy/files.mjs';
 import { validateHeaders } from '../../tools/build-cloudflare.mjs';
 
@@ -138,11 +139,7 @@ test('every checkout in the npm test job disables persisted credentials', () => 
   }
 });
 
-test('the same-SHA handoff names the Wrangler configuration and the full local Worker import graph', () => {
-  const handoff = readFileSync(join(root, 'docs/hosting-checks.md'), 'utf8').split('## Checked inputs')[1];
-  assert.match(handoff, /successful\s+run for the checked SHA/);
-  assert.match(handoff, /from a checkout of that exact SHA/);
-  const documented = [...handoff.matchAll(/^\s*- (\S+)$/gm)].map(([, file]) => file);
+test('the deploy copies the full Worker import graph and keeps it and the configuration out of assets', () => {
   const inputs = new Set(['wrangler.jsonc']);
   function walk(file) {
     if (inputs.has(file)) return;
@@ -163,7 +160,7 @@ test('the same-SHA handoff names the Wrangler configuration and the full local W
   }
   const config = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8').replace(/^\/\/.*\n/gm, ''));
   walk(config.main);
-  assert.deepEqual(documented.sort(), [...inputs].sort());
+  assert.deepEqual(['wrangler.jsonc', ...workerInputs].sort(), [...inputs].sort());
   for (const file of inputs) assert.equal(existsSync(join(cloudflare, file)), false);
 });
 

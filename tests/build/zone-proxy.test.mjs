@@ -69,10 +69,9 @@ for (const [id, hostname] of [
   });
 }
 
-test('there are exactly five staging rules and three www copies, with Z5 staging-only', () => {
-  assert.equal(zoneRules.length, 8);
-  const firewall = zoneRules.filter(rule => rule.phase === 'firewall').map(({ id, hosts }) => ({ id, hosts }));
-  assert.deepEqual(firewall, [{ id: 'Z5', hosts: [staging] }]);
+test('there are exactly four staging rules and three www copies', () => {
+  assert.equal(zoneRules.length, 7);
+  assert.equal(zoneRules.some(rule => rule.phase === 'firewall'), false);
   assert.equal(zoneRules.some(rule => rule.id === 'Z3' && rule.hosts.includes(www)), false);
 });
 

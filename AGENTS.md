@@ -12,7 +12,8 @@ with a three.js hero, a scroll story told section by section, and the brand
 files. It holds a small edge Worker for the regional analytics check, awaiting deployment, and has no accounts. Google Analytics is on by default for US visits after an edge GeoIP check, with a one-click opt-out; elsewhere or if the check fails, it is off until allowed. Global Privacy Control forces it off; closing the notice is not consent.
 
 The staging deploy workflow holds the repository's only credentials.
-Automatic staging deploys stay off until the staging rehearsal passes.
+The owner dispatches and approves each staging deploy of the head of
+`main`. See [Deploying the site](docs/deployment.md).
 
 ## Start here
 

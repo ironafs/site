@@ -5,8 +5,6 @@ export const cache = 'http_request_cache_settings';
 export const response = 'http_response_headers_transform';
 export const phases = [firewall, cache, response];
 export const zone = '9'.repeat(32);
-export const gate = 'a'.repeat(64);
-export const rotated = 'b'.repeat(64);
 export const ruleId = value => value.toString(16).padStart(32, '0');
 
 // REST call shapes from the hosting contract, reviewed 2026-12-14.
@@ -77,6 +75,6 @@ export async function rulesetsFixture(t, initial = {}) {
   });
   return { ...state, base, hooks: state, env: {
     PATH: process.env.PATH, ZONE_RULES_API_URL: base,
-    CLOUDFLARE_ZONE_RULES_TOKEN: 'synthetic-zone-token', STAGING_GATE_KEY: gate,
+    CLOUDFLARE_ZONE_RULES_TOKEN: 'synthetic-zone-token',
   } };
 }

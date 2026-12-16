@@ -4,10 +4,9 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { stagingGateKeyPattern } from '../../src/hosting/headers.mjs';
 import { policyPath } from '../../src/hosting/policy.mjs';
 import { snapshot, verifyInventory } from './files.mjs';
-import { github, identityFields, loopbackURL, mainHead, resolveCandidate, sameIdentity, summary, uuid, validateIdentity } from './resolve.mjs';
+import { github, identityFields, loopbackURL, ResolutionError, resolveCandidate, sameIdentity, summary, uuid, validateIdentity } from './resolve.mjs';
 
 const execute = promisify(execFile);
 const workerInputs = ['worker/index.mjs', 'src/hosting/headers.mjs', 'src/hosting/policy.mjs'];
@@ -101,18 +100,8 @@ async function download(client, id, runner, destination) {
 const compareSnapshots = (roots, before) =>
   roots.every(([root, except], i) => snapshot(root, except) === before[i]);
 
-async function fresh(client, identity) {
-  const selected = await resolveCandidate(client, identity.sha);
-  if (await mainHead(client) !== identity.sha || selected.sha !== identity.sha) {
-    summary('Staging deploy stopped because the head of main moved.');
-    return false;
-  }
-  if (!selected.deploy || !sameIdentity(selected, identity)) throw new DeployError('Candidate CI identity changed');
-  return true;
-}
-
-function versionFrom(stdout, bootstrap) {
-  const label = bootstrap ? 'Current Version ID:' : 'Worker Version ID:';
+function versionFrom(stdout) {
+  const label = 'Worker Version ID:';
   const lines = stdout.split(/\r?\n/).filter(line => line.trimStart().startsWith(label));
   const version = lines.length === 1 && new RegExp('^' + label + ' (' + uuid + ')$').exec(lines[0].trim())?.[1];
   if (!version) throw new DeployError('Wrangler did not report a valid version id');
@@ -121,26 +110,21 @@ function versionFrom(stdout, bootstrap) {
 
 function argsIdentity(args) {
   const identity = {};
-  let bootstrap = false;
   const flags = new Map(identityFields.map(field => ['--' + field.replaceAll('_', '-'), field]));
   while (args.length) {
-    const flag = args.shift();
-    if (flag === '--bootstrap' && !bootstrap) bootstrap = true;
-    else {
-      const field = flags.get(flag);
-      if (!field || Object.hasOwn(identity, field)) throw new DeployError('Invalid deployment argument');
-      identity[field] = args.shift();
-    }
+    const field = flags.get(args.shift());
+    if (!field || Object.hasOwn(identity, field)) throw new DeployError('Invalid deployment argument');
+    identity[field] = args.shift();
   }
   validateIdentity(identity);
-  return { identity, bootstrap };
+  return identity;
 }
 
 async function deploy(args) {
-  const { identity, bootstrap } = argsIdentity(args);
-  const { GITHUB_WORKSPACE: workspace, RUNNER_TEMP: runner, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, STAGING_GATE_KEY } = process.env;
+  const identity = argsIdentity(args);
+  const { GITHUB_WORKSPACE: workspace, RUNNER_TEMP: runner, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID } = process.env;
   if (!isAbsolute(workspace ?? '') || !isAbsolute(runner ?? '') ||
-    !CLOUDFLARE_API_TOKEN || !CLOUDFLARE_ACCOUNT_ID || !stagingGateKeyPattern.test(STAGING_GATE_KEY ?? '')) {
+    !CLOUDFLARE_API_TOKEN || !CLOUDFLARE_ACCOUNT_ID) {
     throw new DeployError('Required staging deploy inputs are missing or invalid');
   }
   const client = github();
@@ -150,8 +134,14 @@ async function deploy(args) {
   const assets = join(candidate, 'assets');
   const inventory = join(runner, 'inventory');
 
-  const git = await child('git', ['-C', source, 'rev-parse', '--verify', 'HEAD^{commit}'], runner);
-  if (git.code !== 0 || git.stdout.trim() !== identity.sha) throw new DeployError('Candidate checkout SHA differs from the resolved SHA');
+  async function checkIdentity() {
+    const git = await child('git', ['-C', source, 'rev-parse', '--verify', 'HEAD^{commit}'], runner);
+    if (git.code !== 0 || git.stdout.trim() !== identity.sha) throw new DeployError('Candidate checkout SHA differs from the resolved SHA');
+    const selected = await resolveCandidate(client, identity.sha);
+    if (!sameIdentity(selected, identity)) throw new DeployError('Candidate CI identity changed');
+  }
+
+  await checkIdentity();
   copyWorker(source, candidate);
   const roots = [[candidate, 'assets'], [trusted], [source]];
   const before = roots.map(([root, except]) => snapshot(root, except));
@@ -163,37 +153,48 @@ async function deploy(args) {
   verifyInventory(assets, ordinaryFile(inventory, 'inventory.json'));
   const config = writeConfig(source, candidate);
   const workerCli = join(trusted, wrangler);
+  const packageFile = ordinaryFile(trusted, 'tools/deploy/package.json');
+  const pin = JSON.parse(readFileSync(packageFile, 'utf8')).devDependencies.wrangler;
   const home = mkdtempSync(join(runner, 'wrangler-home-'));
   const wranglerEnv = { CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, WRANGLER_SEND_METRICS: 'false', HOME: home };
   const runWrangler = (...parameters) => child(process.execPath, [workerCli, ...parameters], candidate, wranglerEnv);
 
-  if (!await fresh(client, identity)) return 0;
-  const upload = await runWrangler(...(bootstrap ? ['deploy'] : ['versions', 'upload']),
-    '--config', config, '--tag', identity.sha, '--message', identity.sha);
+  await checkIdentity();
+  const upload = await runWrangler('versions', 'upload', '--config', config, '--tag', identity.sha, '--message', identity.sha);
   if (upload.code !== 0) throw new DeployError('Wrangler upload failed');
-  const version = versionFrom(upload.stdout, bootstrap);
-  if (!bootstrap) {
-    if (!await fresh(client, identity)) return 0;
-    const activation = await runWrangler('versions', 'deploy', version + '@100%', '--yes',
-      '--config', config, '--message', identity.sha);
-    if (activation.code !== 0) throw new DeployError('Wrangler activation failed');
+  const version = versionFrom(upload.stdout);
+
+  await checkIdentity();
+  const activation = await runWrangler('versions', 'deploy', version + '@100%', '--yes',
+    '--config', config, '--message', identity.sha);
+  const summaryLines = [
+    'Staging deploy', '',
+    '- SHA: ' + identity.sha,
+    '- CI run: ' + identity.run_id,
+    '- CI attempt: ' + identity.run_attempt,
+    '- Assets artifact: ' + identity.assets_artifact_id,
+    '- Inventory artifact: ' + identity.inventory_artifact_id,
+    '- Wrangler: ' + pin,
+    '- Worker version: ' + version,
+  ];
+  if (activation.code !== 0) {
+    summary([...summaryLines, '- Activation result is unknown. Check the active version in the Cloudflare dashboard.'].join('\n'));
+    throw new DeployError('Wrangler activation failed');
   }
 
-  let policy = 'skipped';
-  let failed = false;
-  if (!bootstrap) {
-    const check = await child(process.execPath, [join(trusted, 'tools/check-live.mjs'),
-      staging, '--staging', '--candidate', assets, '--header-env', 'STAGING_GATE_KEY'], candidate, { STAGING_GATE_KEY });
-    policy = /^policy mode: (opt-in|opt-out|none succeeded)$/.exec(check.stdout.trimEnd().split('\n').at(-1))?.[1] ?? 'unavailable';
-    failed = ![0, 3].includes(check.code) || policy === 'unavailable';
-    if (check.code === 3) {
-      console.log('::warning::Staging policy requests were rate limited.');
-      summary('Warning: staging policy requests were rate limited.');
-    }
-  }
-  summary('Staging deploy\n\n- SHA: ' + identity.sha + '\n- CI run: ' + identity.run_id + '\n- Worker version: ' + version +
-    '\n- Bootstrap: ' + bootstrap + '\n- Policy mode: ' + policy);
-  if (failed) throw new DeployError('Staging hosting check failed');
+  const check = await child(process.execPath, [join(trusted, 'tools/check-live.mjs'),
+    staging, '--staging', '--candidate', assets], candidate);
+  const last = check.stdout.trimEnd().split('\n').at(-1);
+  const policy = /^policy mode: (opt-in|opt-out|none succeeded)$/.exec(last)?.[1] ?? 'unavailable';
+  summary([
+    ...summaryLines,
+    '- check-live exit: ' + check.code,
+    '- Policy mode: ' + policy,
+  ].join('\n'));
+  if (check.code === 3) {
+    console.log('::warning::Staging policy requests were rate limited.');
+    summary('Warning: staging policy requests were rate limited.');
+  } else if (check.code !== 0) throw new DeployError('Staging hosting check failed');
   return 0;
 }
 
@@ -229,7 +230,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     else process.exitCode = await deploy(args);
   } catch (error) {
     // Child and API errors can include credentials, signed URLs or request content.
-    console.error(error instanceof DeployError ? error.message : 'Staging deploy could not complete the candidate checks');
+    console.error(error instanceof DeployError || error instanceof ResolutionError
+      ? error.message : 'Staging deploy could not complete the candidate checks');
     process.exitCode = 1;
   }
 }
