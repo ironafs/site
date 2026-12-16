@@ -106,8 +106,7 @@ export async function redirectFixture(visit) {
       res.writeHead(200, { 'content-type': 'text/html' }).end('<link rel="icon" href="data:,">done');
     },
   };
-  return withSites(sites, async options => {
-    const result = await visit(gate, options);
-    return proof.prove(result.pauses, result.complete);
-  });
+  // Include any late receipts through browser exit and listener disposal.
+  const result = await withSites(sites, options => visit(gate, options));
+  return proof.prove(result.pauses, result.complete);
 }

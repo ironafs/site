@@ -147,9 +147,13 @@ taking a real key. Use the pinned Playwright library directly. Use a fresh
 non-persistent Chromium context. Block service workers. Turn off tracing,
 HAR, video, screenshots, protocol logs, retries and crash dumps.
 
+- Run on an isolated trusted machine with no untrusted same-user
+  processes, including on macOS. Require Playwright 1.58.2 and pipe-only
+  control. Verify the private process handle before navigation. Requalify
+  it on any upgrade. Stop before real input on a mismatch.
 - Install catch-all interception before the first request. Use Chromium
-  `Fetch.enable` at request stage with `urlPattern: "*"` on every target. Pause
-  new targets before they run. Deny unhandled targets and channels.
+  `Fetch.enable` at request stage with `urlPattern: "*"` on the sole page.
+  Pause new targets before they run. Deny unhandled targets and channels.
 - For **each** paused request strip any inherited gate field, ignoring
   case. Parse that request's own URL. Supply exactly one
   `X-IronAFS-Staging` only for origin `https://staging.ironafs.org`.
@@ -159,6 +163,17 @@ HAR, video, screenshots, protocol logs, retries and crash dumps.
   Do this again on **every redirect hop**. No context-wide headers,
   inherited overrides, automatic fetch following or decision based on the
   initiator. Refuse malformed URLs, userinfo and downgrades.
+- Keep interception through bounded shutdown. Stop mode actions, disable
+  scripts and verify a fresh local blank document. Reconcile every hop
+  even on failure, including browser-initiated loads. Require wire and
+  completion evidence for transmissions. Immediately hard-stop the
+  browser group on barrier failure. Check validity after confirmed exit.
+  Never close a context to release a pause.
+- On `Browser containment failed. Invoke Close under P1.` stop and invoke
+  **Close** immediately. Operators and wrappers must act on stderr.
+  A surviving child can keep the process open and delay exit code 2.
+  Keep private directories until exit is confirmed. Ordinary incomplete
+  observations use exit code 1.
 - **Fixture.** Use a synthetic key only. Map the exact HTTPS staging
   origin to a loopback TLS server, with trust confined to the fixture.
   It must receive one correct field, then redirect the browser to
@@ -1423,7 +1438,7 @@ signal. The time limits are rehearsal decisions.
 
 | Ref | Assumption to test | If false or unknown |
 |---|---|---|
-| P1 | Private entry, transport, runner and tool isolation prevent credential capture. Chromium can intercept every hop and target independently. | 0, no real input or probe. Close on exposure. |
+| P1 | Private entry and transport, an isolated trusted runner and pipe-only control protect credentials. Require a decision per hop, wire proof for transmissions and confirmed exit. Silent interception loss can precede detection. Killing cannot recall a sent request. Treat suspected release or unconfirmed containment as exposure. | 0, no real input or probe. Close on exposure. |
 | P2 | Repository controls, branch restrictions, review without bypass, variable reads, dispatch inputs, attempt and artifact identities, job summaries, queue syntax and automatic events work as required. | 0, 1, 3, Dispatch, 7, 18. Stay off, drain, require review. |
 | P3 | The account credential and exact permissions exist, cover both pinned asset commands and activation, and permit the intended isolated Worker settings. Assume account-wide impact and shared quota. | 1, 3, 7, 11, 14. Stop without expanding permissions or spending down the quota. |
 | P4 | The one-day zone scope, entry point response, free-plan capacity, predicates, writes, ordering and read-back work as specified. | 2, 12, 19. Stop before ingress or hold behind Z5. Close on uncertain removal. |
@@ -1607,7 +1622,12 @@ coverage.
   startup, reload, denial and dialog. Use fake tag and collection
   servers for analytics tests. Break the stream, event, location,
   transport completion and send status separately. Never send a CI
-  event to the property.
+  event to the property. Preserve both redirect receipts. Test held
+  default icons on worker refusal and abort, forced early detach, delayed
+  and lost keepalive refusals, verified process death and the containment
+  diagnostic. Exercise both UI modes with local doubles, including a tag
+  that flushes on pagehide. Confirm forty M7 navigations and no other
+  transmissions. Reject missing or contradictory cancellation evidence.
 
 ## Record
 
