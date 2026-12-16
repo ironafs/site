@@ -26,7 +26,8 @@ true.
   in the deploy job.
 - **Going back is a rollback, not a redeploy.** Cloudflare keeps earlier
   versions. The owner rolls back to one in the dashboard, never to a
-  version older than S2's (below): older staging versions load the
+  version uploaded before this design's first deploy (S2 below, whose
+  version id is recorded in #12): older staging versions load the
   analytics tag.
 - **Staging is public, unlinked and `noindex`**, and never sends anything
   to Google Analytics.
@@ -110,6 +111,10 @@ output, prints the reason, and exits 1, so a refused dispatch is red.
 `resolve.mjs` keeps only this mode; its automatic, approval and bootstrap
 modes are removed.
 
+Both jobs check out with the pinned `actions/checkout` and set up Node
+with the pinned `actions/setup-node` from `trusted/.nvmrc` before running
+`node` or `npm`, as the workflow it replaces does.
+
 ### Job `deploy`
 
 - `needs: identify`.
@@ -157,8 +162,10 @@ the version to roll back from.
    The resolver logic runs again in-process and must give the same
    identity, with `sha` still the head of `main`. Each identity check ends
    with a fresh read of `main`'s head, after the run and artifact lookups.
-   With `--before-route`, it also refuses if `staging.ironafs.org`
-   resolves in DNS: once the hostname exists, every deploy is checked.
+   With `--before-route`, it also looks up `staging.ironafs.org` (A and
+   AAAA) and proceeds only if both answers are a definite "no such name".
+   Any address, any other error or a timeout refuses: once the hostname
+   may exist, every deploy is checked.
 2. **Lay out the candidate** in a new, empty `$RUNNER_TEMP/candidate`:
    - copy the Worker and its imports (`worker/index.mjs`,
      `src/hosting/headers.mjs`, `src/hosting/policy.mjs`) from
@@ -335,15 +342,17 @@ exists, the owner removes the custom domain.
 - **S3. Open the hostname.** The owner adds the custom domain. Pass: the
   dashboard shows the domain and its certificate active.
 - **S4. The regional answer from real exits.** From the owner's machine,
-  for a **US** exit and then a **non-US** exit:
+  for a **US** exit and then a **non-US** exit whose country the owner
+  chooses and records first (for example `DE`):
   - before and after the check, `https://www.cloudflare.com/cdn-cgi/trace`
-    reports `loc=US`, or a `loc=` other than `US`, on the same connection
-    path;
-  - `check-live https://staging.ironafs.org --staging --candidate <S2's
-    dist-cloudflare> --expect-country US` (or `non-US`) exits 0, with the
-    spoof probes.
+    on the same connection path reports `loc=US`, or `loc=` exactly the
+    recorded country;
+  - `check-live https://staging.ironafs.org --staging --candidate <the
+    active version's dist-cloudflare> --expect-country US` (or `non-US`)
+    exits 0, with the spoof probes.
 
-  - in a fresh browser profile with the network panel open, load
+  - in a fresh browser profile with the network panel open and its log
+    kept across navigations (Preserve log), load
     `https://staging.ironafs.org/privacy/`, allow analytics, reload, then
     decline. The policy request answers that exit's mode, the notice and
     status follow each step, and no request is attempted to
@@ -374,7 +383,12 @@ exists, the owner removes the custom domain.
     differ in a `/_astro/` file exist, roll back between them in both
     directions, with the expected version shown active each time: under
     the version that has the file, its body's SHA-256 equals its
-    inventory entry; under the other, it answers the contract's 404. If no such pair exists yet, this runs at the
+    inventory entry; under the other, it answers the contract's 404.
+  - **Keeping the artifacts.** GitHub keeps CI artifacts for 7 days. For
+    each version used in S7, the owner downloads both its artifacts by
+    their recorded ids before they expire, checks the assets against the
+    inventory, and keeps the copies until the assets-across-versions check
+    has passed. The checks use those copies. If no such pair exists yet, this runs at the
     first deploy that changes a hashed file, and B stays blocked until it
     has.
 - **S8. Quota.** Read the staging Worker's request count in the dashboard
@@ -383,7 +397,10 @@ exists, the owner removes the custom domain.
   or fail. B uses it to decide how shared-quota exhaustion is handled.
 
 If the Worker inputs or the zone rules change after S4 and before B
-starts, S4 and S5 are repeated against the active version. Passing them
+starts, S4 and S5 are repeated against the active version, using that
+version's own recorded artifacts and a fresh `verify`. S4's browser steps
+are also repeated whenever the consent script's bundle changes, even if
+the Worker and the rules have not. Passing them
 unblocks B's design, not production.
 
 ## Risks and what covers each
@@ -414,7 +431,8 @@ The failure each guards against is reproduced in a test first.
   head that moved before step 1, between steps 1 and 5, or between the
   upload and step 7 stops before the next `wrangler` call, with no
   activation; the activation call carries `--yes`; `--before-route`
-  refuses when the hostname resolves; each existing configuration check
+  proceeds only on a definite "no such name" for both lookups, and
+  refuses on an address, any other error or a timeout; each existing configuration check
   still refuses its mutated value; `--before-route`
   skips `check-live` and says so first in the summary; a failed
   `check-live` still writes the summary before exit 1; exit 3 warns;
