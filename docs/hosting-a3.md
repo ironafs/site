@@ -255,8 +255,14 @@ both before and after every step, subtest, dispatch and restore.
   no competing run and no change of rules throughout a sample. **Owner**
   checks Actions › deploy-staging › all runs and Workers & Pages ›
   `ironafs-site-staging` › Deployments › active version, 100%, tag and
-  message. **Controller** runs `node tools/a3/read.mjs routes` and
-  `node tools/a3/read.mjs active` before and after. Reconcile both reads.
+  message. Before and after each sample, **Owner** reads the four
+  dashboard lists in 2. Require zero IP Access rules at zone scope and
+  account scope (all websites), and zero Zone Lockdown and User Agent
+  Blocking rules for the zone. **Controller** runs
+  `node tools/a3/read.mjs routes` and `node tools/a3/read.mjs active`
+  before and after. Reconcile all reads. A non-empty or unverified list
+  makes the sample inconclusive (P15). Stop in **Held** with verified
+  ingress behind Z5. Use **Close** if ingress cannot be trusted.
   During 5–6 take these readings in the order given there, with no delay
   before M-E.
 - **Controller** runs `node tools/a3/candidate.mjs head`. Call its full
@@ -280,7 +286,7 @@ Record fields, including the staged SHA and Worker version id. A contrary
 observation **fails**. An unavailable, ambiguous, stale or incomplete
 observation is **inconclusive**. Both stop immediately. Only containment,
 cleanup and the required restores continue. Use the named stop state.
-P1–P14 refer to Assumptions below. These rules apply on every repetition.
+P1–P15 refer to Assumptions below. These rules apply on every repetition.
 Run commands one at a time. Check each result before the next command.
 Before ingress the default stop is **Idle**. With verified ingress behind
 Z5 it is **Held**. With uncertain ingress or during removal use **Close**.
@@ -374,6 +380,18 @@ Caching › Cache Rules and Rules › Transform Rules › Modify Response Header
 Record the plan and used and available counts in each phase before and after.
 Leave room for one firewall, one cache and three response rules.
 
+Before the first `inspect`, **Owner** reads the four complete dashboard
+lists (P15). Expect zone › Security › WAF › Tools for zone IP Access,
+Zone Lockdown and User Agent Blocking. Expect Tools › IP Access rules ›
+All websites for account IP Access. Require zero rules in each
+list. **Controller** records the four counts only. Never record
+addresses, ranges, ASNs, countries or user agents.
+
+At each check, stop in **Idle** for any rule of any action or if P15 is
+false or unknown. Stop before proceeding with any installation write.
+**Controller** records the stop before **Owner** removes any rule.
+Restart 2 from the beginning.
+
 ```sh
 node tools/a3/rules.mjs inspect
 node tools/a3/rules.mjs plan
@@ -406,15 +424,18 @@ node tools/a3/rules.mjs inspect
   `http.response.code`, `in {307 308}` and the joint policy/429 exception.
   Require unchanged foreign ids, versions and order. No `www` changes.
   Save managed refs, order and projection equality, never expressions.
-  **Owner** deletes the rules credential.
+
+After the final `inspect`, **Owner** repeats the four dashboard checks.
+**Owner** deletes the rules credential.
 
 These are installation receipts. Before there is a Worker, record H and
-`no Worker yet`. Do not award a measurement. After 3, **owner** repeats
-inspect and verify with a fresh one-day credential, compares the same
-phase versions to the receipts, records H and the bootstrap id and deletes
-the credential. Complete M-B only after 8–11 and 12. Any refusal, mismatch
-or unavailable evidence (P4) stops in **Idle**. Preserve Z5 on a partial
-write. After review, re-plan against the actual state before retrying.
+`no Worker yet`. Do not award a measurement. After 3, **Owner** repeats
+inspect and verify with a fresh one-day credential. Repeat the four
+dashboard checks before and after. Compare the same phase versions to
+the receipts, record H and the bootstrap id and delete the credential.
+Complete M-B only after 8–11 and 12. Any refusal, mismatch or unavailable
+evidence (P4, P15) stops in **Idle**. Preserve Z5 on a partial write.
+After review, re-plan against the actual state before retrying.
 
 ## Dispatch
 
@@ -1386,6 +1407,7 @@ signal. The time limits are rehearsal decisions.
 | P12 | The read token in 1 can be issued at the stated scope and expiry. Zone › Workers Routes › Read permits GET of the zone's routes. Account › Workers Scripts › Read permits GET of the staging script's deployments, version metadata with settings and module content. | Stop in 1 for issuance or routes, 3 for the active version, 4 for content and at every affected repeat, including Close and the drain in 19. Never add a permission. |
 | P13 | The zone routes endpoint returns the whole list without `result_info` or supplies page numbers, totals and page counts on every page. Both passes use the same form. | Stop in 1 and at every later route read, including 5, 7 and Close. On route uncertainty after a route attempt use Close. Keep DNS until proof. |
 | P14 | The script's content endpoint binds the returned module bytes to a version id independently of the deployment reads. | 4, 7. Mark M-C inconclusive. Stop in Idle after bootstrap or Held after redeploy. |
+| P15 | The dashboard lists zone and account IP Access rules, Zone Lockdown and User Agent Blocking completely. An empty list means no rule of that kind applies to the zone. These are the only non-ruleset features that let a request past custom rules. | Stop in 2 before any write and at every Gated check. Never infer emptiness from a missing view. |
 
 ## Findings against A2
 
@@ -1576,6 +1598,7 @@ CI run and attempt / asset and inventory artifact ids / deploy run and attempt
 Scope names / bootstrap / mode / command kind / exit / warnings
 Inventory and module SHA-256 / dry comparison / validated version line
 Rule refs, order, counts, status and numeric code / unchanged foreign rules
+Counts for zone and account IP Access, Zone Lockdown and User Agent Blocking
 Route pattern and target / delta and identity equality / pin count and checks
 Method, public test path, class, status / raw fields below / body check
 Exit class / spoof kind / mode / marker distinct count / effective Z4 action
