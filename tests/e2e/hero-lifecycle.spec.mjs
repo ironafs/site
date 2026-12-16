@@ -354,14 +354,24 @@ test('a shader that fails to link without throwing ends the scene: the poster, n
 
 // The frame-rate floor counts the scene's own renders, and only while it can draw: a window spent off screen is no
 // verdict either way. ?test&fps=1000: a floor no device holds, so a verdict, whenever it comes, ends the scene.
+// The page scrolls as soon as the scene goes live so a slow Playwright poll cannot miss the first watch window.
 test('the frame-rate floor gives no verdict while the hero is off screen, and judges it once it is back', async ({ page }) => {
   test.setTimeout(120_000);
   const errors = pageErrors(page);
   await returnVisit(page);
+  await page.addInitScript(() => {
+    window.addEventListener('DOMContentLoaded', () => {
+      const h = document.getElementById('hero');
+      new MutationObserver(() => {
+        if (h.dataset.scene !== 'live' || window.__scrolledAway) return;
+        window.scrollTo({ top: document.querySelector('.hero-pin').offsetHeight + 800, behavior: 'instant' });
+        window.__scrolledAway = true;
+      }).observe(h, { attributes: true, attributeFilter: ['data-scene'] });
+    }, { once: true });
+  });
   await page.goto('/?test&fps=1000');
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 30_000 });
   const canvas = page.locator('#hero canvas.hero-canvas');
-  await page.evaluate(() => window.scrollTo({ top: document.querySelector('.hero-pin').offsetHeight + 800, behavior: 'instant' }));
   await expect(canvas).not.toBeInViewport();
   await page.waitForTimeout(10_000); // the warm-up and several 2 s windows, all off screen
   await expect(canvas, 'no verdict off screen: the scene is still there').toHaveCount(1);
