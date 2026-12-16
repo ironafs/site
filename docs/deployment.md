@@ -6,17 +6,24 @@
 Class S. This is how the site reaches `staging.ironafs.org`, and the
 checks that must pass before production (Part B, class R) is designed. The
 code, the policy Worker and the response contract are in
-`docs/hosting.md`. The checker's assertions and the candidate's inputs are
-in `docs/hosting-checks.md`.
+`docs/hosting.md`. The checker's assertions are in
+`docs/hosting-checks.md`.
+
+Two sections are one-time: "Changes made with this design" and "Checks
+before production". When the code lands, the first moves to its pull
+request and the second to #12, and this document keeps only what stays
+true.
 
 ## Principles
 
 - **One way to deploy.** The owner starts a deploy of the latest commit on
   `main` and approves it. Nothing deploys on its own, and an older commit
   is never deployed.
-- **Ship exactly what CI tested.** The assets come from that commit's CI
-  run, and the Worker from that commit's checkout. Nothing is rebuilt in
-  the deploy job.
+- **Ship what CI tested.** The assets are the files of that commit's CI
+  run, checked byte for byte against its inventory. The Worker is that
+  commit's source, bundled by the same pinned `wrangler` that bundles it
+  in CI (`deploy.mjs --dry-run`). Nothing from the candidate is executed
+  in the deploy job.
 - **Going back is a rollback, not a redeploy.** Cloudflare keeps earlier
   versions. The owner rolls back to one in the dashboard.
 - **Staging is public, unlinked and `noindex`**, and never sends anything
@@ -35,13 +42,13 @@ Two risks shape the checks below:
 
 | Thing | Value |
 |---|---|
-| Staging Worker | `ironafs-site-staging` |
+| Staging Worker | `ironafs-site-staging`. It exists already: the deploy job updates it and never creates it |
 | Staging hostname | `staging.ironafs.org`, a Workers Custom Domain on that Worker |
 | CI workflow | `.github/workflows/ci.yml`, workflow name `ci` |
 | Deploy workflow | `.github/workflows/deploy.yml` |
-| GitHub environment | `staging`: only `main`, the owner as required reviewer, administrator bypass off |
+| GitHub environment | `staging`: deployment branch `main` only; the owner as required reviewer, with self-review allowed; administrator bypass off |
 | Deploy credential | environment secret `CLOUDFLARE_API_TOKEN`: account-owned, *Workers Scripts › Edit* only |
-| Account id | environment variable `CLOUDFLARE_ACCOUNT_ID` (not a secret, never printed) |
+| Account id | environment secret `CLOUDFLARE_ACCOUNT_ID`. It is not sensitive, but as a secret GitHub masks it in the step's logged environment |
 
 ## CI publishes the candidate
 
@@ -53,7 +60,10 @@ On a push to `main` only, the `test` job uploads two artifacts with
   `dist-cloudflare/` with its size and SHA-256, written outside it.
 
 The job holds no secret, and pull requests upload nothing. A build test
-fails if `dist-cloudflare/` holds a dot-file.
+fails if `dist-cloudflare/` holds a dot-file. The same job runs
+`node tools/deploy/deploy.mjs --dry-run`, which lays out a candidate from
+the checkout and bundles the Worker with the pinned `wrangler`, so a
+Worker that does not bundle fails CI.
 
 ## The deploy workflow
 
@@ -66,32 +76,40 @@ on:
 permissions: {}
 ```
 
+No `${{ }}` expression is interpolated into a `run:` line. Inputs, refs
+and outputs reach scripts as environment variables.
+
 ### Job `identify`
 
 No secret and no environment. `timeout-minutes: 5`, permissions
 `actions: read` and `contents: read`. It checks out the workflow's own
 commit into `trusted/` with `persist-credentials: false`, then runs
-`trusted/tools/deploy/resolve.mjs <sha>`. The candidate is accepted only
-when all of these hold:
-- the ref is `refs/heads/main`, and `sha` is 40 lowercase hex characters;
-- `sha` is the current head of `main`;
+`node trusted/tools/deploy/resolve.mjs`, with `SHA` (the input),
+`GITHUB_REF`, `GITHUB_REPOSITORY` and `GITHUB_TOKEN` in its environment.
+The candidate is accepted only when all of these hold:
+- `GITHUB_REF` is `refs/heads/main`, and `SHA` is 40 lowercase hex
+  characters;
+- `SHA` is the current head of `main`, read from the API;
 - that commit has a completed run of `.github/workflows/ci.yml` with
   conclusion `success`, event `push`, branch `main`, this repository and
   that `head_sha`. If it has several attempts, the latest is used;
 - that attempt has exactly one unexpired `dist-cloudflare-<sha>-<attempt>`
   and exactly one `inventory-<sha>-<attempt>`.
 
-Its outputs are the candidate's identity: `sha`, `run_id`, `run_attempt`,
-`assets_artifact_id` and `inventory_artifact_id`, each validated, plus
-`before_route`. It writes them to the job summary, which the owner reads
-before approving. If any check fails it writes no identity, and `deploy`
-does not run.
+On success it writes the identity (`sha`, `run_id`, `run_attempt`,
+`assets_artifact_id`, `inventory_artifact_id`, each validated) to
+`GITHUB_OUTPUT`, and the identity and `before_route` to the job summary,
+which the owner reads before approving. On any failure it writes no
+output, prints the reason, and exits 1, so a refused dispatch is red.
+`resolve.mjs` keeps only this mode; its automatic, approval and bootstrap
+modes are removed.
 
 ### Job `deploy`
 
-- `needs: identify`, and runs only when `identify` wrote an identity.
+- `needs: identify`.
 - `environment: staging`, so every run waits for the owner's approval.
-  A rerun waits for it again.
+- **No reruns.** Its first step fails unless `github.run_attempt` is `1`.
+  A retry is a new dispatch, which resolves afresh.
 - `concurrency: { group: deploy-staging, cancel-in-progress: false }`.
   GitHub keeps at most one pending run in a group and cancels an older
   pending one. Every run is the owner's, so a cancelled run is visible and
@@ -99,33 +117,43 @@ does not run.
 - `timeout-minutes: 15`; permissions `actions: read` and `contents: read`.
 
 Its steps:
-1. Check out the workflow's own commit into `trusted/`, and `identify`'s
-   `sha` into `candidate-src/`, both with `persist-credentials: false`.
-2. Install `wrangler` on its own: `npm ci --ignore-scripts` in
+1. Refuse a rerun (above).
+2. Check out the workflow's own commit into `trusted/`, and `identify`'s
+   `sha` output into `candidate-src/`, both with `persist-credentials:
+   false`.
+3. Install `wrangler` on its own: `npm ci --ignore-scripts` in
    `trusted/tools/deploy/`, whose `package.json` pins an exact version and
    whose lock file pins every dependency's integrity. The root's `npm ci`
    and scripts never run in this job.
-3. Run `trusted/tools/deploy/deploy.mjs` with the identity and
-   `--before-route` when set. Its environment has `GITHUB_TOKEN`,
-   `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and nothing else
-   secret.
+4. Run `node trusted/tools/deploy/deploy.mjs` with the identity as
+   arguments and `--before-route` when the input is true. Its step
+   environment has `GITHUB_TOKEN` and the two Cloudflare secrets, and no
+   other secret.
 
 ### `tools/deploy/deploy.mjs`
 
-It refuses to start unless every identity argument is present and matches
-its pattern. It calls the GitHub API itself and sends `GITHUB_TOKEN` only
-to the API's origin. Each child process gets an environment built from an
-allowlist, and none gets `GITHUB_TOKEN`: `wrangler` gets only the two
-Cloudflare values, `WRANGLER_SEND_METRICS=false`, a fresh temporary
-`HOME` and `PATH`; `check-live` gets only `PATH`. It never prints a
-secret or the account id. It stops with exit 1 at the first failed step:
+Two modes: `--dry-run` (CI, no credential, above) and the deploy. In
+deploy mode it refuses to start unless every identity argument is present
+and matches its pattern. It calls the GitHub API itself and sends
+`GITHUB_TOKEN` only to the API's origin. Each child process gets an
+environment built from an allowlist, and none gets `GITHUB_TOKEN`:
+`wrangler` gets only the two Cloudflare values,
+`WRANGLER_SEND_METRICS=false`, a fresh temporary `HOME` and `PATH`;
+`check-live` and `git` get only `PATH`. It never prints the token or the
+account id.
+
+Any failed step ends the run with exit 1. If the new version has already
+been activated, the summary (step 9) is written first, so the owner sees
+the version to roll back from.
 
 1. **Check the identity.** `candidate-src/`'s commit must be the `sha`.
-   The resolver runs again and must give the same identity, with `sha`
-   still the head of `main`. If not, stop before any download.
+   The resolver logic runs again in-process and must give the same
+   identity, with `sha` still the head of `main`.
 2. **Lay out the candidate** in a new, empty `$RUNNER_TEMP/candidate`:
-   - copy the checked inputs listed in `docs/hosting-checks.md` from
-     `candidate-src/`, keeping their paths;
+   - copy the Worker and its imports (`worker/index.mjs`,
+     `src/hosting/headers.mjs`, `src/hosting/policy.mjs`) from
+     `candidate-src/`, keeping their paths. `wrangler.jsonc` is read from
+     `candidate-src/` in step 4 and not copied;
    - download both artifacts by their ids. The API answers with a redirect
      to a signed URL on another origin, which is fetched with no
      credential and never logged;
@@ -148,25 +176,37 @@ secret or the account id. It stops with exit 1 at the first failed step:
    `wrangler.jsonc`, with `directory` `./assets` and binding `ASSETS`;
    `workers_dev: false`, `preview_urls: false`, observability off. It has
    no `routes`. It refuses if the checked `wrangler.jsonc` has any other
-   top-level or `assets` key, so a build command, route, binding or
-   trigger stops the deploy.
-5. **Check the identity again,** as in step 1. If `main` has moved, stop
-   before any `wrangler` call; the owner deploys the new head.
-6. **Upload and activate.** `wrangler versions upload`, tagged and
-   messaged with the SHA, then `wrangler versions deploy <version>@100%`.
-   Record the version id; a missing or malformed id is exit 1. Every path
-   passed to `wrangler` is absolute, and `wrangler` is called by its path
-   under `trusted/tools/deploy/node_modules`.
-7. **Check staging,** unless `--before-route`:
-   `check-live https://staging.ironafs.org --staging --candidate
-   <assets>`. Exit 1 fails the job; exit 3 (rate limiting only) is a
-   warning. There is no `--expect-country`, since the runner's location
-   is not known: the check relies on the policy probes agreeing and on
-   the spoof probes.
-8. **Summary:** the SHA, the CI run and attempt, both artifact ids, the
-   `wrangler` version, the Worker version id, and the policy mode
-   `check-live` reported. With `--before-route`, its first line says that
-   no hostname check ran.
+   top-level or `assets` key, or if its `name`, `main`, `workers_dev` or
+   `preview_urls` differ from A1's values, so a build command, route,
+   binding or trigger stops the deploy.
+5. **Check the identity again,** as in step 1, after all the preparation.
+6. **Upload.** `wrangler versions upload --config <candidate>/wrangler.json
+   --tag <sha> --message <sha>`. Record the version id from its output; a
+   missing or malformed id is a failure. If the Worker does not exist, the
+   upload fails and nothing is created.
+7. **Check the identity a third time.** If it no longer holds, the
+   uploaded version is left inactive and the run fails before activation.
+8. **Activate.** `wrangler versions deploy <version>@100% --yes --config
+   <candidate>/wrangler.json --message <sha>`.
+9. **Check staging,** unless `--before-route`: `check-live
+   https://staging.ironafs.org --staging --candidate <candidate>/assets`.
+   Exit 1 is a failure. Exit 3 (rate limiting only) is a warning in the
+   job, though never a pass in the checks below. There is no
+   `--expect-country`, since the runner's location is not known: the
+   check relies on the policy probes agreeing and on the spoof probes.
+10. **Summary:** the SHA, the CI run and attempt, both artifact ids, the
+    `wrangler` version (from `trusted/tools/deploy/package.json`), the
+    Worker version id, and the policy mode `check-live` reported. With
+    `--before-route`, its first line says that no hostname check ran.
+
+Every path passed to a child is absolute, and `wrangler` is called by its
+path under `trusted/tools/deploy/node_modules`.
+
+**The window that remains.** A push to `main` in the seconds between step
+7 and step 8 activates a commit that is one behind the head. It is still
+a commit that passed CI and that the owner approved, and the next deploy
+replaces it. Holding `main` still during a deploy would need branch
+locking that this site does not use.
 
 A failed check leaves the new version active and the job red. Recovery is
 a rollback in the dashboard, or a fix pushed to `main` and deployed.
@@ -187,15 +227,18 @@ policy Worker, and sends nothing to Google.
 ## Zone rules
 
 Z1 to Z4 (`docs/hosting.md`) are installed for `staging.ironafs.org` by
-`tools/zone-rules.mjs`. Z1 to Z3 are part of the response contract and
+`tools/zone-rules.mjs`. Z1 to Z3 are part of the response contract, and
 `check-live` checks their effect on every deploy. Z4, the policy path's
 cache bypass, is defence in depth: Cloudflare documents that zone cache
-rules do not cache Worker-generated responses. The outcome, no cached
-policy answer, is checked in S4 below.
+rules do not cache Worker-generated responses. What matters, that no
+policy answer is served from a cache, is checked in S5 below, not the
+rule's precedence.
 
-Changing the rules uses a short-lived token created by the owner (the
-zone's *Transform Rules › Edit* and *Cache Rules › Edit*, one-day expiry),
-then `apply` and `verify`. The token is deleted the same day.
+Changing the rules uses a short-lived token the owner creates, with the
+zone's *Transform Rules › Edit*, *Cache Rules › Edit* and *Zone WAF ›
+Edit* (the last for the custom firewall phase that `zone-rules.mjs` reads),
+expiring in one day. The owner runs `apply` and `verify` with it, and
+deletes it the same day.
 
 ## The staging hostname
 
@@ -203,44 +246,99 @@ then `apply` and `verify`. The token is deleted the same day.
 `ironafs-site-staging`, created by the owner in the dashboard. Cloudflare
 creates its DNS record and certificate. The deploy configuration has no
 `routes`, so the deploy token never touches DNS. That a deploy without
-`routes` keeps the custom domain is checked in S5.
+`routes` keeps the custom domain is checked in S6.
 
-## Checks before production
+## Changes made with this design (one-time)
 
-Run once, after this design's code has landed and a push CI run on `main`
-is green. Each step records the date, the SHA, the deploy run id and the
-active version id in #12. A failed step stops the sequence; if the
-hostname exists, the owner removes the custom domain.
+The code pull request that implements this design also:
+- **Removes** `.github/workflows/deploy-staging.yml`,
+  `tools/deploy/eligible.sh`, `tools/a3/`, `tests/build/a3-*.test.mjs`,
+  `docs/hosting-a2.md` and `docs/hosting-a3.md`;
+- **removes the gate key everywhere:** Z5 and the gate header in
+  `src/hosting/headers.mjs`; `stagingGateKeyPattern` and
+  `STAGING_GATE_KEY` in `tools/deploy/deploy.mjs` and
+  `tools/zone-rules.mjs`; `--header-env` in `tools/check-live.mjs`; and
+  their tests;
+- **moves Z5** (`ironafs-staging-z5`, phase `firewall`) from
+  `zone-rules.mjs`'s managed list to its retired list, so `apply` deletes
+  it and `verify` requires it absent;
+- **retargets** `tests/build/deploy-workflow.test.mjs` to `deploy.yml`,
+  and `deploy-resolve` and `deploy-run` to the single resolver mode and
+  the steps above;
+- **updates** `tests/e2e/cookie-hosts.spec.mjs`: on `staging.ironafs.org`
+  the tag is never requested, so its staging case asserts the no-tag shape
+  (below) instead of mock cookies; the cookie-writing checks for a
+  non-production host move to `127.0.0.1`;
+- **updates the companion text:** `docs/hosting-checks.md` drops its
+  candidate-handoff and owner-steps paragraphs, which this document
+  replaces; `docs/hosting.md`'s parts table and "Requirements carried to
+  later parts" point here instead of to A2 and A3; `AGENTS.md` says staging
+  deploys are the owner's dispatched, approved runs; `SECURITY.md` keeps
+  its sentence on the deploy credential's reach; `REUSE.toml` covers this
+  file.
 
-- **S1. Deploy before the hostname.** The owner deploys the head of
-  `main` with `before_route: true`. Pass: the job is green and the summary
-  names the SHA, the run, both artifact ids and a version id, and says
-  that no hostname check ran.
-- **S2. Open the hostname.** The owner adds the custom domain.
-- **S3. The regional answer from real exits.** From the owner's machine,
-  `check-live https://staging.ironafs.org --staging --candidate <that
-  commit's dist-cloudflare>` passes from a **US** exit with
-  `--expect-country US`, and from a **non-US** exit with `--expect-country
-  non-US`. The spoof probes run in both. This is the check the deploy job
-  cannot make.
-- **S4. Caching.** Request the policy path three times, and a missing
-  `/_astro/` file and a missing page twice each. Pass: no response has
-  `cf-cache-status: HIT`; the policy answers carry `private, no-store`;
-  the missing paths answer 404 with `no-store`.
-- **S5. Deploy with the check.** The owner deploys the head of `main` with
-  `before_route: false`. Pass: the job's `check-live` passes, the custom
-  domain is still listed, and the new version is active.
-- **S6. Rollback.** The owner rolls back to S1's version in the dashboard
-  (Workers › Deployments). Pass: `check-live` passes. Then deploy the head
-  of `main` again, and `check-live` passes.
-  - **Assets across versions.** When two versions whose inventories differ
-    in a `/_astro/` file exist, roll back between them, and that file
-    answers 200 or 404 according to the active version. If no such pair
-    exists yet, this runs at the first deploy that changes a hashed file,
-    and B stays blocked until it has.
-- **S7. Quota.** The owner reads the staging Worker's request count for
-  the day of S2 to S6 in the dashboard, and records it with the number of
-  `check-live` runs.
+## Checks before production (one-time)
+
+Run in order, after the code has landed and a push CI run on `main` is
+green. Each step records the date, the SHA, the deploy run id and the
+active version id (from the dashboard) in #12. A step passes only on the
+results it names. Any other result stops the sequence; if the hostname
+exists, the owner removes the custom domain.
+
+- **S0. Retire the old pipeline.** Confirm that no `deploy-staging` run is
+  queued, waiting or running. Delete `STAGING_GATE_KEY` from both
+  environments, the `staging-manual` environment, the `STAGING_DEPLOY`
+  and `STAGING_BOOTSTRAP` variables, and the read token "IronAFS staging
+  reads". Move `CLOUDFLARE_ACCOUNT_ID` to a `staging` environment secret,
+  and set the `staging` environment as in "Names". Pass: the settings
+  pages list only the deploy token and the account id, both in `staging`.
+- **S1. Zone rules.** With a rules token (above), `zone-rules.mjs apply`,
+  then `verify`. Pass: `verify` exits 0, reporting Z1 to Z4 present and
+  Z5 absent. Delete the token.
+- **S2. Deploy before the hostname.** The owner deploys the head of `main`
+  with `before_route: true`. Pass: the job is green; the summary names the
+  SHA, the run, both artifact ids and a version id, and says no hostname
+  check ran; the dashboard shows that version active.
+- **S3. Open the hostname.** The owner adds the custom domain. Pass: the
+  dashboard shows the domain and its certificate active.
+- **S4. The regional answer from real exits.** From the owner's machine,
+  for a **US** exit and then a **non-US** exit:
+  - before and after the check, `https://www.cloudflare.com/cdn-cgi/trace`
+    reports `loc=US`, or a `loc=` other than `US`, on the same connection
+    path;
+  - `check-live https://staging.ironafs.org --staging --candidate <S2's
+    dist-cloudflare> --expect-country US` (or `non-US`) exits 0, with the
+    spoof probes.
+
+  Pass: both exits 0, both `loc` readings as expected. This is the check
+  the deploy job cannot make, and because the two exits get different
+  answers from the same URL, it also shows that no answer is shared
+  between countries.
+- **S5. Caching.** From either exit, request the policy path three times,
+  and a missing `/_astro/` file and a missing page twice each. Pass: every
+  policy answer is 200 with that exit's exact body and `Cache-Control:
+  private, no-store`; every missing path is 404 with `no-store`; no
+  response carries `cf-cache-status` `HIT`, `STALE`, `REVALIDATED` or
+  `UPDATING`.
+- **S6. Deploy with the check.** The owner deploys the head of `main` with
+  `before_route: false`. Pass: the job's `check-live` exits 0, the custom
+  domain is still listed, and the dashboard shows the new version active.
+- **S7. Rollback.** The owner rolls back to S2's version in the dashboard.
+  Pass: the dashboard shows S2's version active, and `check-live` (as in
+  S4, without `--expect-country`, with that version's SHA's
+  `dist-cloudflare`) exits 0. Then deploy the head of `main` again: a new
+  version is active and the job's check exits 0.
+  - **Assets across versions.** S2 and S6 have the same assets, so S7
+    proves the mechanism only. When two versions whose inventories differ
+    in a `/_astro/` file exist, roll back between them in both
+    directions: that file answers 200 under the version that has it and
+    404 under the other. If no such pair exists yet, this runs at the
+    first deploy that changes a hashed file, and B stays blocked until it
+    has.
+- **S8. Quota.** Read the staging Worker's request count in the dashboard
+  for the window from S3 to the end of S7, and record it with the number
+  of `check-live` runs in that window. This is a measurement, not a pass
+  or fail. B uses it to decide how shared-quota exhaustion is handled.
 
 Passing them unblocks B's design, not production.
 
@@ -248,56 +346,67 @@ Passing them unblocks B's design, not production.
 
 | Risk | Covered by |
 |---|---|
-| A wrong regional policy answer | The Worker's unit tests; spoof probes in every `check-live`; S3 from real US and non-US exits; B repeats S3 on `www` before switching it, and after any change to the Worker or the zone rules |
-| Deploying something CI did not test | Head-of-`main` only; artifacts by id from that commit's push run; the inventory check; the checkout's commit check; owner approval of every run; `--ignore-scripts`; the configuration allowlist |
+| A wrong regional policy answer | The Worker's unit tests; spoof probes in every `check-live`; S4 from verified US and non-US exits; B repeats S4 on `www` before switching it, and after any change to the Worker or the zone rules |
+| Deploying something CI did not test | Head-of-`main` only, checked three times; artifacts by id from that commit's push run; the inventory check; the checkout's commit check; the CI dry run of the same bundling; owner approval of every run; no reruns; `--ignore-scripts`; the configuration allowlist |
 | The deploy token's reach | Only the approved deploy job holds it; it never reaches a build or test step; `SECURITY.md` states its reach |
-| The shared daily quota | A missing path invokes the Worker, so anyone can spend the account's daily allowance through the public staging hostname. Past the limit, the policy path fails closed (analytics off by default) and existing assets are still served. S7 measures the cost; B decides whether staging needs a rate-limiting rule |
-| Analytics from staging | The tag loads only on `www` and loopback |
-| A stale or shared policy answer | `private, no-store`, Z4 and S4 |
+| The shared daily quota | A missing path invokes the Worker, so anyone can spend the account's daily allowance through the public staging hostname. Past the limit, the policy path fails and the browser treats that as no answer (analytics off by default). S8 measures the cost; B decides how exhaustion is handled before activation |
+| Analytics from staging | The tag loads only on `www` and loopback; the browser tests below |
+| A stale or shared policy answer | `private, no-store`, Z4, S4 and S5 |
 
 ## Tests
 
 The failure each guards against is reproduced in a test first.
 
-- **The resolver** (fake GitHub API): a SHA that is not the head of
-  `main`, including an older commit on it; a CI run that failed, ran for a
-  pull request, or came from another repository or branch; a missing,
-  expired or duplicated artifact; artifacts from an earlier attempt than
-  the latest; a malformed SHA. Each gives no identity.
-- **`deploy.mjs`** (fake commands): the layout, inventory, input-integrity,
-  configuration and child-environment checks above; a head that moved
-  between `identify` and step 1, or between steps 1 and 5, stops before
-  any `wrangler` call; `--before-route` skips `check-live` and says so
-  first in the summary; without it, `check-live`'s exit 1 fails and exit 3
-  warns; neither the token nor the account id appears in any output.
+- **The resolver** (fake GitHub API): a ref other than `refs/heads/main`;
+  a SHA that is not the head of `main`, including an older commit on it; a
+  CI run that failed, ran for a pull request, or came from another
+  repository or branch; a missing, expired or duplicated artifact;
+  artifacts from an earlier attempt than the latest; a malformed SHA. Each
+  writes no output and exits 1.
+- **`deploy.mjs`** (fake commands): the layout, inventory,
+  input-integrity, configuration and child-environment checks above; a
+  head that moved before step 1, between steps 1 and 5, or between the
+  upload and step 7 stops before the next `wrangler` call, with no
+  activation; the activation call carries `--yes`; `--before-route`
+  skips `check-live` and says so first in the summary; a failed
+  `check-live` still writes the summary before exit 1; exit 3 warns;
+  `--dry-run` needs no credential; neither the token nor the account id
+  appears in any output.
 - **The workflow file** (parsed): only `workflow_dispatch`; `permissions:
-  {}` at the top; `deploy` uses the `staging` environment and the
-  concurrency group; the secret appears only in `deploy.mjs`'s step; every
-  checkout has `persist-credentials: false`; the candidate checkout's
-  `ref` is `identify`'s `sha`.
+  {}` at the top; no `${{ }}` inside any `run:` line; `deploy` uses the
+  `staging` environment and the concurrency group, and its first step
+  refuses `run_attempt` other than 1; both Cloudflare values come from
+  `secrets.` and appear only in `deploy.mjs`'s step; every checkout has
+  `persist-credentials: false`; the candidate checkout's `ref` is
+  `identify`'s `sha` output.
 - **Analytics:** a unit test of the host allowlist (`www.ironafs.org`,
   `127.0.0.1` and `localhost` load the tag; `staging.ironafs.org`,
   `ironafs.org`, `www.ironafs.org.example` and an empty host do not). In
-  the `chromium-hosts` browser project, on `staging.ironafs.org` with a
-  stored grant and with a US policy answer, no request reaches
-  `www.googletagmanager.com` or either `google-analytics.com` host, and no
-  `ironafs_nonprod_*` cookie appears; on `www.ironafs.org` the tag loads
-  as today. The cookie-writing tests that need a non-production host that
-  loads the tag run on `127.0.0.1`.
+  the `chromium-hosts` browser project, on `staging.ironafs.org`:
+  - the local server receives the policy request, and the notice shows
+    the mode it answered;
+  - allow, then reload with the saved grant, then decline: the stored
+    choice and the status text follow each step;
+  - across all of it, no request reaches `www.googletagmanager.com` or
+    either `google-analytics.com` host, and no `ironafs_nonprod_*` cookie
+    appears.
+
+  The same steps on `www.ironafs.org` load the mocked tag as today.
 
 ## Carried to B
 
-- S3's two-exit regional check on `www`, before the switch and after any
-  change to the Worker or the zone rules.
-- Zone rules first (the `www` copies of Z1, Z2 and Z4, never Z3), then the
-  production Worker, then the hostname. A Worker's very first deploy uses
-  `wrangler deploy`, since `versions upload` needs an existing Worker.
+- S4's two-exit regional check on `www`, before the switch and after any
+  change to the Worker or the zone rules. B defines how the check reaches
+  `www`'s Worker before the switch.
+- Zone rules first (the `www` copies of Z1, Z2 and Z4, never Z3), then
+  the production Worker, then the hostname. Production's first deploy
+  creates its Worker, so it uses `wrangler deploy` once; B specifies it.
 - `www` has an existing DNS record and origin, and a Custom Domain
   conflicts with an existing record. B chooses between a route and a
   custom domain, and keeps the origin available for failback.
 - Production's own environment and token, or a stated reason to share
   staging's.
 - The privacy page's wording on activation and on failback.
-- S7's measurement, and whether staging needs a rate-limiting rule.
-- Production rollback: the dashboard rollback of S6. A deploy still ships
+- How shared-quota exhaustion is handled, using S8.
+- Production rollback: the dashboard rollback of S7. A deploy still ships
   only the head of `main`.
