@@ -262,8 +262,8 @@ both before and after every step, subtest, dispatch and restore.
   `node tools/a3/read.mjs routes` and `node tools/a3/read.mjs active`
   before and after. Reconcile all reads. A non-empty or unverified list
   makes the sample inconclusive. Invoke **Close** immediately.
-  In 5–6 read the four lists before 5.1 and after `gate` in 6. Start
-  `gate` immediately after the route read in 5.4.
+  During 5–6 take these readings in the order given there, with no delay
+  before M-E. The four lists come before 5.1 and after `gate` in 6.
 - **Controller** runs `node tools/a3/candidate.mjs head`. Call its full
   SHA **H**. Require agreement with the local checkout and the owner's
   repository Code › main › latest commit. Require a successful completed
@@ -1342,8 +1342,8 @@ use this same procedure through the last empty check only.
    Require apply and verify 0, Z5 absent, Z1–Z4 intact and all foreign
    entries preserved. **Owner** repeats the four dashboard checks in 2.
    Invoke **Close** immediately on a non-empty or unverified list (P15).
-   Delete the rules credential. **Controller** verifies the route
-   unchanged.
+   Delete the rules credential, even on a stop. **Controller** verifies
+   the route unchanged.
 4. **Owner**, Off, runs full Dispatch at the merged SHA, bootstrap false.
    Only this approved run is exempt from cancellation. Require the
    keyless staging hostname check to run and pass without a warning.
