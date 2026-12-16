@@ -129,6 +129,15 @@ for (const width of [360, 180]) {
     await page.setViewportSize({ width, height: 640 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto('/');
+    // The walk starts from a settled page: web fonts in, and the analytics notice's clearance (a ResizeObserver,
+    // a rendering update later) applied to the page's bottom padding. WebKit reveals a focused control at the next
+    // rendering update; a clearance change in that same update shortens the page and the reveal is lost.
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForFunction(() => {
+      const notice = document.querySelector('[data-analytics-banner]');
+      return !notice || notice.hidden || getComputedStyle(notice).position !== 'fixed'
+        || parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--analytics-clearance')) === Math.ceil(notice.getBoundingClientRect().height);
+    }, null, { polling: 'raf' });
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     const result = await page.evaluate(async () => {
       const header = document.getElementById('site-header');
