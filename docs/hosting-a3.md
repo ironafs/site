@@ -912,8 +912,8 @@ the original outcome separately. A successful restore cannot erase it.
    promote the old id by hand. **Controller** reads routes again.
 3. **Owner** verifies the new main version, SHA and 100% activation.
    **Controller** repeats `gate`. **Owner** repeats the four dashboard
-   checks in 2. Invoke **Close** under 4 on a non-empty or unverified
-   list (P15). **Controller** runs `node tools/a3/http.mjs contract`
+   checks in 2. Invoke **Close** immediately on a non-empty or
+   unverified list (P15). **Controller** runs `node tools/a3/http.mjs contract`
    and `node tools/a3/http.mjs restored`. Require the unmodified policy,
    absent fixture headers, normal OPTIONS 405 and both X paths back to
    404. In 12 run `restored` on both exits. Require unchanged routes.
