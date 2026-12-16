@@ -74,8 +74,7 @@ Worker that does not bundle fails CI.
 on:
   workflow_dispatch:
     inputs:
-      sha:          { type: string, required: true }
-      before_route: { type: boolean, default: false }
+      sha: { type: string, required: true }
 permissions: {}
 ```
 
@@ -87,12 +86,12 @@ and outputs reach scripts as environment variables.
 No secret and no environment. `timeout-minutes: 5`, permissions
 `actions: read` and `contents: read`. It checks out the workflow's own
 commit into `trusted/` with `persist-credentials: false`, then runs
-`node trusted/tools/deploy/resolve.mjs`, with `SHA` and `BEFORE_ROUTE`
-(the inputs), `GITHUB_REF`, `GITHUB_SHA`, `GITHUB_REPOSITORY` and
+`node trusted/tools/deploy/resolve.mjs`, with `SHA` (the input),
+`GITHUB_REF`, `GITHUB_SHA`, `GITHUB_REPOSITORY` and
 `GITHUB_TOKEN` in its environment. The candidate is accepted only when all
 of these hold:
-- `GITHUB_REF` is `refs/heads/main`, `SHA` is 40 lowercase hex
-  characters, and `BEFORE_ROUTE` is exactly `true` or `false`;
+- `GITHUB_REF` is `refs/heads/main`, and `SHA` is 40 lowercase hex
+  characters;
 - `GITHUB_SHA`, the workflow's own commit, equals `SHA`. So `trusted/` and
   `candidate-src/` are the same commit, and the deploy job's `wrangler`
   pin and lock file are the ones CI's dry run used;
@@ -104,8 +103,8 @@ of these hold:
   and exactly one `inventory-<sha>-<attempt>`.
 
 On success it writes the identity (`sha`, `run_id`, `run_attempt`,
-`assets_artifact_id`, `inventory_artifact_id`) and `before_route`, each
-validated, to `GITHUB_OUTPUT`, and the same values to the job summary,
+`assets_artifact_id`, `inventory_artifact_id`), each validated, to
+`GITHUB_OUTPUT`, and the same values to the job summary,
 which the owner reads before approving. On any failure it writes no
 output, prints the reason, and exits 1, so a refused dispatch is red.
 `resolve.mjs` keeps only this mode; its automatic, approval and bootstrap
@@ -137,8 +136,7 @@ Its steps:
    whose lock file pins every dependency's integrity. The root's `npm ci`
    and scripts never run in this job.
 4. Run `node trusted/tools/deploy/deploy.mjs` with the identity as
-   arguments and `--before-route` when `identify`'s validated
-   `before_route` output is `true`. Its step
+   arguments. Its step
    environment has `GITHUB_TOKEN` and the two Cloudflare secrets, and no
    other secret.
 
@@ -162,10 +160,6 @@ the version to roll back from.
    The resolver logic runs again in-process and must give the same
    identity, with `sha` still the head of `main`. Each identity check ends
    with a fresh read of `main`'s head, after the run and artifact lookups.
-   With `--before-route`, it also looks up `staging.ironafs.org` (A and
-   AAAA) and proceeds only if both answers are a definite "no such name".
-   Any address, any other error or a timeout refuses: once the hostname
-   may exist, every deploy is checked.
 2. **Lay out the candidate** in a new, empty `$RUNNER_TEMP/candidate`:
    - copy the Worker and its imports (`worker/index.mjs`,
      `src/hosting/headers.mjs`, `src/hosting/policy.mjs`) from
@@ -215,7 +209,7 @@ the version to roll back from.
    only leaves an inactive version behind.
 8. **Activate.** `wrangler versions deploy <version>@100% --yes --config
    <candidate>/wrangler.json --message <sha>`.
-9. **Check staging,** unless `--before-route`: `check-live
+9. **Check staging,** on every deploy: `check-live
    https://staging.ironafs.org --staging --candidate <candidate>/assets`.
    Exit 1 is a failure. Exit 3 (rate limiting only) is a warning in the
    job, though never a pass in the checks below. There is no
@@ -224,9 +218,7 @@ the version to roll back from.
 10. **Summary:** the SHA, the CI run and attempt, both artifact ids, the
     `wrangler` version (from `trusted/tools/deploy/package.json`), the
     Worker version id, `check-live`'s exit status, and the policy mode it
-    reported: `skipped` when it did not run, `unavailable` when it printed
-    none. With `--before-route`, its first line says that no hostname
-    check ran.
+    reported, or `unavailable` when it printed none.
 
 Every path passed to a child is absolute, and `wrangler` is called by its
 path under `trusted/tools/deploy/node_modules`.
@@ -335,10 +327,13 @@ exists, the owner removes the custom domain.
 - **S1. Zone rules.** With a rules token (above), `zone-rules.mjs apply`,
   then `verify`. Pass: `verify` exits 0, reporting Z1 to Z4 present and
   Z5 absent. Delete the token.
-- **S2. Deploy before the hostname.** The owner deploys the head of `main`
-  with `before_route: true`. Pass: the job is green; the summary names the
-  SHA, the run, both artifact ids and a version id, and says no hostname
-  check ran; the dashboard shows that version active.
+- **S2. Deploy before the hostname.** The owner deploys the head of
+  `main`. The hostname does not exist yet, so the job's check fails and
+  the job ends red, as expected. Pass: the summary names the SHA, the run,
+  both artifact ids, a version id and `check-live` exit 1; the check's
+  only failure is that `staging.ironafs.org` does not resolve; the
+  dashboard shows that version active. Any other failure stops the
+  sequence.
 - **S3. Open the hostname.** The owner adds the custom domain. Pass: the
   dashboard shows the domain and its certificate active.
 - **S4. The regional answer from real exits.** From the owner's machine,
@@ -359,7 +354,8 @@ exists, the owner removes the custom domain.
     `www.googletagmanager.com` or either `google-analytics.com` host.
 
   Record with the result the active version id, its CI identity and
-  artifact ids, and S1's `verify` output. Pass: both exits 0, both `loc`
+  artifact ids, and the `verify` output of the run it relies on (S1's,
+  or the fresh one of a repeat). Pass: both exits 0, both `loc`
   readings as expected, and the browser steps as stated. This is the check
   the deploy job cannot make, and because the two exits get different
   answers from the same URL, it also shows that no answer is shared
@@ -370,8 +366,8 @@ exists, the owner removes the custom domain.
   private, no-store`; every missing path is 404 with `no-store`; no
   response carries `cf-cache-status` `HIT`, `STALE`, `REVALIDATED` or
   `UPDATING`.
-- **S6. Deploy with the check.** The owner deploys the head of `main` with
-  `before_route: false`. Pass: the job's `check-live` exits 0, the custom
+- **S6. Deploy with the check.** The owner deploys the head of `main`
+  again. Pass: the job's `check-live` exits 0, the custom
   domain is still listed, and the dashboard shows the new version active.
 - **S7. Rollback.** The owner rolls back to S2's version in the dashboard.
   Pass: the dashboard shows S2's version active, and `check-live` (as in
@@ -399,8 +395,9 @@ exists, the owner removes the custom domain.
 If the Worker inputs or the zone rules change after S4 and before B
 starts, S4 and S5 are repeated against the active version, using that
 version's own recorded artifacts and a fresh `verify`. S4's browser steps
-are also repeated whenever the consent script's bundle changes, even if
-the Worker and the rules have not. Passing them
+are also repeated whenever the consent script's bundle, or the page
+markup that loads and starts it, changes, even if the Worker and the
+rules have not. Passing them
 unblocks B's design, not production.
 
 ## Risks and what covers each
@@ -419,8 +416,7 @@ unblocks B's design, not production.
 The failure each guards against is reproduced in a test first.
 
 - **The resolver** (fake GitHub API): a ref other than `refs/heads/main`;
-  a workflow commit that differs from `SHA`; `BEFORE_ROUTE` other than
-  `true` or `false` (both valid values reach the output and summary);
+  a workflow commit that differs from `SHA`;
   a SHA that is not the head of `main`, including an older commit on it; a
   CI run that failed, ran for a pull request, or came from another
   repository or branch; a missing, expired or duplicated artifact;
@@ -430,11 +426,9 @@ The failure each guards against is reproduced in a test first.
   input-integrity, configuration and child-environment checks above; a
   head that moved before step 1, between steps 1 and 5, or between the
   upload and step 7 stops before the next `wrangler` call, with no
-  activation; the activation call carries `--yes`; `--before-route`
-  proceeds only on a definite "no such name" for both lookups, and
-  refuses on an address, any other error or a timeout; each existing configuration check
-  still refuses its mutated value; `--before-route`
-  skips `check-live` and says so first in the summary; a failed
+  activation; the activation call carries `--yes`; each existing
+  configuration check still refuses its mutated value; `check-live` runs
+  on every deploy; a failed
   `check-live` still writes the summary before exit 1; exit 3 warns;
   `--dry-run` needs no credential; neither the token nor the account id
   appears in any output.
