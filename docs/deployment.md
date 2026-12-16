@@ -381,14 +381,14 @@ exists, the owner removes the custom domain.
     differ in a `/_astro/` file exist, roll back between them in both
     directions, with the expected version shown active each time: under
     the version that has the file, its body's SHA-256 equals its
-    inventory entry; under the other, it answers the contract's 404.
+    inventory entry; under the other, it answers the contract's 404. If
+    no such pair exists yet, this runs at the first deploy that changes a
+    hashed file, and B stays blocked until it has.
   - **Keeping the artifacts.** GitHub keeps CI artifacts for 7 days. For
     each version used in S7, the owner downloads both its artifacts by
     their recorded ids before they expire, checks the assets against the
     inventory, and keeps the copies until the assets-across-versions check
-    has passed. The checks use those copies. If no such pair exists yet, this runs at the
-    first deploy that changes a hashed file, and B stays blocked until it
-    has.
+    has passed. The checks use those copies.
 - **S8. Quota.** Read the staging Worker's request count in the dashboard
   for the window from S3 to the end of S7, and record it with the number
   of `check-live` runs in that window. This is a measurement, not a pass
