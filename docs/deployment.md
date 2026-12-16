@@ -328,12 +328,14 @@ exists, the owner removes the custom domain.
   then `verify`. Pass: `verify` exits 0, reporting Z1 to Z4 present and
   Z5 absent. Delete the token.
 - **S2. Deploy before the hostname.** The owner deploys the head of
-  `main`. The hostname does not exist yet, so the job's check fails and
-  the job ends red, as expected. Pass: the summary names the SHA, the run,
-  both artifact ids, a version id and `check-live` exit 1; the check's
-  only failure is that `staging.ironafs.org` does not resolve; the
-  dashboard shows that version active. Any other failure stops the
-  sequence.
+  `main`. Its only purpose is to make this design's code the active
+  version before anyone can reach it. The hostname does not exist yet (S0
+  confirmed there is no DNS record), so the job's check cannot reach it
+  and the job ends red; that result is disregarded. S4 and S5 run the full
+  check against this same version once the hostname exists. Pass: the
+  summary names the SHA, the run, both artifact ids and a version id, and
+  the dashboard shows that version active. A run that ends before
+  activation (no version id in the summary) stops the sequence.
 - **S3. Open the hostname.** The owner adds the custom domain. Pass: the
   dashboard shows the domain and its certificate active.
 - **S4. The regional answer from real exits.** From the owner's machine,
