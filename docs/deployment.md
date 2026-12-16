@@ -288,8 +288,9 @@ exists, the owner removes the custom domain.
   has no DNS record. Pass: the settings pages list only the deploy token
   and the account id, both in `staging`, and staging has no way in.
 - **S1. Zone rules.** With a rules token (above), `zone-rules.mjs apply`,
-  then `verify`. Pass: `verify` exits 0, reporting Z1 to Z4 present and
-  Z5 absent. Delete the token.
+  then `verify`. Pass: `verify` exits 0 and prints no planned change. It prints
+  nothing when the zone matches the managed rules (Z1 to Z4 present), and
+  a Z5 still present would show as `ironafs-staging-z5 retire`. Delete the token.
 - **S2. Deploy before the hostname.** The owner deploys the head of
   `main`. Its only purpose is to make this design's code the active
   version before anyone can reach it. The hostname does not exist yet (S0
