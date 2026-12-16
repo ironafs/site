@@ -6,13 +6,12 @@
 ## Parts and class
 
 The move from the current origin server to Cloudflare Workers static
-assets has four parts. Each is designed and reviewed on its own:
+assets has three parts. Each is designed and reviewed on its own.
 
 | Part | What it is | Class |
 |---|---|---|
 | **A1** (this design) | The code only: the header and zone-rule module, the Cloudflare artifact, the policy Worker, `check-live` and its fixtures, tests, a cookie fix for non-production hosts, and a stricter policy check in the browser. | S |
-| **A2** | The staging deploy pipeline and installing the staging zone rules. | S |
-| **A3** | The staging rehearsal runbook (#12). | S |
+| [**Deployment**](deployment.md) | Staging deploys, zone rules and checks before production. | S |
 | **B** | Production activation: the `www` switch, routine production deploys, rollback, failback, the privacy text, and retiring the origin. | R |
 
 ## What landing A1 changes
@@ -38,7 +37,7 @@ On other hosts, the cookie fix applies.
 
 ## The effective contract on Cloudflare
 
-This is what `check-live` asserts and A2 to B must deliver. It was
+The checker enforces this contract on staging and production. It was
 measured on the live site on 2026-12-14, with the departures the earlier
 review accepted. Its literal values live in
 `tests/fixtures/hosting-contract.json`, transcribed from the tables below
@@ -62,7 +61,7 @@ for `GET`, with an empty body. No response in any class sets a cookie.
 
 The "Source" column says where each value comes from:
 - **`_headers`**: `dist-cloudflare/_headers`;
-- **zone**: the zone rules, defined and tested in A1 and installed by A2;
+- **zone**: the zone rules, defined and tested in A1 and installed as in [Deployment](deployment.md#zone-rules);
 - **Worker**: `worker/index.mjs`.
 
 | # | Request | Status, body | `Cache-Control` | Security headers | Source |
@@ -108,7 +107,7 @@ actually sends on C2, C3, C6 and C7, for the record.
 - **the zone rules as data**: each rule has a hostname list, a path
   predicate, a status predicate and its `set` actions.
 
-**Zone rules for staging.** A2 installs all four. B adds `www` copies of Z1, Z2 and Z4 only. Z3 is never installed for `www`.
+**Zone rules for staging.** [Deployment](deployment.md#zone-rules) installs all four. B adds `www` copies of Z1, Z2 and Z4 only. Z3 is never installed for `www`.
 
 | | Hostname | Path | Status | Action |
 |---|---|---|---|---|
@@ -185,12 +184,12 @@ origin's answer meets all three conditions.
 
 ## Cookies on hosts other than production
 
-**The problem.** Today, on any hostname, `clearCookies` expires matching
-cookies on every parent domain. Google's tag writes its cookies on the
-registrable domain. So on a staging host under `ironafs.org`, the tag
-would share production's cookies, and declining would delete them.
+The consent script loads Google's tag only on `www.ironafs.org`,
+`127.0.0.1` and `localhost`. On every host it checks the policy,
+shows the notice, honours Global Privacy Control, saves choices and
+clears cookies. On staging neither the US default nor a grant loads
+the tag. See [Analytics on staging](deployment.md#analytics-on-staging).
 
-**The fix.**
 - `src/data/analytics.ts` keeps its static production constants. The
   privacy page's cookie table reads them at build time.
 - It gains:
@@ -214,8 +213,8 @@ would share production's cookies, and declining would delete them.
   - the same expiries: host-only, then each parent domain;
   - the same order of calls.
 - **On any other host:**
-  - the tag gets `cookie_domain: 'none'` and prefix `ironafs_nonprod`, in
-    both the initial `gtag('set', …)` and the `config`;
+  - the plan specifies `cookie_domain: 'none'` and the prefix `ironafs_nonprod`.
+    On loopback these apply to both the initial `gtag('set', …)` and the `config`.
   - at startup it clears the exact legacy names; when analytics is
     disabled, `_ga`, `_ga_*`, the non-production prefixed names and the
     production prefixed names;
@@ -223,8 +222,8 @@ would share production's cookies, and declining would delete them.
     touches a cookie scoped to a parent domain.
 - **The privacy page's cookie table** is built with the production names,
   as today. On a non-production host, the consent script replaces each
-  cookie name in it with the plan's name, so the page names the cookies
-  actually set. On `www.ironafs.org`, nothing in the table is touched.
+  cookie name in it with the plan's name, including on staging where
+  the tag never runs. On `www.ironafs.org` the table stays unchanged.
 
 ## Local configuration and harness
 
@@ -236,7 +235,7 @@ would share production's cookies, and declining would delete them.
 - `workers_dev: false` and `preview_urls: false`; observability off;
   `compatibility_date` pinned.
 - It has no routes and no environments. A build test fails if it gains
-  `routes`, `env` or `workers_dev: true` before A2.
+  `routes`, `env` or `workers_dev: true`.
 
 **`wrangler`** is an exact-pinned devDependency (MIT OR Apache-2.0,
 approved by the owner on 2026-12-14). It is recorded with the build and
@@ -431,21 +430,21 @@ matrix):
   target receives no request.
 - **New: a 200 that breaks the contract** (wrong media type, extra key).
   Analytics stays off by default.
-- **New: cookie isolation,** in a new spec file,
-  `tests/e2e/cookie-hosts.spec.mjs`. It runs in a new Playwright project,
-  `chromium-hosts`, which maps `*.ironafs.org` to the local server with
-  host-resolver rules, with the tag mocked as today. The project's
-  `testMatch` is only that file, and every other project lists it in
-  `testIgnore`.
-  - On `staging.ironafs.org`, cookies seeded with `Domain=ironafs.org`
-    survive allow then decline, and the host-only `ironafs_nonprod_*`
-    cookies the mock sets are removed.
-  - On `www.ironafs.org`, the same steps clear the parent-domain cookies,
-    as today. A reload with a saved grant keeps the active prefixed
-    cookies.
-  - On `staging.ironafs.org`, the privacy page's table names the
-    `ironafs_nonprod` cookies. On `www.ironafs.org` it names the
-    production ones.
+- **Cookie isolation.** `tests/e2e/cookie-hosts.spec.mjs` runs only in
+  `chromium-hosts`, which maps `*.ironafs.org` to the local server.
+  The tag can load only on `www.ironafs.org` and the two loopback names
+  `127.0.0.1` and `localhost`. The test mocks any tag request.
+  - On staging and `www`, the local server answers C11 in each mode. The
+    notice matches the answer. The stored choice and status follow
+    allow, reload with a saved grant, then decline.
+  - On staging no request to Google is attempted and no
+    `ironafs_nonprod_*` cookie appears. Exact-host and parent-domain
+    cookies survive. The dialog shows the non-production names.
+  - On `127.0.0.1` the mock writes host-only `ironafs_nonprod_*` cookies
+    and declining clears them.
+  - On `www.ironafs.org` the dialog shows the production names. The mock
+    loads, a saved grant keeps the active cookies on reload, and declining
+    clears both exact-host and parent-domain cookies.
 
 **`serve.mjs`** uses the module. The existing browser suite must still
 pass with only the cookie-shape updates above.
@@ -475,37 +474,11 @@ required. Where a point and the text above differ, the point governs.
 - **W8** (major; docs/hosting.md:39–45, 70–83, 91–100, 271–315). The probes and mutations do not cover the full stated contract. C1 requires the requested page, but the body checks omit C1, so swapping two HTML responses can pass. C2 describes every page directory but probes only `/privacy`. The departure table gives a literal `Server` value without saying whether it is asserted or observational. An ordinary Node HTTP fixture also suppresses HEAD bodies, so a normal fixture response cannot exercise the promised nonempty-HEAD mutation. Required: Probe each page and its slash redirect from the candidate inventory, and verify page identity on GET. Define which headers belong to the asserted contract. Use a wire-level fixture for an illegal HEAD body if the checker claims to detect it, and test the Worker’s HEAD response directly.
 
 - **W9** (major; docs/hosting.md:122–125, 231–235, 458–464). A1 builds an assets-only `dist-cloudflare/`, while Wrangler’s entry point and its imported headers module live outside it. The A2 handoff binds the asset artifact to the checked SHA but leaves the corresponding Worker input unspecified. Required: Define an A1 handoff that binds both the static assets and the Worker input to the same checked revision. Keep the Worker outside the public asset directory and leave credential handling and deployment orchestration to A2.
+
 ## Requirements carried to later parts
 
-Each comes from the reviews of the first design (closed PR #11) and stays
-a requirement of its part.
-
-**A2, the staging deploy pipeline:**
-- **The deploy job is separate from the build.** Build and test run
-  without secrets. A fresh job, holding the credential, deploys the
-  `dist-cloudflare/` artifact bound to the checked SHA, using a
-  separately installed, pinned `wrangler` and a validated staging-only
-  configuration. No build hook or artifact-provided executable runs in
-  it.
-- **Gates:** CI success, upstream event `push`, this repository, branch
-  `main`, and the exact `head_sha`.
-- **Eligibility before the concurrency group.** It is checked before a
-  run enters the group, with a mechanism that keeps the newest eligible
-  SHA, and freshness is checked again right before the upload.
-- **A ready gate.** It stays off until A3's rehearsal passes.
-- **The zone rules.** Install Z1 to Z4 exactly as A1's module defines
-  them. No `www` rule is created before B.
-- **The token is not a boundary.** It can reach any Worker on the
-  account.
-- **The quota is shared** with production when both are in the same
-  account.
-
-**A3, the rehearsal runbook:** as in #12.
-
-**B, production activation:**
-- the requirements listed in the closed design's "Part B: requirements
-  carried forward": first activation, candidates, credential isolation,
-  the known-good version, the non-US check, credentials, quota, failback,
-  route preservation, zone rules first, and retiring the origin;
-- the privacy text's timing (above);
-- the `www` copies of Z1, Z2 and Z4, never Z3.
+[Deployment](deployment.md) covers the staging pipeline, Z1 to Z4 and
+the checks before production. Its [requirements for Part B](deployment.md#carried-to-b)
+include the regional checks, deployment credentials, shared quota,
+rollback and failback. Part B also covers the timing of the privacy
+text, the `www` copies of Z1, Z2 and Z4 only, and retiring the origin.

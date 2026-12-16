@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { stagingGateKeyPattern, zoneRules } from '../src/hosting/headers.mjs';
+import { zoneRules } from '../src/hosting/headers.mjs';
 
 const staging = 'staging.ironafs.org';
 const phases = {
@@ -8,9 +8,9 @@ const phases = {
   request: 'http_request_cache_settings',
   response: 'http_response_headers_transform',
 };
-const managed = new Map([['Z1', 'response'], ['Z2', 'response'], ['Z3', 'response'], ['Z4', 'request'], ['Z5', 'firewall']]
+const managed = new Map([['Z1', 'response'], ['Z2', 'response'], ['Z3', 'response'], ['Z4', 'request']]
   .map(([id, phase]) => ['ironafs-staging-' + id.toLowerCase(), phases[phase]]));
-const retired = new Map();
+const retired = new Map([['ironafs-staging-z5', phases.firewall]]);
 const ownedRefs = [...managed.keys(), ...retired.keys()];
 const fields = ['ref', 'description', 'expression', 'action', 'action_parameters', 'enabled'];
 const idPattern = /^[0-9a-f]{32}$/;
@@ -18,20 +18,16 @@ const safeId = rule => typeof rule.id === 'string' && idPattern.test(rule.id) ? 
 const descriptionPrefix = 'IronAFS staging ';
 const apiOrigin = 'https://api.cloudflare.com';
 
-function predicates({ path, statuses, except, missingHeaderMatch }, key) {
+function predicates({ path, statuses, except }) {
   const conditions = [];
   if (path) conditions.push('http.request.uri.path eq ' + JSON.stringify(path));
   if (statuses?.length === 1) conditions.push('http.response.code eq ' + statuses[0]);
   else if (statuses) conditions.push('http.response.code in {' + statuses.join(' ') + '}');
-  if (except) conditions.push('not (' + predicates(except, key).join(' and ') + ')');
-  if (missingHeaderMatch) {
-    conditions.push('not any(http.request.headers[' + JSON.stringify(missingHeaderMatch.toLowerCase()) + '][*] eq ' + JSON.stringify(key) + ')');
-  }
+  if (except) conditions.push('not (' + predicates(except).join(' and ') + ')');
   return conditions;
 }
 
-export function renderRules(key) {
-  if (managed.has('ironafs-staging-z5') && !stagingGateKeyPattern.test(key ?? '')) throw new Error('Invalid staging gate key');
+export function renderRules() {
   const byPhase = Object.fromEntries(Object.values(phases).map(phase => [phase, []]));
   for (const rule of zoneRules.filter(rule => rule.hosts.includes(staging))) {
     const ref = 'ironafs-staging-' + rule.id.toLowerCase();
@@ -41,11 +37,10 @@ export function renderRules(key) {
     const host = 'http.host eq ' + JSON.stringify(rule.hosts[0]);
     const rendered = {
       ref, description: descriptionPrefix + rule.id,
-      expression: '(' + [host, ...predicates(rule.when, key)].join(' and ') + ')',
+      expression: '(' + [host, ...predicates(rule.when)].join(' and ') + ')',
       enabled: true,
     };
-    if (rule.action.block) rendered.action = 'block';
-    else if (rule.action.cache === 'bypass') {
+    if (rule.action.cache === 'bypass') {
       rendered.action = 'set_cache_settings';
       rendered.action_parameters = { cache: false };
     } else {
@@ -184,10 +179,10 @@ function inspect(phase, state, desired, log, notice = false) {
   }
 }
 
-function ordered(phase, rules, desired) {
+function ordered(rules, desired) {
   const active = rules.filter(rule => !retired.has(rule.ref));
   const present = desired.filter(want => active.some(rule => rule.ref === want.ref));
-  const block = phase === phases.firewall ? active.slice(0, present.length) : active.slice(active.length - present.length);
+  const block = active.slice(active.length - present.length);
   return present.every((want, i) => want.ref === block[i].ref && want.ref === desired[i].ref);
 }
 
@@ -195,7 +190,7 @@ function planPhase(phase, state, desired, log) {
   const add = [];
   const change = [];
   const remove = state.rules.filter(rule => retired.has(rule.ref));
-  const move = !ordered(phase, state.rules, desired);
+  const move = !ordered(state.rules, desired);
   for (const want of desired) {
     const current = state.rules.find(rule => rule.ref === want.ref);
     if (!current) {
@@ -237,13 +232,12 @@ async function applyPhase(api, phase, state, desired, plan) {
   for (const want of desired) {
     const index = rules.findIndex(rule => rule.ref === want.ref);
     const current = rules[index];
-    const first = phase === phases.firewall;
     if (!current) {
-      const position = { index: first ? 1 : rules.length + 1 };
+      const position = { index: rules.length + 1 };
       await api(phase, path, 'POST', { ...want, position });
       rules.splice(position.index - 1, 0, want);
     } else {
-      const end = first ? 0 : rules.length - 1;
+      const end = rules.length - 1;
       const move = plan.move && index !== end;
       if (!move && !plan.change.includes(want)) continue;
       const position = move ? { index: end + 1 } : undefined;
@@ -272,11 +266,8 @@ export async function zoneRulesCommand(args, { env = process.env, log = console.
     const [command, flag, zone, ...extra] = args;
     if (!['plan', 'apply', 'verify'].includes(command) || flag !== '--zone' ||
       !idPattern.test(zone ?? '') || extra.length) throw new RulesError('Usage: zone-rules.mjs plan|apply|verify --zone ZONE_ID');
-    if (managed.has('ironafs-staging-z5') && !stagingGateKeyPattern.test(env.STAGING_GATE_KEY ?? '')) {
-      throw new RulesError('Invalid staging gate key');
-    }
     if (!env.CLOUDFLARE_ZONE_RULES_TOKEN) throw new RulesError('Zone rules token is required');
-    const desired = renderRules(env.STAGING_GATE_KEY);
+    const desired = renderRules();
     const api = cloudflare(zone, env.CLOUDFLARE_ZONE_RULES_TOKEN, env.ZONE_RULES_API_URL ?? apiOrigin);
     const initial = new Map();
     let changed = false;

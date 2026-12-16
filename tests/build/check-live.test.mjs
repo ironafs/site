@@ -5,7 +5,6 @@ import { promisify } from 'node:util';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { node, server, temp } from '../fixtures/deploy.mjs';
-import { gate } from '../fixtures/rulesets-api.mjs';
 import { fileURLToPath } from 'node:url';
 import { checkLive } from '../../tools/check-live.mjs';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
@@ -197,7 +196,7 @@ test('agreeing spoof probes must honor expected country when the GET baseline is
   assert.equal(match.status, 3, match.log.join('\n'));
 });
 
-test('a gated check uses the supplied Cloudflare candidate and reports the policy mode last', async t => {
+test('a staging check uses the supplied Cloudflare candidate and reports the policy mode last', async t => {
   const candidate = join(temp(t), 'dist-cloudflare');
   for (const [path, body] of Object.entries({
     'index.html': '<title>Candidate</title><link rel="canonical" href="https://example.invalid/">',
@@ -210,47 +209,25 @@ test('a gated check uses the supplied Cloudflare candidate and reports the polic
     writeFileSync(file, body);
   }
   const requestMethods = new Set();
-  let missingGate = 0;
   const fixture = await startScriptedServer({
     candidate, staging: true, country: 'US',
     change: (probe, request) => {
       requestMethods.add(request.method);
-      if (request.headers['x-ironafs-staging'] !== gate) missingGate++;
     },
   });
   t.after(() => new Promise(resolve => fixture.server.close(resolve)));
-  const args = ['http://' + fixture.connect, '--staging', '--candidate', candidate, '--header-env', 'FIXTURE_GATE'];
-  const result = await node('tools/check-live.mjs', args, { env: { FIXTURE_GATE: gate } });
+  const args = ['http://' + fixture.connect, '--staging', '--candidate', candidate];
+  const result = await node('tools/check-live.mjs', args, { env: {} });
   assert.equal(result.code, 0, result.stdout + result.stderr);
   assert.deepEqual(requestMethods, new Set(['GET', 'HEAD', 'POST', 'PUT']));
-  assert.equal(missingGate, 0, 'every request carries the gate header');
   assert.ok(fixture.requests.some(request => request.path === '/new/'));
   assert.ok(fixture.requests.some(request => request.path === '/new'));
   assert.equal(result.stdout.trimEnd().split('\n').at(-1), 'policy mode: opt-out');
-  assert.ok(!(result.stdout + result.stderr).includes(gate));
-  assert.equal((await node('tools/check-live.mjs', ['--candidate', candidate, ...args], { env: { FIXTURE_GATE: gate } })).code, 1);
+  assert.equal((await node('tools/check-live.mjs', ['--candidate', candidate, ...args], { env: {} })).code, 1);
 });
 
-test('gated probes refuse other origins, missing keys and malformed values before GET or raw HEAD', async t => {
-  const fixture = await startScriptedServer({ staging: true });
-  t.after(() => new Promise(resolve => fixture.server.close(resolve)));
-  const base = 'http://' + fixture.connect;
-  for (const [args, value] of [
-    [[base], undefined], [[base], ''], [[base], 'A'.repeat(64)], [[base], gate + '\r\nX-Injected: value'],
-    [['https://example.invalid'], gate], [['https://staging.ironafs.org:8443'], gate],
-    [['http://127.0.0.1:1', '--connect', fixture.connect], gate],
-    [['http://staging.ironafs.org', '--connect', fixture.connect], gate],
-  ]) {
-    const result = await node('tools/check-live.mjs', [...args, '--header-env', 'FIXTURE_GATE'],
-      { env: value === undefined ? {} : { FIXTURE_GATE: value } });
-    assert.equal(result.code, 1);
-    assert.match(result.stderr, /--header-env requires/);
-    assert.ok(!(result.stdout + result.stderr).includes(gate));
-    assert.deepEqual(fixture.requests, []);
-  }
-});
-
-test('gated GET and wire-level HEAD diagnostics never reflect headers or follow Location', async t => {
+test('GET and wire-level HEAD diagnostics never reflect headers or follow Location', async t => {
+  const reflected = 'unexpected-header-value';
   let redirected = 0;
   const otherOrigin = await server(t, (_, response) => {
     redirected++;
@@ -261,7 +238,6 @@ test('gated GET and wire-level HEAD diagnostics never reflect headers or follow 
       staging: true,
       change: (probe, request, answer) => {
         if (!['C1', 'C2'].includes(probe.id) || request.method !== method) return;
-        const reflected = request.headers['x-ironafs-staging'];
         if (probe.id === 'C2') answer.headers.Location = otherOrigin + '/' + reflected;
         answer.headers['Set-Cookie'] = 'fixture=' + reflected;
         answer.headers['Cache-Control'] = reflected;
@@ -272,12 +248,12 @@ test('gated GET and wire-level HEAD diagnostics never reflect headers or follow 
     try {
       for (const local of [[], ['--local']]) {
         const result = await node('tools/check-live.mjs',
-          ['http://' + fixture.connect, '--staging', '--header-env', 'FIXTURE_GATE', ...local], { env: { FIXTURE_GATE: gate } });
+          ['http://' + fixture.connect, '--staging', ...local], { env: {} });
         assert.equal(result.code, 1);
         assert.match(result.stdout, new RegExp(method + ' .*Location'));
         assert.match(result.stdout, new RegExp(method + ' .*Set-Cookie'));
         assert.match(result.stdout, new RegExp(method + ' .*X-Frame-Options'));
-        assert.ok(!(result.stdout + result.stderr).includes(gate));
+        assert.ok(!(result.stdout + result.stderr).includes(reflected));
       }
     } finally {
       await new Promise(resolve => fixture.server.close(resolve));

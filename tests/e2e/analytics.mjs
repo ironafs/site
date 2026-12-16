@@ -1,20 +1,25 @@
 import { expect } from '@playwright/test';
 import { consent } from '../../src/content/privacy.ts';
+import { choiceKey } from '../../src/data/analytics.ts';
 import { tagUrl } from '../fixtures/analytics.mjs';
 
 export { tagUrl };
 export const banner = page => page.locator('[data-analytics-banner]');
 export const dialog = page => page.getByRole('dialog', { name: consent.heading });
+export const policyStatus = page => page.locator('main [data-analytics-status]');
+export const savedChoice = page => page.evaluate(key => JSON.parse(localStorage.getItem(key)), choiceKey);
 export const settings = page => page.locator('#site-footer').getByRole('button', { name: consent.settings });
 
-export async function watchRequests(page, baseURL, tagScript = '/* GA test tag */') {
+export async function watchRequests(page, baseURL, tagScript = '/* GA test tag */', { serverPolicy = false } = {}) {
   const localOrigin = new URL(baseURL).origin;
   const external = [];
   page.on('request', request => {
     const url = new URL(request.url());
     if (['http:', 'https:'].includes(url.protocol) && url.origin !== localOrigin) external.push(url.href);
   });
-  await page.route('**/privacy/analytics-policy', route => route.fulfill({ json: { mode: 'opt-in' } }));
+  if (!serverPolicy) {
+    await page.route('**/privacy/analytics-policy', route => route.fulfill({ json: { mode: 'opt-in' } }));
+  }
   // Exercise the browser's CSP and the site's actual loader without sending test visits to Google.
   await page.route(/^https?:\/\//, route => {
     const url = route.request().url();

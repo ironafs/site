@@ -3,7 +3,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { readFile } from 'node:fs/promises';
 import { consent, privacy } from '../../src/content/privacy.ts';
 import { analyticsCookieNames, choiceKey, cookieDays, grantDays, legacyCookieNames, measurementId, noticeKey, nonProductionPrefix } from '../../src/data/analytics.ts';
-import { banner, choose, dialog, openNotice, settings, tagUrl, watchRequests } from './analytics.mjs';
+import { banner, choose, dialog, openNotice, policyStatus, savedChoice, settings, tagUrl, watchRequests } from './analytics.mjs';
 
 for (const [width, height] of [[390, 844], [360, 740], [430, 900], [1440, 900], [1728, 1000]]) {
   test(`notice stays at the viewport bottom and clears the footer at ${width}x${height}`, async ({ page }) => {
@@ -27,8 +27,6 @@ for (const [width, height] of [[390, 844], [360, 740], [430, 900], [1440, 900], 
 
 const analyticsOrigins = ['https://www.googletagmanager.com', 'https://www.google-analytics.com', 'https://region1.google-analytics.com'];
 const localCookieNames = legacyCookieNames.map(name => nonProductionPrefix + name);
-const policyStatus = page => page.locator('main [data-analytics-status]');
-const savedChoice = page => page.evaluate(key => JSON.parse(localStorage.getItem(key)), choiceKey);
 // The notice's reveal (privacy.css) has played to its end: its steps are animations with delays, so on a busy main
 // thread (the hero's scene compiling on software GL) they finish later than any fixed timeout would allow. The
 // cookie's slow rusting loops for ever: only the animations that end are waited for.
@@ -395,8 +393,7 @@ for (const [label, response] of [
 }
 
 test('a redirected policy fails closed without requesting the target', async ({ page, request, baseURL }) => {
-  const external = await watchRequests(page, baseURL);
-  await page.unroute('**/privacy/analytics-policy');
+  const external = await watchRequests(page, baseURL, undefined, { serverPolicy: true });
   const url = `${baseURL}/privacy/?policy=redirect`;
   const redirect = await request.get('/privacy/analytics-policy', { headers: { Referer: url }, maxRedirects: 0 });
   expect(redirect.status()).toBe(307);

@@ -1,13 +1,5 @@
 {
-  "http_request_firewall_custom": [
-    {
-      "ref": "ironafs-staging-z5",
-      "description": "IronAFS staging Z5",
-      "expression": "(http.host eq \"staging.ironafs.org\" and not any(http.request.headers[\"x-ironafs-staging\"][*] eq \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"))",
-      "enabled": true,
-      "action": "block"
-    }
-  ],
+  "http_request_firewall_custom": [],
   "http_request_cache_settings": [
     {
       "ref": "ironafs-staging-z4",

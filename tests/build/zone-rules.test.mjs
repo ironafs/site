@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { renderRules } from '../../tools/zone-rules.mjs';
 import { command, guard, root, temp } from '../fixtures/deploy.mjs';
 import golden from '../fixtures/staging-zone-rules.json' with { type: 'json' };
-import { cache, firewall, gate, response, rotated, ruleId, rulesetsFixture, zone } from '../fixtures/rulesets-api.mjs';
+import { cache, firewall, response, rulesetsFixture, zone } from '../fixtures/rulesets-api.mjs';
 
 const host = 'http.host eq "staging.ironafs.org"';
 const policyPath = 'http.request.uri.path eq "/privacy/analytics-policy"';
 const headerSet = values => ({ headers: Object.fromEntries(Object.entries(values).map(([name, value]) => [name, { operation: 'set', value }])) });
-const foreignGate = { ref: rotated, description: 'foreign ' + gate, expression: '(ip.src eq 192.0.2.1)', action: 'block' };
+const marker = 'private-fixture-value';
+const z5 = { ref: 'ironafs-staging-z5', description: 'IronAFS staging Z5', expression: host, action: 'block' };
+const foreignFirewall = { ref: marker, description: 'foreign ' + marker, expression: '(ip.src eq 192.0.2.1)', action: 'block' };
 const foreignCache = {
   ref: 'direct-cache', expression: '(' + host + ' and ' + policyPath + ')', action: 'set_cache_settings',
   action_parameters: { cache: true },
@@ -20,14 +22,14 @@ const foreignResponse = {
   action_parameters: { headers: { 'X-Frame-Options': { operation: 'remove' } } },
 };
 
-async function fixture(t, rules, tool = join(root, 'tools/zone-rules.mjs')) {
+async function fixture(t, rules) {
   const api = await rulesetsFixture(t, rules);
   const dir = temp(t);
-  const run = async (mode, override = {}) => {
-    const result = await command(process.execPath, ['--import', guard, tool, mode, '--zone', zone], {
-      cwd: dir, env: { ...api.env, ...override },
+  const run = async mode => {
+    const result = await command(process.execPath, ['--import', guard, join(root, 'tools/zone-rules.mjs'), mode, '--zone', zone], {
+      cwd: dir, env: api.env,
     });
-    assert.ok(![gate, rotated, api.env.CLOUDFLARE_ZONE_RULES_TOKEN].some(key => (result.stdout + result.stderr).includes(key)),
+    assert.ok(![marker, api.env.CLOUDFLARE_ZONE_RULES_TOKEN].some(key => (result.stdout + result.stderr).includes(key)),
       'zone diagnostics leaked synthetic data');
     assert.deepEqual(readdirSync(dir), [], 'the zone tool writes no files');
     return result;
@@ -36,8 +38,7 @@ async function fixture(t, rules, tool = join(root, 'tools/zone-rules.mjs')) {
 }
 
 test('pure renderer matches the independently specified expressions, phases and actions', () => {
-  assert.deepEqual(renderRules(gate), golden);
-  assert.throws(() => renderRules('invalid-' + rotated), /Invalid staging gate key/);
+  assert.deepEqual(renderRules(), golden);
 });
 
 test('plan and verify are GET-only and detect every projected field and order', async t => {
@@ -45,8 +46,8 @@ test('plan and verify are GET-only and detect every projected field and order', 
   assert.equal((await run('plan')).code, 0);
   assert.equal((await run('verify')).code, 0);
   for (const [field, value] of Object.entries({
-    ref: 'changed-ref', description: rotated, expression: rotated, action: 'skip',
-    action_parameters: { unexpected: rotated }, enabled: false,
+    ref: 'changed-ref', description: marker, expression: marker, action: 'skip',
+    action_parameters: { unexpected: marker }, enabled: false,
   })) {
     const rule = rulesets.get(response).rules[0];
     const old = rule[field];
@@ -66,27 +67,24 @@ test('plan and verify are GET-only and detect every projected field and order', 
   assert.deepEqual(writes(), []);
 });
 
-test('apply creates only missing entry points and puts Z5 first in an existing phase', async t => {
-  const { run, rulesets, writes } = await fixture(t, { [firewall]: [{ ...foreignGate, id: 'invalid-' + rotated }] });
+test('apply creates only missing entry points and leaves the firewall alone', async t => {
+  const { run, rulesets, writes } = await fixture(t, { [firewall]: [{ ...foreignFirewall, id: 'invalid-' + marker }] });
   const before = structuredClone(rulesets.get(firewall).rules[0]);
   const out = await run('apply');
   assert.equal(out.code, 0, out.stdout);
   assert.match(out.stdout, /foreign rule <unprintable>/);
   const calls = writes();
-  assert.deepEqual(calls.map(call => call.method), ['POST', 'POST', 'POST']);
-  assert.deepEqual(calls[0].body, { ...golden[firewall][0], position: { index: 1 } });
-  assert.match(calls[0].path, /\/rulesets\/[0-9a-f]{32}\/rules$/);
-  assert.deepEqual(calls.slice(1).map(call => [call.body.phase, call.body.rules]), [[cache, golden[cache]], [response, golden[response]]]);
-  assert.deepEqual(rulesets.get(firewall).rules[1], before);
+  assert.deepEqual(calls.map(call => call.method), ['POST', 'POST']);
+  assert.deepEqual(calls.map(call => [call.body.phase, call.body.rules]), [[cache, golden[cache]], [response, golden[response]]]);
+  assert.deepEqual(rulesets.get(firewall).rules, [before]);
   assert.ok(calls.every(call => call.auth === 'Bearer synthetic-zone-token' &&
-    !(JSON.stringify(call.body).includes(rotated))));
-  rulesets.get(firewall).rules.reverse();
-  assert.equal((await run('verify')).code, 1);
+    !(JSON.stringify(call.body).includes(marker))));
+  assert.equal((await run('verify')).code, 0);
 });
 
 test('a foreign rule added between initial read and writes survives without being sent back', async t => {
   const { run, hooks, rulesets, writes, stored } = await fixture(t, { [cache]: [foreignCache] });
-  const added = stored({ ...foreignCache, ref: rotated });
+  const added = stored({ ...foreignCache, ref: marker });
   hooks.beforeCall = call => {
     if (call.method === 'POST' && call.body?.ref === 'ironafs-staging-z4') rulesets.get(cache).rules.unshift(added);
   };
@@ -94,7 +92,7 @@ test('a foreign rule added between initial read and writes survives without bein
   // The concurrent insertion can change the index. Final verification must catch the resulting precedence.
   assert.equal(result.code, 1);
   assert.deepEqual(rulesets.get(cache).rules.find(rule => rule.id === added.id), added);
-  assert.equal(writes().some(call => JSON.stringify(call.body).includes(rotated)), false);
+  assert.equal(writes().some(call => JSON.stringify(call.body).includes(marker)), false);
   hooks.beforeCall = () => {};
   assert.equal((await run('apply')).code, 0);
   assert.deepEqual(rulesets.get(cache).rules.find(rule => rule.id === added.id), added);
@@ -103,9 +101,10 @@ test('a foreign rule added between initial read and writes survives without bein
 test('duplicate, misplaced, unlabelled managed identity and foreign skips refuse before writes', async t => {
   for (const [name, initial] of [
     ['duplicate', { [response]: [...golden[response], golden[response][0]] }],
-    ['misplaced', { [cache]: golden[firewall] }],
-    ['missing ref', { [firewall]: [{ ...golden[firewall][0], ref: undefined, id: rotated }] }],
-    ['foreign skip', { [firewall]: [{ ...foreignGate, action: 'skip' }] }],
+    ['misplaced', { [cache]: [z5] }],
+    ['duplicate retired ref', { [firewall]: [z5, z5] }],
+    ['missing ref', { [firewall]: [{ ...z5, ref: undefined, id: marker }] }],
+    ['foreign skip', { [firewall]: [{ ...foreignFirewall, action: 'skip' }] }],
   ]) await t.test(name, async t => {
     const { run, writes } = await fixture(t, initial);
     assert.equal((await run('apply')).code, 2);
@@ -118,9 +117,9 @@ test('unrecognized API read failures and missing codes make no writes', async t 
   for (const [status, code, reply] of [
     [403, 10003], [404, 12345], [500, 10003], [404, undefined],
     [404, undefined, res => res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"success":false,"errors":[]}')],
-    [404, undefined, res => res.writeHead(404, { 'Content-Type': 'text/plain' }).end('API echo ' + gate + rotated)],
+    [404, undefined, res => res.writeHead(404, { 'Content-Type': 'text/plain' }).end('API echo ' + marker)],
   ]) {
-    hooks.beforeCall = call => call.method === 'GET' ? (reply ?? [status, code, 'API echo ' + gate + rotated]) : undefined;
+    hooks.beforeCall = call => call.method === 'GET' ? (reply ?? [status, code, 'API echo ' + marker]) : undefined;
     const result = await run('apply');
     assert.equal(result.code, 1);
     assert.match(result.stdout, new RegExp('HTTP ' + status));
@@ -141,16 +140,6 @@ test('the rulesets fixture rejects every rule-level write for an incorrect zone'
     assert.equal((await fetch(target, { method, body })).status, 500);
     assert.deepEqual(existing, before);
   }
-});
-
-test('missing or malformed gate keys fail before every subcommand makes a request', async t => {
-  const { run, calls } = await fixture(t);
-  for (const command of ['plan', 'apply', 'verify']) {
-    for (const key of ['', 'A'.repeat(64), gate + '\r\n', 'short']) {
-      assert.equal((await run(command, { STAGING_GATE_KEY: key })).code, 1);
-    }
-  }
-  assert.deepEqual(calls, []);
 });
 
 test('later foreign cache and header overrides fail verification and apply restores full phase precedence', async t => {
@@ -211,10 +200,10 @@ test('compound www cache and response rules are left alone during staging plan, 
   });
   const previous = [cache, response].map(phase => structuredClone(rulesets.get(phase).rules));
   assert.equal((await run('plan')).code, 0);
-  assert.equal((await run('apply', { STAGING_GATE_KEY: rotated })).code, 0);
-  assert.equal((await run('verify', { STAGING_GATE_KEY: rotated })).code, 0);
+  assert.equal((await run('apply')).code, 0);
+  assert.equal((await run('verify')).code, 0);
   assert.deepEqual([cache, response].map(phase => rulesets.get(phase).rules), previous);
-  assert.deepEqual(writes().map(call => [call.method, call.body.ref]), [['PATCH', 'ironafs-staging-z5']]);
+  assert.deepEqual(writes(), []);
 });
 
 test('staging response rewrites with malformed header maps refuse before writes', async t => {
@@ -260,7 +249,7 @@ test('read-back refuses a changed field, order, or version using safe labels', a
         if (phase !== response || count !== 3) return result;
         if (field === 'order') [result.rules[1], result.rules[2]] = [result.rules[2], result.rules[1]];
         else if (field === 'version') result.rules[0].version = '99';
-        else result.rules[1][field] = field === 'enabled' ? false : rotated;
+        else result.rules[1][field] = field === 'enabled' ? false : marker;
         return result;
       };
       assert.equal((await run('apply')).code, 1);
@@ -268,67 +257,49 @@ test('read-back refuses a changed field, order, or version using safe labels', a
   }
 });
 
-test('failure creating Z4 after Z5 was written converges on retry without touching foreign rules', async t => {
-  const { run, hooks, rulesets, writes } = await fixture(t, { [cache]: [foreignCache], [response]: [foreignResponse] });
+test('failure creating Z4 after Z5 retirement converges on retry without touching foreign rules', async t => {
+  const { run, hooks, rulesets, writes } = await fixture(t, { [firewall]: [z5], [cache]: [foreignCache], [response]: [foreignResponse] });
   const foreign = structuredClone(rulesets.get(cache).rules[0]);
   hooks.beforeCall = call => call.method === 'POST' && call.body?.ref === 'ironafs-staging-z4'
-    ? [429, 991, 'echoed request ' + JSON.stringify(call.body) + gate + rotated] : undefined;
+    ? [429, 991, 'echoed request ' + JSON.stringify(call.body) + marker] : undefined;
   const fail = await run('apply');
   assert.equal(fail.code, 1);
   assert.match(fail.stdout, /HTTP 429, code 991/);
-  const [installedGate] = rulesets.get(firewall).rules;
-  assert.equal(installedGate.ref, 'ironafs-staging-z5');
+  assert.deepEqual(rulesets.get(firewall).rules, []);
   assert.deepEqual(rulesets.get(cache).rules, [foreign]);
   assert.equal(rulesets.get(response).rules.length, 1);
   assert.equal(writes().length, 2);
   hooks.beforeCall = () => {};
   assert.equal((await run('apply')).code, 0);
   assert.equal((await run('verify')).code, 0);
-  assert.deepEqual(rulesets.get(firewall).rules, [installedGate]);
+  assert.deepEqual(rulesets.get(firewall).rules, []);
   assert.deepEqual(rulesets.get(cache).rules[0], foreign);
   assert.ok(writes().every(call => !Object.hasOwn(call.body ?? {}, 'id')));
 });
 
-test('rotating the gate changes only Z5 and preserves foreign refs and versions', async t => {
-  const { run, rulesets, writes } = await fixture(t, { ...golden, [firewall]: [...golden[firewall], { ...foreignGate, id: ruleId(1000) }] });
-  const previous = structuredClone(rulesets.get(firewall).rules[1]);
-  assert.equal((await run('verify', { STAGING_GATE_KEY: rotated })).code, 1);
-  assert.equal((await run('apply', { STAGING_GATE_KEY: rotated })).code, 0);
-  assert.equal(writes().length, 1);
-  assert.equal(writes()[0].method, 'PATCH');
-  assert.equal(writes()[0].body.ref, 'ironafs-staging-z5');
-  assert.deepEqual(rulesets.get(firewall).rules[1], previous);
-  assert.equal((await run('verify', { STAGING_GATE_KEY: rotated })).code, 0);
-});
-
-test('apply deletes a retired managed ref by rule id and leaves other refs intact', async t => {
-  const fixtureRoot = temp(t);
-  mkdirSync(join(fixtureRoot, 'tools'));
-  mkdirSync(join(fixtureRoot, 'src'));
-  cpSync(join(root, 'src/hosting'), join(fixtureRoot, 'src/hosting'), { recursive: true });
-  const tool = join(fixtureRoot, 'tools/zone-rules.mjs');
-  const original = readFileSync(join(root, 'tools/zone-rules.mjs'), 'utf8');
-  // Exercise the same tool with the list populated as it will be when a rule retires.
-  writeFileSync(tool, original.replace('const retired = new Map();',
-    "const retired = new Map([['ironafs-staging-retired', phases.firewall]]);"));
+test('verify requires Z5 absent and apply deletes it by id, preserving foreign rules', async t => {
   const { run, rulesets, writes } = await fixture(t, {
-    ...golden, [firewall]: [...golden[firewall], foreignGate, { ...foreignGate, ref: 'ironafs-staging-retired' }],
-  }, tool);
+    ...golden, [firewall]: [foreignFirewall, z5, { ...foreignFirewall, ref: 'second' }],
+  });
   const initial = structuredClone(rulesets.get(firewall));
-  assert.equal((await run('verify')).code, 1);
+  const verify = await run('verify');
+  assert.equal(verify.code, 1);
+  assert.match(verify.stdout, /ironafs-staging-z5 retire/);
+  assert.deepEqual(writes(), []);
   assert.equal((await run('apply')).code, 0);
   const changes = writes();
   assert.equal(changes.length, 1);
   assert.equal(changes[0].method, 'DELETE');
-  assert.ok(changes[0].path.endsWith('/' + initial.id + '/rules/' + initial.rules[2].id));
-  assert.deepEqual(rulesets.get(firewall).rules, initial.rules.slice(0, 2));
+  assert.ok(changes[0].path.endsWith('/' + initial.id + '/rules/' + initial.rules[1].id));
+  assert.deepEqual(rulesets.get(firewall).rules, [initial.rules[0], initial.rules[2]]);
   assert.equal((await run('verify')).code, 0);
+  assert.equal((await run('apply')).code, 0);
+  assert.equal(writes().length, 1);
 });
 
-test('an API error echoing the gate rule request prints only its phase, status and code', async t => {
-  const { run, hooks, writes } = await fixture(t, { [firewall]: [foreignGate] });
-  hooks.beforeCall = call => call.method === 'POST' && call.body?.ref === 'ironafs-staging-z5'
-    ? [400, 12345, JSON.stringify(call.body)] : undefined;
+test('an API error during retirement prints only its phase, status and code', async t => {
+  const { run, hooks, writes } = await fixture(t, { [firewall]: [z5] });
+  hooks.beforeCall = call => call.method === 'DELETE' ? [400, 12345, marker] : undefined;
   const result = await run('apply');
   assert.equal(result.code, 1);
   assert.match(result.stdout, /http_request_firewall_custom API call failed \(HTTP 400, code 12345\)/);

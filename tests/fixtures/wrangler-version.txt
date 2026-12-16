@@ -1,2 +1,0 @@
-Provisional output until the staging rehearsal records a real deploy
-Current Version ID: 12345678-1234-4234-8234-123456789abc

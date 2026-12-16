@@ -6,7 +6,9 @@
 ironafs.org is a static website. It has no accounts and a strict Content
 Security Policy.
 
-It does use Google Analytics, under a regional default:
+On www.ironafs.org, Google Analytics follows a regional default.
+Staging uses the same policy and consent controls and never loads
+Google's tag.
 
 - If a visitor has no saved choice, the edge server uses their IP address to
   estimate their country. It answers only whether analytics is on by default.

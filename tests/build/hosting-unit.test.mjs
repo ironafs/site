@@ -4,6 +4,7 @@ import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
 import { cookiePlan } from '../../src/data/analytics.ts';
 import { cache, manifestType, policyHeaders, securityHeaders, weekExtensions } from '../../src/hosting/headers.mjs';
 import { acceptedPolicy, policyBodies, policyPath } from '../../src/hosting/policy.mjs';
+import { canLoadTag } from '../../src/scripts/analytics-consent.ts';
 import worker from '../../worker/index.mjs';
 
 const { policy } = contract;
@@ -60,6 +61,13 @@ test('Worker uses opt-in without cf, serves C12, and delegates other paths uncha
       assert.equal(request, input);
       return asset;
     } } }), asset);
+  }
+});
+
+test('only the production and loopback hostnames can load the analytics tag', () => {
+  for (const host of ['www.ironafs.org', '127.0.0.1', 'localhost']) assert.equal(canLoadTag(host), true, host);
+  for (const host of ['staging.ironafs.org', 'ironafs.org', 'www.ironafs.org.example', '']) {
+    assert.equal(canLoadTag(host), false, host);
   }
 });
 

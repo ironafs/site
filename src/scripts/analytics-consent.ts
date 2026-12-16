@@ -1,11 +1,15 @@
-import { consent } from '../content/privacy';
-import { analyticsCookieNames, choiceKey, cookiePlan, grantDays, noticeKey, productionHost } from '../data/analytics';
+import { consent } from '../content/privacy.ts';
+import { analyticsCookieNames, choiceKey, cookiePlan, grantDays, noticeKey, productionHost } from '../data/analytics.ts';
 import { acceptedPolicy, policyPath } from '../hosting/policy.mjs';
 
 type Choice = { value: 'denied' } | { value: 'granted'; expires: number };
 type AnalyticsWindow = Window & { dataLayer?: IArguments[] } & Partial<Record<`ga-disable-${string}`, boolean>>;
 
 const grantLifetime = grantDays * 24 * 60 * 60 * 1000;
+
+export function canLoadTag(hostname: string): boolean {
+  return hostname === productionHost || hostname === '127.0.0.1' || hostname === 'localhost';
+}
 
 function readChoice(): Choice | null {
   try {
@@ -156,6 +160,7 @@ export function initAnalyticsConsent(doc: Document): void {
     showStatus(gpc ? 'gpc' : choice?.value ?? (policyPending ? 'pending' : defaultOn ? 'defaultOn' : 'undecided'));
 
     if (enabled()) {
+      if (!canLoadTag(location.hostname)) return;
       if (!tag) tag = loadTag(doc, win, id, cookies.settings);
       else if (!tag.isConnected && readChoice()?.value === 'granted') location.reload();
       else if (!tag.isConnected) {
