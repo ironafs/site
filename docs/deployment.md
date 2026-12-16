@@ -9,10 +9,9 @@ code, the policy Worker and the response contract are in
 `docs/hosting.md`. The checker's assertions are in
 `docs/hosting-checks.md`.
 
-Two sections are one-time: "Changes made with this design" and "Checks
-before production". When the code lands, the first moves to its pull
-request and the second to #12, and this document keeps only what stays
-true.
+One section is one-time: "Checks before production". Once the checks
+have run, it moves to #12 with their results, and this document keeps only
+what stays true.
 
 ## Principles
 
@@ -269,42 +268,6 @@ deletes it the same day.
 creates its DNS record and certificate. The deploy configuration has no
 `routes`, so the deploy token never touches DNS. That a deploy without
 `routes` keeps the custom domain is checked in S6.
-
-## Changes made with this design (one-time)
-
-The code pull request that implements this design also:
-- **Removes** `.github/workflows/deploy-staging.yml`,
-  `tools/deploy/eligible.sh`, `tools/a3/`, `tests/build/a3-*.test.mjs`,
-  `docs/hosting-a2.md` and `docs/hosting-a3.md`;
-- **removes the gate key everywhere:** Z5 and the gate header in
-  `src/hosting/headers.mjs`; `stagingGateKeyPattern` and
-  `STAGING_GATE_KEY` in `tools/deploy/deploy.mjs` and
-  `tools/zone-rules.mjs`; `--header-env` in `tools/check-live.mjs`; and
-  their tests;
-- **moves Z5** (`ironafs-staging-z5`, phase `firewall`) from
-  `zone-rules.mjs`'s managed list to its retired list, so `apply` deletes
-  it and `verify` requires it absent;
-- **retargets** `tests/build/deploy-workflow.test.mjs` to `deploy.yml`,
-  and `deploy-resolve` and `deploy-run` to the single resolver mode and
-  the steps above;
-- **updates** `tests/e2e/cookie-hosts.spec.mjs`: on `staging.ironafs.org`
-  the tag is never requested, so its staging case asserts the no-tag shape
-  (below) instead of mock cookies; the cookie-writing checks for a
-  non-production host move to `127.0.0.1`;
-- **updates the browser fixtures:** `tests/e2e/serve.mjs` answers the
-  policy path with C11's exact body for a mode the test sets, and
-  `watchRequests` in `tests/e2e/analytics.mjs` takes an option to leave
-  the policy path to the server instead of fulfilling it;
-- **updates the companion text:** `docs/hosting-checks.md` drops its
-  candidate-handoff and owner-steps paragraphs, which this document
-  replaces; `docs/hosting.md`'s parts table and "Requirements carried to
-  later parts" point here instead of to A2 and A3, and its "Cookies on
-  hosts other than production" and cookie-isolation test sections say
-  that the tag loads only on `www` and loopback, with the staging case
-  below; `AGENTS.md` says staging
-  deploys are the owner's dispatched, approved runs; `SECURITY.md` keeps
-  its sentence on the deploy credential's reach; `REUSE.toml` covers this
-  file.
 
 ## Checks before production (one-time)
 
