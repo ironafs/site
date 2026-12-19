@@ -24,8 +24,8 @@ function build(fixtureValue, extraEnv = {}) {
 }
 
 // npm test runs in CI's push-to-main environment: a build starts with no token, file, required-live mode or API URL
-// (unset, not empty: a test that means a pull request's '' passes it).
-const milestoneVars = ['GITHUB_TOKEN', 'MILESTONES_FILE', 'MILESTONES_REQUIRE_LIVE', 'MILESTONES_API_URL', 'MILESTONES_FIXTURE'];
+// or timeout override (unset, not empty: a test that means a pull request's '' passes it).
+const milestoneVars = ['GITHUB_TOKEN', 'MILESTONES_FILE', 'MILESTONES_REQUIRE_LIVE', 'MILESTONES_API_URL', 'MILESTONES_FIXTURE', 'MILESTONES_TIMEOUT_MS'];
 const buildEnv = (fixtureValue, extraEnv) => {
   const env = { ...process.env };
   for (const name of milestoneVars) delete env[name];
