@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { visibleText } from './lib.mjs';
 import { milestoneCopy, pill as pillCopy } from '../../src/content/story.ts';
-import { currentMilestone, milestoneCode, nextMilestone, parseMilestones, statusPill } from '../../src/data/milestones.ts';
+import { currentMilestone, loadMilestones, milestoneCode, nextMilestone, parseMilestones, statusPill } from '../../src/data/milestones.ts';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const fixture = name => join(root, 'tests/fixtures/milestones', name);
@@ -23,10 +23,15 @@ function build(fixtureValue, extraEnv = {}) {
   return built.get(key);
 }
 
-// npm test runs in CI's push-to-main environment: a build starts from no token, file or required-live mode.
-const buildEnv = (fixtureValue, extraEnv) => ({
-  ...process.env, MILESTONES_FIXTURE: fixtureValue, GITHUB_TOKEN: '', MILESTONES_FILE: '', MILESTONES_REQUIRE_LIVE: '', ...extraEnv,
-});
+// npm test runs in CI's push-to-main environment: a build starts with no token, file, required-live mode or API URL
+// (unset, not empty: a test that means a pull request's '' passes it).
+const milestoneVars = ['GITHUB_TOKEN', 'MILESTONES_FILE', 'MILESTONES_REQUIRE_LIVE', 'MILESTONES_API_URL', 'MILESTONES_FIXTURE'];
+const buildEnv = (fixtureValue, extraEnv) => {
+  const env = { ...process.env };
+  for (const name of milestoneVars) delete env[name];
+  if (fixtureValue !== undefined) env.MILESTONES_FIXTURE = fixtureValue;
+  return { ...env, ...extraEnv };
+};
 
 const outDir = () => {
   const out = mkdtempSync(join(tmpdir(), 'ironafs-ms-'));
@@ -253,7 +258,7 @@ test('required-live: an unreachable API fails the build, names the rule, and wri
 });
 
 test('required-live: a valid MILESTONES_FILE is used, dated by its fetchedAt, never labelled a snapshot', () => {
-  const { run, html, output } = build('', { ...live, MILESTONES_FILE: validFile });
+  const { run, html, output } = build(undefined, { ...live, MILESTONES_FILE: validFile });
   assert.equal(run.status, 0, output);
   const text = statusText(html);
   assert.match(text, /12 done · 1 open items/);
@@ -263,15 +268,15 @@ test('required-live: a valid MILESTONES_FILE is used, dated by its fetchedAt, ne
 });
 
 test('without required-live, a valid MILESTONES_FILE is used the same way', () => {
-  const { run, html, output } = build('', { MILESTONES_FILE: validFile });
+  const { run, html, output } = build(undefined, { MILESTONES_FILE: validFile });
   assert.equal(run.status, 0, output);
   assert.ok(statusText(html).includes('as of 2026-12-01'));
   assert.doesNotMatch(statusText(html), /\(snapshot\)/);
 });
 
-test('required-live with no fixture and no file fails with "needs MILESTONES_FILE" and makes no request', async t => {
+test('required-live with no fixture and MILESTONES_FILE unset fails with "needs MILESTONES_FILE" and makes no request', async t => {
   const api = await stub(t, 200);
-  const { run, out, output } = await buildAsync('', { ...live, MILESTONES_API_URL: api.url });
+  const { run, out, output } = await buildAsync(undefined, { ...live, MILESTONES_API_URL: api.url });
   assert.notEqual(run.status, 0);
   assert.match(output, /MILESTONES_REQUIRE_LIVE needs MILESTONES_FILE/);
   assert.deepEqual(api.seen, [], 'the API was never called');
@@ -280,11 +285,11 @@ test('required-live with no fixture and no file fails with "needs MILESTONES_FIL
 
 for (const [what, path] of Object.entries(badFiles)) {
   test(`MILESTONES_FILE ${what}: required-live fails, otherwise the build falls back with the warning`, () => {
-    const strict = build('', { ...live, MILESTONES_FILE: path });
+    const strict = build(undefined, { ...live, MILESTONES_FILE: path });
     assert.notEqual(strict.run.status, 0);
     assert.match(strict.output, /requires live milestones/);
     assert.match(strict.output, /MILESTONES_FILE/);
-    const lenient = build('', { MILESTONES_FILE: path });
+    const lenient = build(undefined, { MILESTONES_FILE: path });
     assert.equal(lenient.run.status, 0, lenient.output);
     assert.match(lenient.output, /MILESTONES_FILE.*using the committed snapshot/);
     assert.match(statusText(lenient.html), /\(snapshot\)/);
@@ -319,7 +324,7 @@ test('a MILESTONES_API_URL other than the API or plain http on 127.0.0.1 fails t
   const api = await stub(t, 200);
   const port = new URL(api.url).port;
   for (const url of [`http://localhost:${port}/`, `http://u:p@127.0.0.1:${port}/`, 'http://127.0.0.1:80@other.example/']) {
-    const { run, output } = await buildAsync('', { MILESTONES_API_URL: url });
+    const { run, output } = await buildAsync(undefined, { MILESTONES_API_URL: url });
     assert.notEqual(run.status, 0, url);
     assert.match(output, /MILESTONES_API_URL must be/, url);
   }
@@ -329,9 +334,35 @@ test('a MILESTONES_API_URL other than the API or plain http on 127.0.0.1 fails t
 test('MILESTONES_FILE data that fails validation fails the build in both modes', () => {
   const path = file('foreign.json', { fetchedAt: '2026-12-01', milestones: fixtureData('foreign-url.json') });
   for (const env of [{ MILESTONES_FILE: path }, { ...live, MILESTONES_FILE: path }]) {
-    const { run, output } = build('', env);
+    const { run, output } = build(undefined, env);
     assert.notEqual(run.status, 0, JSON.stringify(env));
     assert.match(output, /html_url/);
     assert.doesNotMatch(output, /using the committed snapshot/);
   }
+});
+
+// An explicit fetch is the source: npm test on a push to main sets MILESTONES_FILE and MILESTONES_REQUIRE_LIVE for
+// every test, and they must not replace it.
+test('loadMilestones(fetchImpl) uses that fetch, whatever MILESTONES_FILE and MILESTONES_REQUIRE_LIVE say', async t => {
+  const names = ['MILESTONES_FILE', 'MILESTONES_REQUIRE_LIVE', 'MILESTONES_FIXTURE', 'MILESTONES_API_URL'];
+  const saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  t.after(() => {
+    for (const name of names) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+  });
+  delete process.env.MILESTONES_FIXTURE;
+  delete process.env.MILESTONES_API_URL;
+  process.env.MILESTONES_FILE = validFile;
+  process.env.MILESTONES_REQUIRE_LIVE = '1';
+  const calls = [];
+  const stubFetch = async url => {
+    calls.push(url);
+    return new Response(JSON.stringify(fixtureData('m1-closed.json')), { status: 200 });
+  };
+  const loaded = await loadMilestones(stubFetch);
+  assert.equal(calls.length, 1);
+  assert.equal(loaded.fromSnapshot, false);
+  assert.deepEqual(loaded.items, parseMilestones(fixtureData('m1-closed.json')));
 });

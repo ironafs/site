@@ -28,12 +28,13 @@ function apiUrl(value) {
   throw new Error(refused);
 }
 
-/** A whole number of milliseconds from the environment (tests only); empty is unset. */
-function millis(name, value, fallback) {
+/** Whole milliseconds from the environment (tests only), each `least`..its default: an override only shortens. Empty is unset. */
+function millis(name, value, fallback, least) {
   if (!value) return fallback;
   const parts = value.split(',');
-  if (parts.length !== fallback.length || !parts.every(part => /^\d+$/.test(part))) {
-    throw new Error(`${name} must be ${fallback.length === 1 ? 'a whole number' : `${fallback.length} whole numbers, comma-separated`}`);
+  const allowed = (part, i) => /^\d{1,5}$/.test(part) && Number(part) >= least && Number(part) <= fallback[i];
+  if (parts.length !== fallback.length || !parts.every(allowed)) {
+    throw new Error(`${name} must be ${fallback.map(n => `${least}..${n}`).join(',')}`);
   }
   return parts.map(Number);
 }
@@ -77,10 +78,9 @@ async function attempt(url, headers, timeoutMs) {
 async function main() {
   const out = target(process.argv.slice(2));
   const url = apiUrl(process.env.MILESTONES_API_URL);
-  const [timeoutMs] = millis('MILESTONES_TIMEOUT_MS', process.env.MILESTONES_TIMEOUT_MS, [10_000]);
-  if (timeoutMs === 0) throw new Error('MILESTONES_TIMEOUT_MS must be above 0');
+  const [timeoutMs] = millis('MILESTONES_TIMEOUT_MS', process.env.MILESTONES_TIMEOUT_MS, [10_000], 1);
   // Three attempts at most: at most 3 x 10 s + 2 s + 5 s.
-  const pauses = millis('MILESTONES_RETRY_PAUSES_MS', process.env.MILESTONES_RETRY_PAUSES_MS, [2000, 5000]);
+  const pauses = millis('MILESTONES_RETRY_PAUSES_MS', process.env.MILESTONES_RETRY_PAUSES_MS, [2000, 5000], 0);
   const headers = { Accept: 'application/vnd.github+json' };
   if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   let raw;

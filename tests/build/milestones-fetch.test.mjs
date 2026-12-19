@@ -199,6 +199,11 @@ test('bad arguments and bad test settings are refused before any request', async
     [{ MILESTONES_TIMEOUT_MS: '0' }, ['--out', out]],
     [{ MILESTONES_RETRY_PAUSES_MS: '10' }, ['--out', out]],
     [{ MILESTONES_RETRY_PAUSES_MS: '10,x' }, ['--out', out]],
+    [{ MILESTONES_TIMEOUT_MS: '10001' }, ['--out', out]],
+    [{ MILESTONES_TIMEOUT_MS: '9'.repeat(400) }, ['--out', out]],
+    [{ MILESTONES_RETRY_PAUSES_MS: '2001,10' }, ['--out', out]],
+    [{ MILESTONES_RETRY_PAUSES_MS: '10,5001' }, ['--out', out]],
+    [{ MILESTONES_RETRY_PAUSES_MS: `10,${'9'.repeat(400)}` }, ['--out', out]],
   ]) {
     const { code } = await run({ MILESTONES_API_URL: api.url, ...env }, args);
     assert.notEqual(code, 0, JSON.stringify([env, args]));
@@ -240,6 +245,7 @@ test('ci.yml: the fetch step precedes npm ci on a push to main, and is the test 
   const npmTest = steps.filter(step => step.run === 'npm test');
   assert.equal(npmTest.length, 1);
   assert.deepEqual(npmTest[0].env, {
+    MILESTONES_FIXTURE: '',
     MILESTONES_FILE: `\${{ ${pushToMain} && format('{0}/milestones.json', runner.temp) || '' }}`,
     MILESTONES_REQUIRE_LIVE: `\${{ ${pushToMain} && '1' || '' }}`,
   });

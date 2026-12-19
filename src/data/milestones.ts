@@ -196,20 +196,22 @@ function requireLive(): boolean {
  * build), then GitHub's API. A failed read (network, HTTP status, bad JSON, a bad file) falls back to the committed
  * snapshot with a warning; with MILESTONES_REQUIRE_LIVE=1 it fails the build instead, and with no fixture and no
  * file that mode fails without a request. Data that arrives but does not validate always fails the build.
+ * An explicit `fetchImpl` is the source itself: MILESTONES_FILE and MILESTONES_REQUIRE_LIVE are ignored, and a failed
+ * read falls back as above.
  */
 type Loaded = { items: Milestone[]; asOf: string; fromSnapshot: boolean };
 let shared: Promise<Loaded> | undefined;
 
 /** Memoised per build (one API call, one warning) when called with the default fetch. */
 export function loadMilestones(fetchImpl?: typeof fetch): Promise<Loaded> {
-  if (fetchImpl) return load(fetchImpl);
-  return (shared ??= load(fetch));
+  if (fetchImpl) return load(fetchImpl, false);
+  return (shared ??= load(fetch, true));
 }
 
-async function load(fetchImpl: typeof fetch): Promise<Loaded> {
-  const live = requireLive();
+async function load(fetchImpl: typeof fetch, buildSettings: boolean): Promise<Loaded> {
+  const live = buildSettings && requireLive();
   const fixture = process.env.MILESTONES_FIXTURE;
-  const file = fixture ? '' : process.env.MILESTONES_FILE;
+  const file = fixture || !buildSettings ? '' : process.env.MILESTONES_FILE;
   if (live && !fixture && !file) throw new Error('milestones: MILESTONES_REQUIRE_LIVE needs MILESTONES_FILE');
   const url = fixture || file ? API : apiUrl(process.env.MILESTONES_API_URL);
   const source = file ? 'reading MILESTONES_FILE' : 'GitHub fetch';
