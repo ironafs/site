@@ -212,9 +212,11 @@ function planPhase(phase, state, desired, log) {
 async function readPhase(api, phase) {
   const result = await api(phase, '/phases/' + phase + '/entrypoint');
   if (result === null) return { rules: [] };
-  if (!result || !idPattern.test(result.id ?? '') || !Array.isArray(result.rules) ||
-    result.rules.some(rule => !rule || typeof rule !== 'object')) throw new RulesError(phase + ' invalid entry point');
-  return result;
+  // An entry point whose rules have all been deleted is returned without a `rules` field.
+  const rules = result && !Object.hasOwn(result, 'rules') ? [] : result?.rules;
+  if (!result || !idPattern.test(result.id ?? '') || !Array.isArray(rules) ||
+    rules.some(rule => !rule || typeof rule !== 'object')) throw new RulesError(phase + ' invalid entry point');
+  return { ...result, rules };
 }
 
 async function applyPhase(api, phase, state, desired, plan) {

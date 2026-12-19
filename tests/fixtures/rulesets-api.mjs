@@ -40,7 +40,9 @@ export async function rulesetsFixture(t, initial = {}) {
       const phase = req.url.slice((path + '/phases/').length, -'/entrypoint'.length);
       reads.set(phase, (reads.get(phase) ?? 0) + 1);
       if (!rulesets.has(phase)) return fail(404, 10003);
-      return ok(state.onRead(phase, structuredClone(rulesets.get(phase)), reads.get(phase)));
+      // Observed: an entry point with no rules has no `rules` field.
+      const { rules, ...rest } = structuredClone(rulesets.get(phase));
+      return ok(state.onRead(phase, rules.length ? { ...rest, rules } : rest, reads.get(phase)));
     }
     if (req.method === 'POST' && req.url === path && !rulesets.has(body?.phase)) {
       const ruleset = { id: ruleId(nextId++), kind: 'zone', version: '1', phase: body.phase, rules: body.rules.map(stored) };

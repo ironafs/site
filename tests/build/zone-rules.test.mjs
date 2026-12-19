@@ -305,3 +305,26 @@ test('an API error during retirement prints only its phase, status and code', as
   assert.match(result.stdout, /http_request_firewall_custom API call failed \(HTTP 400, code 12345\)/);
   assert.equal(writes().length, 1);
 });
+
+test('retiring the only firewall rule leaves an entry point without rules, which reads as empty', async t => {
+  const { run, rulesets, writes } = await fixture(t, { ...golden, [firewall]: [z5] });
+  assert.equal((await run('apply')).code, 0);
+  assert.deepEqual(writes().map(call => call.method), ['DELETE']);
+  assert.deepEqual(rulesets.get(firewall).rules, []);
+  const verify = await run('verify');
+  assert.equal(verify.code, 0);
+  assert.equal(verify.stdout + verify.stderr, '');
+  assert.equal((await run('apply')).code, 0);
+  assert.equal(writes().length, 1);
+});
+
+test('an entry point whose rules field is present but not a list of objects is refused before writes', async t => {
+  const { run, hooks, writes } = await fixture(t, { ...golden, [firewall]: [z5] });
+  for (const rules of [null, {}, 'rules', [null], [1]]) {
+    hooks.onRead = (phase, result) => phase === firewall ? { ...result, rules } : result;
+    const result = await run('apply');
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout.trim(), 'http_request_firewall_custom invalid entry point');
+    assert.deepEqual(writes(), []);
+  }
+});
