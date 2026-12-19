@@ -133,6 +133,12 @@ Z3 has no `www` copy and is never installed for `www`.
    `src/hosting/policy.mjs` for the local browser test server.
 6. **`tests/fixtures/zone-proxy.mjs`.** Executes `zoneRules` against local
    requests and responses.
+7. **`tools/deploy/deploy.mjs`.** Imports `policyPath` to check
+   `wrangler.jsonc`'s `run_worker_first` and copies
+   `src/hosting/headers.mjs` and `src/hosting/policy.mjs` into the deploy
+   candidate via `workerInputs`.
+8. **`tests/e2e/cookie-hosts.spec.mjs`.** Imports `policyPath` to wait for
+   the server's policy response.
 
 `check-live` does **not** use the hosting modules. Its expectations come
 from `tests/fixtures/hosting-contract.json`. A golden test asserts that the
@@ -263,8 +269,11 @@ allowlisted keys:
   and `run_worker_first: ["/privacy/analytics-policy"]`;
 - `workers_dev` and `preview_urls` are `false`, and `observability` is
   `{ "enabled": false }`.
-- It has no `routes`, `env` or remote bindings. A build test fails if any
-  key is added or changed.
+- It has no `routes`, `env` or remote bindings. A build test checks the
+  exact key set, a `YYYY-MM-DD` `compatibility_date` and the values of
+  `main`, `workers_dev`, `preview_urls`, `observability` and `assets`;
+  `tools/deploy/deploy.mjs` (including its CI `--dry-run`) checks all of
+  those and `name`.
 
 **`wrangler`** is an exact-pinned devDependency (MIT OR Apache-2.0,
 approved by the owner on 2026-12-14) and is recorded with the build and
@@ -331,7 +340,8 @@ sets `persist-credentials: false`.
     seven security headers, `X-Robots-Tag`, `Content-Type` on C9 and C11,
     and `Allow` on C12.
   - `Set-Cookie` must always be absent.
-  - `Server` is an observation, and so is compression, except that
+  - `Server` is not asserted or recorded by `check-live`. Compression is
+    an observation on the browser-shaped gzip probe of `/`, while
     browser-shaped identity probes must have no `Content-Encoding`.
   - A `GET` page (C1) must include the candidate's `<title>` and canonical
     link; C4, C6 and C7 must include the candidate `404.html`'s `<title>`.
@@ -434,7 +444,10 @@ and `npm run test:e2e`.
 - `dist-cloudflare/` holds nothing at `/privacy/analytics-policy`, no
   Worker source or `wrangler.jsonc`, and `inventory.json` sits outside it
   with every asset's path, size and SHA-256;
-- `wrangler.jsonc` has only its allowlisted keys and values;
+- `wrangler.jsonc` has the exact allowlisted key set, a `YYYY-MM-DD`
+  `compatibility_date` and the expected values for `main`, `workers_dev`,
+  `preview_urls`, `observability` and `assets` (`tools/deploy/deploy.mjs`
+  checks `name` as well);
 - `deploy.mjs`'s `workerInputs` matches `worker/index.mjs`'s full import
   graph;
 - every checkout in the `npm test` CI job sets `persist-credentials: false`.
