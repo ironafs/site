@@ -61,11 +61,26 @@ On a push to `main` only, the `test` job uploads two artifacts with
 - **`inventory-<sha>-<attempt>`:** `inventory.json`, listing every file of
   `dist-cloudflare/` with its size and SHA-256, written outside it.
 
-The job holds no secret, and pull requests upload nothing. A build test
+The job holds no secret, and pull requests upload nothing. On a push to
+`main` only, its milestone fetch step holds the job's read-only
+`GITHUB_TOKEN`; no other step does. A build test
 fails if `dist-cloudflare/` holds a dot-file. The same job runs
 `node tools/deploy/deploy.mjs --dry-run`, which lays out a candidate from
 the checkout and bundles the Worker with the pinned `wrangler`, so a
 Worker that does not bundle fails CI.
+
+The milestone counts on `/` come from the live API on that push, or the
+job fails. The fetch step runs `node tools/milestones.mjs --out` before
+`npm ci`, so no dependency code exists yet; the script imports only
+`node:` modules. It writes the milestones to a file in the runner's
+temporary directory. Each attempt times out after 10 s, with three
+attempts at most, and only a network error, a timeout, a 5xx or a 429 is
+retried. Its errors name a status or an error class, never a header or a
+body. The `npm test` step then sets `MILESTONES_FILE` to that file and
+`MILESTONES_REQUIRE_LIVE=1`, so the build reads the fetched milestones and
+fails rather than falling back to the committed snapshot. A failed fetch
+or read fails the job before the upload steps. Pull request and local
+builds read the API and keep the fallback, labelled "(snapshot)".
 
 ## The deploy workflow
 
