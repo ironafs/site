@@ -13,6 +13,14 @@ always be absent. Server and compression are observations. A GET page
 must include the candidate's title and canonical link, using the candidate
 404 title for the 404 document. HEAD must have zero body bytes on the wire.
 
+A browser-shaped GET of every page, of `/404` and of a missing page sends
+the contract's browser Accept and User-Agent, and its body must equal the
+candidate's file byte for byte. These identity probes must have no
+Content-Encoding. One more of `/` sends `Accept-Encoding: gzip`: it accepts
+no encoding or exactly gzip, compares the decoded body the same way, and
+logs only the token `gzip`, `none` or `other`. The browser-shaped probes
+run in local mode too.
+
 With local mode, C2, C3, C6 and C7 may have zero or one Cache-Control
 field with any value. They may have zero or one of each security field,
 with the contract value required whenever present. The checker reports

@@ -51,7 +51,7 @@
           },
           "Cache-Control": {
             "operation": "set",
-            "value": "no-store"
+            "value": "no-store, no-transform"
           }
         }
       }

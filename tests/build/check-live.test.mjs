@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { node, server, temp } from '../fixtures/deploy.mjs';
@@ -270,4 +271,68 @@ test('policy mode is the last line on success or rate limiting, including when o
   } });
   assert.equal(limited.status, 3);
   assert.equal(limited.log.at(-1), 'policy mode: none succeeded');
+});
+
+const beacon = '<script defer src="https://static.cloudflareinsights.com/beacon.min.js"></script>';
+const browserAccept = request => (request.headers.accept || '').includes('text/html');
+
+test('a body changed only for browser-shaped requests fails, as the edge beacon did', async () => {
+  for (const path of ['/', '/privacy/', '/404', '/hosting-probe-missing/']) {
+    const result = await run({ change: (probe, request, answer) => {
+      if (probe.path === path && request.method === 'GET' && browserAccept(request)) answer.body += beacon;
+    } });
+    assert.equal(result.status, 1, path + '\n' + result.log.join('\n'));
+    assert.ok(result.log.some(line => line.includes(path) && /browser/.test(line) && /artifact/.test(line)), result.log.join('\n'));
+  }
+  const { requests } = await run();
+  const { accept, userAgent } = contract.browser;
+  for (const path of [...scriptedRoutes().filter(probe => probe.id === 'C1').map(probe => probe.path), '/404', '/hosting-probe-missing/']) {
+    assert.ok(requests.some(request => request.method === 'GET' && request.path === path &&
+      request.accept === accept && request.userAgent === userAgent && request.acceptEncoding === 'identity'), path);
+  }
+});
+
+test('one changed byte in a page fails even when its identity markers are intact', async () => {
+  const result = await run({ change: (probe, request, answer) => {
+    if (probe.path === '/privacy/' && request.method === 'GET') answer.body = answer.body.replace(/>\s*$/, '> ');
+  } });
+  assert.equal(result.status, 1, result.log.join('\n'));
+});
+
+test('the gzip browser probe decodes gzip, accepts identity, and refuses any other encoding', async () => {
+  const gzipped = (mutate = body => body) => (probe, request, answer) => {
+    if (probe.path === '/' && request.method === 'GET' && /gzip/.test(request.headers['accept-encoding'] || '')) {
+      answer.headers['Content-Encoding'] = 'gzip';
+      answer.body = gzipSync(Buffer.from(mutate(answer.body)));
+    }
+  };
+  const good = await run({ change: gzipped() });
+  assert.equal(good.status, 0, good.log.join('\n'));
+  assert.ok(good.log.some(line => /content-encoding: gzip$/.test(line)), good.log.join('\n'));
+  const identity = await run();
+  assert.equal(identity.status, 0, identity.log.join('\n'));
+  assert.ok(identity.log.some(line => /content-encoding: none$/.test(line)), identity.log.join('\n'));
+  assert.ok(identity.requests.some(request => request.path === '/' && request.acceptEncoding === 'gzip' &&
+    request.accept === contract.browser.accept));
+  const changed = await run({ change: gzipped(body => body + beacon) });
+  assert.equal(changed.status, 1, changed.log.join('\n'));
+  const reflected = 'unexpected-encoding-value';
+  const other = await run({ change: (probe, request, answer) => {
+    if (probe.path === '/' && request.method === 'GET' && /gzip/.test(request.headers['accept-encoding'] || '')) {
+      answer.headers['Content-Encoding'] = reflected;
+    }
+  } });
+  assert.equal(other.status, 1, other.log.join('\n'));
+  assert.ok(other.log.some(line => /content-encoding: other$/.test(line)));
+  assert.ok(!other.log.join('\n').includes(reflected));
+  const identityProbeEncoded = await run({ change: (probe, request, answer) => {
+    if (probe.path === '/' && request.method === 'GET' && request.headers['accept-encoding'] === 'identity' && browserAccept(request)) {
+      answer.headers['Content-Encoding'] = 'gzip';
+      answer.body = gzipSync(Buffer.from(answer.body));
+    }
+  } });
+  assert.equal(identityProbeEncoded.status, 1, identityProbeEncoded.log.join('\n'));
+  const bomb = await run({ change: gzipped(() => 'x'.repeat(64 * 1024 * 1024)) });
+  assert.equal(bomb.status, 1, bomb.log.join('\n'));
+  assert.ok(bomb.log.some(line => /could not decode the gzip body within the artifact's length/.test(line)));
 });

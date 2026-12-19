@@ -261,6 +261,13 @@ Edit* (the last for the custom firewall phase that `zone-rules.mjs` reads),
 expiring in one day. The owner runs `apply` and `verify` with it, and
 deletes it the same day.
 
+After a change to Z1, and before the next deploy, a missing page fetched
+from a US exit with `Accept: text/html` must carry `Cache-Control:
+no-store, no-transform` and no `static.cloudflareinsights.com` beacon, and
+`/` and `/404` fetched with `Accept: */*` must equal the active version's
+artifact files. If the beacon is still there, the rule's `no-transform` is
+not honoured, and the next deploy waits for a new design.
+
 ## The staging hostname
 
 `staging.ironafs.org` is a Workers Custom Domain on
@@ -317,7 +324,8 @@ exists, the owner removes the custom domain.
     `https://staging.ironafs.org/privacy/`, allow analytics, reload, then
     decline. The policy request answers that exit's mode, the notice and
     status follow each step, and no request is attempted to
-    `www.googletagmanager.com` or either `google-analytics.com` host.
+    `www.googletagmanager.com`, either `google-analytics.com` host or
+    `static.cloudflareinsights.com`.
 
   Record with the result the active version id, its CI identity and
   artifact ids, and the `verify` output of the run it relies on (S1's,
@@ -329,7 +337,8 @@ exists, the owner removes the custom domain.
 - **S5. Caching.** From either exit, request the policy path three times,
   and a missing `/_astro/` file and a missing page twice each. Pass: every
   policy answer is 200 with that exit's exact body and `Cache-Control:
-  private, no-store`; every missing path is 404 with `no-store`; no
+  private, no-store`; every missing path is 404 with `no-store,
+  no-transform`; no
   response carries `cf-cache-status` `HIT`, `STALE`, `REVALIDATED` or
   `UPDATING`.
 - **S6. Deploy with the check.** The owner deploys the head of `main`
