@@ -237,7 +237,9 @@ test('unresolved overlaps refuse before writes and foreign relative reordering d
       if (phase === cache && read === 3) [result.rules[0], result.rules[1]] = [result.rules[1], result.rules[0]];
       return result;
     };
-    assert.equal((await run('apply')).code, 1);
+    const result = await run('apply');
+    assert.equal(result.code, 1);
+    assert.match(result.stdout, /^http_request_cache_settings foreign rule changed or moved [0-9a-f]{32}$/m);
   });
 });
 
@@ -252,7 +254,13 @@ test('read-back refuses a changed field, order, or version using safe labels', a
         else result.rules[1][field] = field === 'enabled' ? false : marker;
         return result;
       };
-      assert.equal((await run('apply')).code, 1);
+      const result = await run('apply');
+      assert.equal(result.code, 1);
+      const expected = {
+        ref: 'ironafs-staging-z1 add', order: 'ironafs-staging-z1 move (order)',
+        version: 'foreign rule changed or moved ' + '0'.repeat(31) + 'e',
+      }[field] ?? 'ironafs-staging-z1 change ' + field;
+      assert.ok(result.stdout.split('\n').includes(response + ' ' + expected), result.stdout);
     });
   }
 });
@@ -304,4 +312,58 @@ test('an API error during retirement prints only its phase, status and code', as
   assert.equal(result.code, 1);
   assert.match(result.stdout, /http_request_firewall_custom API call failed \(HTTP 400, code 12345\)/);
   assert.equal(writes().length, 1);
+});
+
+test('retiring the only firewall rule leaves an entry point without rules, which reads as empty', async t => {
+  const { run, rulesets, writes } = await fixture(t, { ...golden, [firewall]: [z5] });
+  assert.equal((await run('apply')).code, 0);
+  assert.deepEqual(writes().map(call => call.method), ['DELETE']);
+  assert.deepEqual(rulesets.get(firewall).rules, []);
+  const verify = await run('verify');
+  assert.equal(verify.code, 0);
+  assert.equal(verify.stdout + verify.stderr, '');
+  assert.equal((await run('apply')).code, 0);
+  assert.equal(writes().length, 1);
+});
+
+test('a malformed entry point is refused before writes, with or without a rules field', async t => {
+  const { run, hooks, writes } = await fixture(t, { ...golden, [firewall]: [z5] });
+  const empty = { id: '0'.repeat(32), kind: 'zone', phase: firewall, version: '1' };
+  const malformed = [
+    ...[null, {}, 'rules', [null], [1], [[]]].map(rules => result => ({ ...result, rules })),
+    ...[{ phase: cache }, { kind: 'managed' }, { id: Number('1'.repeat(32)) }, { id: undefined }]
+      .map(change => result => ({ ...result, ...change })),
+    ...[{ phase: cache }, { kind: 'managed' }].map(change => () => ({ ...empty, ...change })),
+    () => null, () => [],
+  ];
+  for (const make of malformed) {
+    hooks.onRead = (phase, result) => phase === firewall ? make(result) : result;
+    const result = await run('apply');
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout.trim(), 'http_request_firewall_custom invalid entry point');
+    assert.deepEqual(writes(), []);
+  }
+});
+
+test('an empty entry point reads the same with rules omitted or an explicit empty list', async t => {
+  await t.test('explicit empty firewall rules', async t => {
+    const { run, hooks, writes } = await fixture(t, { ...golden, [firewall]: [] });
+    hooks.onRead = (phase, result) => phase === firewall ? { ...result, rules: [] } : result;
+    const verify = await run('verify');
+    assert.equal(verify.code, 0);
+    assert.equal(verify.stdout + verify.stderr, '');
+    assert.deepEqual(writes(), []);
+  });
+  for (const phase of [cache, response]) {
+    await t.test('existing empty ' + phase + ' entry point gets rules added, not a new ruleset', async t => {
+      const { run, rulesets, writes } = await fixture(t, { ...golden, [phase]: [] });
+      const { id } = rulesets.get(phase);
+      assert.equal((await run('apply')).code, 0);
+      const changes = writes();
+      assert.equal(changes.length, golden[phase].length);
+      assert.ok(changes.every(call => call.method === 'POST' && call.path.endsWith('/rulesets/' + id + '/rules')));
+      assert.deepEqual(rulesets.get(phase).rules.map(rule => rule.ref), golden[phase].map(rule => rule.ref));
+      assert.equal((await run('verify')).code, 0);
+    });
+  }
 });
