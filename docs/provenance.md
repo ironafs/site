@@ -26,12 +26,12 @@ Astro client runtime is not shipped: the pages have no islands.
 | Package | Version | Licence | Copyright (from its licence file) | In the built site |
 |---|---|---|---|---|
 | `three` (with its `examples/jsm` add-ons: EffectComposer, RenderPass, ShaderPass, OutputPass, UnrealBloomPass, RoomEnvironment, TextGeometry, FontLoader) | 0.187.0 | `MIT` | 2010-2026 three.js authors | the hero's and the Rust word's scripts |
-| `vite` (its module preload helper) | 8.3.8 | `MIT` | 2019-present, VoidZero Inc. and Vite contributors | `_astro/preload-helper.*.js` |
+| `vite` (its module preload helper) | 8.4.2 | `MIT` | 2019-present, VoidZero Inc. and Vite contributors | the hero's script |
 | `@fontsource/space-grotesk` | 5.3.0 | `OFL-1.1` | 2020 The Space Grotesk Project Authors | the 500 and 700 Latin fonts |
 | `@fontsource/jetbrains-mono` | 5.3.0 | `OFL-1.1` | 2020 The JetBrains Mono Project Authors | the 500 and 700 Latin fonts |
 
 Build and test dependencies that ship nothing in the built site:
-`astro` 7.4.12 and `@astrojs/sitemap` 3.7.5 (`MIT`), `@playwright/test`
+`astro` 7.4.14 and `@astrojs/sitemap` 3.7.5 (`MIT`), `@playwright/test`
 (`Apache-2.0`), `@axe-core/playwright` and `axe-core` (`MPL-2.0`),
 `typescript` (`Apache-2.0`), `wrangler` 4.173.1 (`MIT OR Apache-2.0`; it builds and runs the
 Worker locally and ships nothing in the built site).
