@@ -9,7 +9,8 @@ The checker asserts status and raw occurrence counts and values for the
 contract headers. These are Location, Cache-Control, the seven security
 headers, X-Robots-Tag, the specified Content-Type on the manifest and
 successful policy response, and Allow on a policy 405. Set-Cookie must
-always be absent. Server and compression are observations. A GET page
+always be absent. Server is an observation, and so is compression, except
+that a browser-shaped identity probe must have no Content-Encoding (below). A GET page
 must include the candidate's title and canonical link, using the candidate
 404 title for the 404 document. HEAD must have zero body bytes on the wire.
 
