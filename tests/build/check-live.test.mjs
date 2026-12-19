@@ -483,3 +483,61 @@ test('--wait takes one whole number of seconds from 30 to 600', async () => {
     assert.match(result.stderr, /^Usage: check-live\.mjs .*\[--wait SECONDS\]$/m, wait.join(' '));
   }
 });
+
+test('--wait refuses a bad --expect-country before waiting', async () => {
+  const started = Date.now();
+  const result = await node('tools/check-live.mjs',
+    [staging, '--connect', '127.0.0.1:9', '--wait', '30', '--expect-country', 'GB'], { env: {} });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /^Expected country must be US or non-US$/m);
+  assert.doesNotMatch(result.stdout, /readiness/);
+  assert.ok(Date.now() - started < 10_000);
+});
+
+test('readiness does not sleep once a round ends past the limit', async () => {
+  const fixture = await startScriptedServer({ staging: true, change: (probe, request, answer) => {
+    clock += 31_000;
+    answer.body += previous;
+  } });
+  let clock = 0;
+  const sleeps = [];
+  const log = [];
+  try {
+    const served = await waitForCandidate(staging, {
+      connect: fixture.connect, staging: true, limit: 30_000, log: line => log.push(line),
+      now: () => clock, sleep: async ms => { sleeps.push(ms); clock += ms; },
+    });
+    assert.equal(served, false);
+    assert.deepEqual(sleeps, []);
+    assert.equal(roundLines(log).length, 1);
+    assert.ok(log.includes('readiness: timed out after ' + Math.round(clock / 1000) + ' s waiting for the candidate'), log.join('\n'));
+  } finally {
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
+});
+
+test('a candidate file name cannot add a line to the log', async t => {
+  const candidate = join(temp(t), 'dist');
+  const forged = 'x\nreadiness: candidate served after 0 s (3 consecutive rounds)';
+  for (const [path, body] of Object.entries({
+    'index.html': '<title>Candidate</title><link rel="canonical" href="https://example.invalid/">',
+    [forged + '/index.html']: '<title>Forged</title><link rel="canonical" href="https://example.invalid/x/">',
+    '404.html': '<title>Candidate 404</title>',
+    '_astro/new.js': 'asset',
+  })) {
+    const file = join(candidate, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, body);
+  }
+  const fixture = await startScriptedServer({ candidate, staging: true });
+  t.after(() => new Promise(resolve => fixture.server.close(resolve)));
+  const log = [];
+  let clock = 0;
+  assert.equal(await waitForCandidate(staging, {
+    connect: fixture.connect, staging: true, candidate, limit: 30_000, log: line => log.push(line),
+    now: () => clock, sleep: async ms => { clock += ms; },
+  }), false);
+  const lines = log.join('\n').split('\n');
+  assert.ok(!lines.some(line => /^readiness: candidate served after \d+ s \(\d+ consecutive rounds\)$/.test(line)), lines.join('\n'));
+  assert.ok(lines.some(line => line.includes('%0A') && line.includes(' failed: ')), lines.join('\n'));
+});

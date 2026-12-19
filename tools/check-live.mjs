@@ -143,8 +143,11 @@ export function headerValues(raw, name) {
   return values;
 }
 
+// A path character outside printable ASCII is shown as its UTF-8 bytes, so a file name cannot add a log line.
+const printable = path => path.replace(/[^!-~]/gu, character =>
+  [...Buffer.from(character)].map(byte => '%' + byte.toString(16).toUpperCase().padStart(2, '0')).join(''));
 const labelFor = ({ id, path }, method, { spoof, shape } = {}) =>
-  [id, method, path, spoof && 'spoof ' + Object.entries(spoof)[0].join(': '), shape && 'browser ' + shape]
+  [id, method, printable(path), spoof && 'spoof ' + Object.entries(spoof)[0].join(': '), shape && 'browser ' + shape]
     .filter(Boolean).join(' ');
 const lineFor = (label, [kind, text]) => label + ' ' + (kind ? kind + ': ' : '') + text;
 
@@ -224,9 +227,13 @@ async function assess(probe, method, { target, staging = false, local = false, e
   return result;
 }
 
+function checkCountry(expectCountry) {
+  if (expectCountry !== undefined && !Object.hasOwn(policy.bodies, expectCountry)) throw new Error('Expected country must be US or non-US');
+}
+
 export async function checkLive(base, { connect, staging = false, local = false, expectCountry, candidate = dist, log = console.log } = {}) {
   const target = endpoint(base, connect);
-  if (expectCountry !== undefined && !Object.hasOwn(policy.bodies, expectCountry)) throw new Error('Expected country must be US or non-US');
+  checkCountry(expectCountry);
   let failures = 0;
   let limited = 0;
   let reference;
@@ -290,6 +297,7 @@ export async function waitForCandidate(base, {
       log('readiness: candidate served after ' + seconds() + ' s (' + rounds + ' consecutive rounds)');
       return true;
     }
+    if (now() - start >= limit) break;
     await sleep(interval);
   }
   log('readiness: timed out after ' + seconds() + ' s waiting for the candidate');
@@ -322,6 +330,8 @@ async function cli(args) {
       else options.candidate = value;
     } else throw new Error('Unknown option ' + flag);
   }
+  // Refuse a bad option before the wait, not after it.
+  checkCountry(options.expectCountry);
   if (wait !== undefined && !await waitForCandidate(base, { ...options, limit: wait * 1000 })) return 4;
   return checkLive(base, options);
 }

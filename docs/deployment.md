@@ -219,7 +219,10 @@ the version to roll back from.
    Exit 1 is a failure. Exit 3 (rate limiting only) is a warning in the
    job, though never a pass in the checks below. Exit 4 means the wait
    timed out: the job fails, and the log shows the last round's failing
-   lines. There is no
+   lines. The whole check has a wall-clock limit of 600 seconds. If
+   `check-live` does not finish by then, or ends on a signal, the summary
+   says `check-live exit: none (did not finish)` and the job fails.
+   There is no
    `--expect-country`, since the runner's location is not known: the
    check relies on the policy probes agreeing and on the spoof probes.
    - **After exit 4,** run the same `check-live` by hand a few minutes
@@ -240,10 +243,11 @@ the version to roll back from.
 
     The job log also carries `check-live`'s output, passing or not, through
     an allowlist of its own line forms: probe lines, readiness lines,
-    `Hosting contract passed` and the policy mode. A line is withheld if it
-    matches none of them, if its path holds a non-ASCII or non-printable
-    character, if it is over 300 characters, or if it comes after 1,200
-    printed lines. One closing line counts the withheld lines. All of
+    `Hosting contract passed` and the policy mode. A label shows each
+    path character outside printable ASCII as its percent-encoded UTF-8
+    bytes, so a file name cannot add a line. A line is withheld if it
+    matches none of the forms, if it is over 300 characters, or if it
+    comes after 1,200 printed lines. One closing line counts the withheld lines. All of
     `check-live`'s stderr is withheld too; it only reports an error before
     any request, which depends only on the arguments and the kept artifact,
     so it can be reproduced by hand. On a non-zero exit the log says so.
@@ -437,7 +441,9 @@ The failure each guards against is reproduced in a test first.
   lines reach the job log; the log allowlist refuses a workflow command, a
   control character, a line over 300 characters, a readiness line without
   digits and lines past 1,200, and counts them exactly; exit 4 writes the
-  readiness timeout to the summary and fails the run; exit 3 warns;
+  readiness timeout to the summary and fails the run; a `check-live` that
+  does not finish within its limit, or ends on a signal, writes `none (did
+  not finish)` to the summary and fails the run; exit 3 warns;
   `--dry-run` needs no credential; neither the token nor the account id
   appears in any output.
 - **The workflow file** (parsed): only `workflow_dispatch`; `permissions:

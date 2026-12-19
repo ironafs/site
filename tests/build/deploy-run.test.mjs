@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { child } from '../../tools/deploy/deploy.mjs';
 import { command, githubFixture, newer, node, repo, root, server, temp, token } from '../fixtures/deploy.mjs';
 import golden from '../fixtures/staging-wrangler.json' with { type: 'json' };
 
@@ -139,7 +140,7 @@ if (args[1] === ${JSON.stringify(options.failWrangler)}) process.exitCode = 1;
 `);
   write(join(trusted, childPaths.check), "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\n" +
     recording + 'for (const line of ' + JSON.stringify(options.checkOutput ?? [served, 'policy mode: opt-in']) +
-    ') console.log(line);\nprocess.exitCode = ' +
+    ') console.log(line);\n' + (options.checkSignal ? "process.kill(process.pid, 'SIGTERM');\n" : '') + 'process.exitCode = ' +
     (options.checkCode ?? 0) + ';');
   const summaryFile = join(runner, 'summary');
   write(summaryFile, '');
@@ -493,6 +494,20 @@ test('a readiness timeout writes the summary, names the limit and exits 1', asyn
   checkSummary(result.summary, checkedSha, 4, 'unavailable', 'timed out after 300 s');
   assert.match(result.stderr, /^Timed out after 300 s waiting for staging to pass the readiness checks; /);
   assert.match(result.stdout, /^check-live exited with code 4; its stderr is not shown$/m);
+});
+
+test('a child past its wall-clock limit has no exit code', async t => {
+  const result = await child(process.execPath, ['-e', 'setTimeout(() => {}, 10_000)'], temp(t), {}, 100);
+  assert.equal(typeof result.code === 'number', false);
+});
+
+test('a check-live that did not finish writes the summary and exits 1', async t => {
+  const { run, checkedSha } = await fixture(t, { checkSignal: true });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.ok(result.summary.split('\n').includes('- check-live exit: none (did not finish)'), result.summary);
+  assert.ok(result.summary.split('\n').includes('- SHA: ' + checkedSha));
+  assert.match(result.stderr, /^check-live did not finish within 600 s$/m);
 });
 
 test('dry run lays out and bundles the local build without credentials', async t => {

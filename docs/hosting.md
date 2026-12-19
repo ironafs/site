@@ -345,7 +345,9 @@ false`.
   never fresh, which times out with the last round's failing lines and
   only readiness `GET`s; an edge that flips back to the previous page once;
   a previous `Cache-Control` value; a refused request; stale bodies and
-  headers carrying a marker that never reaches the log; and, through the
+  headers carrying a marker that never reaches the log; a page directory
+  whose name holds a newline, which the label shows percent-encoded, so it
+  cannot forge a readiness line; and, through the
   command line with real timers, `--wait 30` passing and timing out, and
   each invalid `--wait` value refused.
 

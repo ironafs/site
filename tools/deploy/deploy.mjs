@@ -14,6 +14,8 @@ const wrangler = 'tools/deploy/node_modules/wrangler/bin/wrangler.js';
 const staging = 'https://staging.ironafs.org';
 const pathEnv = () => ({ PATH: process.env.PATH ?? '' });
 const waitSeconds = 300;
+// A wall-clock limit for the whole check, so a slow server cannot outlast the job.
+const checkSeconds = waitSeconds + 300;
 const served = /^readiness: candidate served after (\d+) s \(\d+ consecutive rounds\)$/;
 const timedOut = /^readiness: timed out after (\d+) s waiting for the candidate$/;
 // check-live's own line forms. Anything else, such as a workflow command or a control character, is not printed.
@@ -30,9 +32,9 @@ const lineCount = 1_200;
 
 class DeployError extends Error {}
 
-async function child(command, args, cwd, env) {
+async function child(command, args, cwd, env, timeout = 0) {
   try {
-    const { stdout } = await execute(command, args, { cwd, env: { ...pathEnv(), ...env } });
+    const { stdout } = await execute(command, args, { cwd, env: { ...pathEnv(), ...env }, timeout });
     return { code: 0, stdout };
   } catch (error) {
     return { code: error.code, stdout: error.stdout ?? '' };
@@ -197,7 +199,8 @@ async function deploy(args) {
   }
 
   const check = await child(process.execPath, [join(trusted, 'tools/check-live.mjs'),
-    staging, '--staging', '--candidate', assets, '--wait', String(waitSeconds)], candidate);
+    staging, '--staging', '--candidate', assets, '--wait', String(waitSeconds)], candidate, {}, checkSeconds * 1000);
+  const finished = typeof check.code === 'number';
   const lines = check.stdout ? check.stdout.replace(/\n$/, '').split('\n') : [];
   let shown = 0;
   for (const line of lines) {
@@ -207,7 +210,7 @@ async function deploy(args) {
     }
   }
   console.log('check-live: ' + (lines.length - shown) + ' lines withheld');
-  if (check.code !== 0) console.log('check-live exited with code ' + check.code + '; its stderr is not shown');
+  if (finished && check.code !== 0) console.log('check-live exited with code ' + check.code + '; its stderr is not shown');
   const readiness = lines.findLast(line => served.test(line) || timedOut.test(line));
   const waited = readiness === undefined ? 'unavailable' : served.test(readiness)
     ? 'served after ' + served.exec(readiness)[1] + ' s' : 'timed out after ' + timedOut.exec(readiness)[1] + ' s';
@@ -215,10 +218,11 @@ async function deploy(args) {
   const policy = /^policy mode: (opt-in|opt-out|none succeeded)$/.exec(last)?.[1] ?? 'unavailable';
   summary([
     ...summaryLines,
-    '- check-live exit: ' + check.code,
+    '- check-live exit: ' + (finished ? check.code : 'none (did not finish)'),
     '- Readiness: ' + waited,
     '- Policy mode: ' + policy,
   ].join('\n'));
+  if (!finished) throw new DeployError('check-live did not finish within ' + checkSeconds + ' s');
   if (check.code === 3) {
     console.log('::warning::Staging policy requests were rate limited.');
     summary('Warning: staging policy requests were rate limited.');
@@ -252,7 +256,7 @@ async function dryRun() {
   console.log(stdout.trimEnd());
 }
 
-export { copyWorker, deploy, ordinaryFile, versionFrom, workerInputs, wrangler, writeConfig };
+export { child, copyWorker, deploy, ordinaryFile, versionFrom, workerInputs, wrangler, writeConfig };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
