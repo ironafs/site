@@ -7,7 +7,7 @@ https://github.com/ironafs/site/blob/main/LICENSING.md
 
 Contents
   1. three.js 0.187.0 (MIT): in the 3D scenes' scripts
-  2. Vite's module preload helper, from Vite 8.3.8 (MIT): in the scripts
+  2. Vite's module preload helper, from Vite 8.4.2 (MIT): in the hero's script
   3. Primer Octicons, the GitHub mark (MIT): in the header of every page
   4. Space Grotesk (OFL-1.1): the 500 and 700 web fonts, and seven glyphs
      of Space Grotesk Bold used by the 3D letters
@@ -41,7 +41,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ========================================================================
-2. Vite 8.3.8: the module preload helper
+2. Vite 8.4.2: the module preload helper
    https://vite.dev  -  package "vite" on npm
 ========================================================================
 
