@@ -21,7 +21,7 @@ function checkRules(rules, id, hostname) {
       for (const status of [200, 307, 308, 404, 429]) {
         let expected = original;
         if (host === hostname) {
-          if (id === 'Z1' && status === 404) expected = security('no-store');
+          if (id === 'Z1' && status === 404) expected = security('no-store, no-transform');
           if (id === 'Z2' && [307, 308].includes(status)) expected = security('no-cache');
           if (id === 'Z3' && (status !== 429 || path !== policy)) expected = { ...original, 'X-Robots-Tag': 'noindex' };
         }

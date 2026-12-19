@@ -68,7 +68,10 @@ export async function startScriptedServer({ change = () => {}, country = 'non-US
     const host = request.headers.host?.split(':')[0];
     const probe = cases.find(probe => probe.path === request.url && (probe.id === 'C12') === ['POST', 'PUT'].includes(method));
     if (!probe) { response.writeHead(500).end(); return; }
-    requests.push({ method, path: probe.path, host });
+    requests.push({
+      method, path: probe.path, host, accept: request.headers.accept,
+      userAgent: request.headers['user-agent'], acceptEncoding: request.headers['accept-encoding'],
+    });
     const answer = replyFor(probe, method, staging ? 'staging.ironafs.org' : host, country, readPage);
     change(probe, request, answer);
     const fields = Object.entries(answer.headers).flatMap(([name, values]) => [values].flat().map(value => [name, value]));

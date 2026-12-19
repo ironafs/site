@@ -68,7 +68,8 @@ test('the same candidate supplies Worker inputs and assets to local, staging and
     assert.equal(await checkLive(url, { local: true, expectCountry: 'non-US', log: line => log.push(line) }), 0, log.join('\n'));
     for (const id of ['C2', 'C3', 'C6', 'C7']) {
       const observed = log.filter(line => line.startsWith(id + ' GET') && line.includes('observed'));
-      assert.equal(observed.length, id === 'C2' ? 16 : 8);
+      // C2 has two pages; C7 also has its browser-shaped GET.
+      assert.equal(observed.length, ['C2', 'C7'].includes(id) ? 16 : 8);
       for (const line of observed) t.diagnostic(line);
     }
 

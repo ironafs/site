@@ -66,13 +66,13 @@ The "Source" column says where each value comes from:
 
 | # | Request | Status, body | `Cache-Control` | Security headers | Source |
 |---|---|---|---|---|---|
-| C1 | `/` and every HTML page directory (`/privacy/`, `/trademarks/`, …) | 200, the page | `no-cache` | all seven | `_headers` |
+| C1 | `/` and every HTML page directory (`/privacy/`, `/trademarks/`, …) | 200, the page | `no-cache, no-transform` | all seven | `_headers` |
 | C2 | a page directory without its slash (`/privacy`) | 307, `Location: /privacy/` | `no-cache` | all seven | zone (set), on top of whatever assets send |
 | C3 | `/404.html` | 307, `Location: /404` | `no-cache` | all seven | zone (set) |
-| C4 | `/404` | 200, the 404 document | `no-cache` | all seven | `_headers` (literal rule) |
+| C4 | `/404` | 200, the 404 document | `no-cache, no-transform` | all seven | `_headers` (literal rule) |
 | C5 | `/_astro/` file that exists | 200 | `public, max-age=31536000, immutable` | all seven | `_headers` |
-| C6 | missing path under `/_astro/` | 404, the 404 document | `no-store` | all seven | zone (set) |
-| C7 | any other missing path | 404, the 404 document | `no-store` | all seven | zone (set) |
+| C6 | missing path under `/_astro/` | 404, the 404 document | `no-store, no-transform` | all seven | zone (set) |
+| C7 | any other missing path | 404, the 404 document | `no-store, no-transform` | all seven | zone (set) |
 | C8 | unhashed week-cache file (`ico gif jpeg jpg png svg woff woff2 webp avif webmanifest txt xml`) outside `/_astro/` | 200 | `public, max-age=604800` | all seven | `_headers` |
 | C9 | `/site.webmanifest` | 200, `Content-Type: application/manifest+json` | `public, max-age=604800` | all seven | `_headers` |
 | C10 | unhashed JS or CSS (`/intro-gate.js`) | 200 | `no-cache` | all seven | `_headers` |
@@ -87,6 +87,13 @@ already sent it. So whatever `_headers` does or does not apply to
 exactly once. The local harness (below) records what the pinned `wrangler`
 actually sends on C2, C3, C6 and C7, for the record.
 
+**`no-transform` on HTML.** Every response whose body is HTML (C1, C4, C6
+and C7) carries `no-transform`. Cloudflare documents that it stops body
+changes by its features, among them the Web Analytics beacon, which it
+otherwise inserted into HTML answered to `Accept: text/html` on a US exit
+(#32). It also stops Cloudflare compressing those responses. Redirects (C2,
+C3) have no body, and unhashed JS and CSS (C10) keep `no-cache`.
+
 **Departures from the current origin**, accepted in the earlier review:
 
 | | Current origin | On Cloudflare |
@@ -94,7 +101,7 @@ actually sends on C2, C3, C6 and C7, for the record.
 | Trailing-slash redirect | 308 | 307 |
 | `/404.html` | 200 | redirects to `/404` |
 | `Server` header | `Web Server` mask | `Server: cloudflare` |
-| Compression | `zstd gzip` | Cloudflare's choice |
+| Compression | `zstd gzip` | Cloudflare's choice; HTML is expected to be uncompressed under `no-transform`, until the first deploy's measurement confirms it |
 | Other methods on the policy path | answered | 405 |
 | Past the free plan's daily limit | answered | C13 |
 
@@ -111,7 +118,7 @@ actually sends on C2, C3, C6 and C7, for the record.
 
 | | Hostname | Path | Status | Action |
 |---|---|---|---|---|
-| Z1 | exactly `staging.ironafs.org` | any | 404 | set `Cache-Control: no-store` and the seven headers |
+| Z1 | exactly `staging.ironafs.org` | any | 404 | set `Cache-Control: no-store, no-transform` and the seven headers |
 | Z2 | exactly `staging.ironafs.org` | any | 307, 308 | set `Cache-Control: no-cache` and the seven headers |
 | Z3 | exactly `staging.ironafs.org` | any, except the status 429 response on exactly `/privacy/analytics-policy` (C13) | any | set `X-Robots-Tag: noindex` |
 | Z4 | exactly `staging.ironafs.org` | exactly `/privacy/analytics-policy` | request phase | cache bypass |
@@ -140,7 +147,7 @@ test instead of spreading to every checker.
 - `/_astro/*` sets C5's value;
 - one literal rule each:
   - for `/`, for every HTML page directory, and for `/404`: C1 and C4's
-    `no-cache`;
+    `no-cache, no-transform`;
   - for every unhashed JS or CSS file: `no-cache`;
   - for every unhashed week-cache file: C8's value;
 - `/site.webmanifest` sets C9's content type, as well as its cache value.
@@ -277,12 +284,22 @@ false`.
   - **C9:** `/site.webmanifest`;
   - **C10:** `/intro-gate.js`;
   - **C11:** the policy path, with `GET` and `HEAD`;
-  - **C12:** `POST` and `PUT`.
+  - **C12:** `POST` and `PUT`;
+  - **browser-shaped:** one more `GET` of every C1 page, of C4 and of C7,
+    with the contract file's browser `Accept` and `User-Agent` and
+    `Accept-Encoding: identity`, and one of `/` with
+    `Accept-Encoding: gzip`.
 - **What it checks on every probe:**
   - the status and its exact `Location`, without following redirects;
   - each header's raw number of occurrences and its exact value;
   - the body: the 404 document's marker on C4, C6 and C7, an empty body
     on `HEAD` and on C12, and the exact JSON on C11;
+  - on a browser-shaped probe, also that the body equals the candidate's
+    file byte for byte (`x/index.html` for `/x/`, `404.html` for C4 and
+    C7). The identity probes must have no `Content-Encoding`. The gzip
+    probe accepts none or exactly `gzip`, decodes it, and logs which one
+    it saw (`gzip`, `none` or `other`, never the raw value): this is the
+    compression measurement;
   - no `Set-Cookie`.
 - **`--expect-country`** requires `opt-out` (`US`) or `opt-in` (`non-US`).
   Without it, either exact body passes. Each run also sends spoofed
@@ -307,7 +324,10 @@ false`.
   broken: a status, a `Location`, a header value, a header count, a body,
   a `Set-Cookie`, a policy body inverted for the expected country, a
   spoofed header changing the answer, or a 429 alone or alongside another
-  failure.
+  failure. Also a page changed only for browser-shaped requests (the
+  beacon), one changed byte with its markers intact, and the gzip probe
+  with a correct gzip body, a gzip body of a changed page, another
+  encoding, and an encoded reply to an identity probe.
 
   `check-live` must pass the correct set and fail each broken one with
   the right exit code. The broken cases are generated from the contract

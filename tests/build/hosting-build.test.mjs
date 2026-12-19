@@ -83,7 +83,8 @@ test('_headers gives each inventory URL exactly its rule and specializes the man
       assert.match(file, /(?:^|\/)index\.html$/);
       path = path.slice(0, -'index.html'.length);
     }
-    const value = contract.weekExtensions.includes(extension) ? contract.cache.week : contract.cache.revalidate;
+    const value = extension === 'html' ? contract.cache.page :
+      contract.weekExtensions.includes(extension) ? contract.cache.week : contract.cache.revalidate;
     assert.ok(['html', 'js', 'css', ...contract.weekExtensions].includes(extension), file);
     const rule = [path, '  Cache-Control: ' + value];
     if (path === '/site.webmanifest') rule.push('  Content-Type: ' + contract.manifestType);
