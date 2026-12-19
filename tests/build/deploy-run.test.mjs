@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { child } from '../../tools/deploy/deploy.mjs';
 import { command, githubFixture, newer, node, repo, root, server, temp, token } from '../fixtures/deploy.mjs';
 import golden from '../fixtures/staging-wrangler.json' with { type: 'json' };
 
@@ -13,6 +14,7 @@ const version = '12345678-1234-4234-8234-123456789abc';
 const pin = '4.0.123';
 const inputs = ['wrangler.jsonc', 'worker/index.mjs', 'src/hosting/headers.mjs', 'src/hosting/policy.mjs'];
 const baseAssets = { _headers: 'headers', 'index.html': 'page' };
+const served = 'readiness: candidate served after 12 s (3 consecutive rounds)';
 const childPaths = {
   wrangler: 'tools/deploy/node_modules/wrangler/bin/wrangler.js',
   check: 'tools/check-live.mjs',
@@ -137,7 +139,8 @@ if (args[1] === 'upload') console.log(${JSON.stringify(options.versionLine ?? 'W
 if (args[1] === ${JSON.stringify(options.failWrangler)}) process.exitCode = 1;
 `);
   write(join(trusted, childPaths.check), "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\n" +
-    recording + 'console.log(' + JSON.stringify(options.checkOutput ?? 'policy mode: opt-in') + ');\nprocess.exitCode = ' +
+    recording + 'for (const line of ' + JSON.stringify(options.checkOutput ?? [served, 'policy mode: opt-in']) +
+    ') console.log(line);\n' + (options.checkSignal ? "process.kill(process.pid, 'SIGTERM');\n" : '') + 'process.exitCode = ' +
     (options.checkCode ?? 0) + ';');
   const summaryFile = join(runner, 'summary');
   write(summaryFile, '');
@@ -166,10 +169,11 @@ if (args[1] === ${JSON.stringify(options.failWrangler)}) process.exitCode = 1;
   return { run, callArgs, checkedSha, path, source, trusted, runner, candidate, state, downloadCalls, signed };
 }
 
-function checkSummary(summary, sha, code, policy) {
+function checkSummary(summary, sha, code, policy, readiness = 'unavailable') {
   for (const item of [
     'SHA: ' + sha, 'CI run: 91', 'CI attempt: 2', 'Assets artifact: 101', 'Inventory artifact: 102',
-    'Wrangler: ' + pin, 'Worker version: ' + version, 'check-live exit: ' + code, 'Policy mode: ' + policy,
+    'Wrangler: ' + pin, 'Worker version: ' + version, 'check-live exit: ' + code, 'Readiness: ' + readiness,
+    'Policy mode: ' + policy,
   ]) assert.ok(summary.split('\n').includes('- ' + item), item);
 }
 
@@ -183,7 +187,7 @@ test('the handoff scopes credentials and activates only the checked uploaded ver
   const [upload, activate, check] = result.calls;
   assert.deepEqual(upload.args, ['versions', 'upload', ...common]);
   assert.deepEqual(activate.args, ['versions', 'deploy', version + '@100%', '--yes', '--config', config, '--message', checkedSha]);
-  assert.deepEqual(check.args, ['https://staging.ironafs.org', '--staging', '--candidate', join(candidate, 'assets')]);
+  assert.deepEqual(check.args, ['https://staging.ironafs.org', '--staging', '--candidate', join(candidate, 'assets'), '--wait', '300']);
   for (const call of [upload, activate]) {
     assert.equal(call.cwd, candidate);
     assert.equal(call.entry, join(trusted, childPaths.wrangler));
@@ -213,7 +217,8 @@ test('the handoff scopes credentials and activates only the checked uploaded ver
   ]);
   assert.ok(state.calls.every(call => call.url.startsWith('/repos/' + repo + '/') && call.headers.authorization === 'Bearer ' + token));
   assert.ok(state.calls.filter(call => call.path.endsWith('/runs')).every(call => call.url.includes('head_sha=' + checkedSha)));
-  checkSummary(result.summary, checkedSha, 0, 'opt-in');
+  checkSummary(result.summary, checkedSha, 0, 'opt-in', 'served after 12 s');
+  assert.deepEqual(result.stdout.trimEnd().split('\n'), [served, 'policy mode: opt-in', 'check-live: 0 lines withheld']);
   assert.equal(existsSync(join(candidate, 'wrangler.jsonc')), false);
   for (const file of inputs.slice(1)) assert.deepEqual(readFileSync(join(candidate, file)), readFileSync(join(source, file)));
   for (const [file, body] of Object.entries(baseAssets)) assert.equal(readFileSync(join(candidate, 'assets', file), 'utf8'), body);
@@ -435,8 +440,8 @@ test('failed versions deploy reports the uploaded version and unknown activation
 
 test('after activation every check writes a summary, failure exits 1 and rate limiting warns', async t => {
   for (const [checkCode, checkOutput, policy] of [
-    [1, 'could not read the response', 'unavailable'], [1, 'policy mode: opt-out', 'opt-out'],
-    [3, 'policy mode: none succeeded', 'none succeeded'], [3, '', 'unavailable'],
+    [1, ['could not read the response'], 'unavailable'], [1, ['policy mode: opt-out'], 'opt-out'],
+    [3, ['policy mode: none succeeded'], 'none succeeded'], [3, [], 'unavailable'],
   ]) {
     await t.test(checkCode + ' ' + policy, async t => {
       const { run, checkedSha } = await fixture(t, { checkCode, checkOutput });
@@ -447,6 +452,62 @@ test('after activation every check writes a summary, failure exits 1 and rate li
       if (checkCode === 3) assert.match(result.stdout, /::warning::/);
     });
   }
+});
+
+test('check-live\'s failure lines reach the job log, after which the run still writes the summary and exits 1', async t => {
+  const failures = [
+    'C1 GET / browser identity failed: body differs from the artifact\'s file',
+    'C10 GET /intro-gate.js failed: Cache-Control must occur once with the contract value (observed 1 fields)',
+  ];
+  const { run, checkedSha } = await fixture(t, { checkCode: 1, checkOutput: failures });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.deepEqual(result.stdout.trimEnd().split('\n'),
+    [...failures, 'check-live: 0 lines withheld', 'check-live exited with code 1; its stderr is not shown']);
+  checkSummary(result.summary, checkedSha, 1, 'unavailable');
+  assert.match(result.stderr, /Staging hosting check failed/);
+});
+
+test('only check-live\'s own line forms are printed, within the length and line caps', async t => {
+  const valid = Array.from({ length: 1_201 }, (_, i) => 'readiness round ' + (i + 1) + ': 1 of 2 requests pass');
+  const refused = [
+    '::error::injected', 'C1 GET /\u001b[31m failed: body differs from the artifact\'s file',
+    'C1 GET /' + 'a'.repeat(293), 'readiness: candidate served after x s (3 consecutive rounds)',
+  ];
+  assert.equal(refused[2].length, 301);
+  const { run, checkedSha } = await fixture(t, { checkOutput: [...refused, ...valid, 'policy mode: opt-in'] });
+  const result = await run();
+  assert.equal(result.code, 0, result.stderr);
+  const lines = result.stdout.trimEnd().split('\n');
+  assert.deepEqual(lines, [...valid.slice(0, 1_200), 'check-live: 6 lines withheld']);
+  assert.ok(!result.stdout.includes('\u001b') && !result.stdout.includes('::error::'));
+  checkSummary(result.summary, checkedSha, 0, 'opt-in');
+});
+
+test('a readiness timeout writes the summary, names the limit and exits 1', async t => {
+  const { run, checkedSha } = await fixture(t, { checkCode: 4, checkOutput: [
+    'readiness round 1: 1 of 2 requests pass', 'readiness: timed out after 300 s waiting for the candidate',
+    'C1 GET / browser identity failed: body differs from the artifact\'s file',
+  ] });
+  const result = await run();
+  assert.equal(result.code, 1);
+  checkSummary(result.summary, checkedSha, 4, 'unavailable', 'timed out after 300 s');
+  assert.match(result.stderr, /^Timed out after 300 s waiting for staging to pass the readiness checks; /);
+  assert.match(result.stdout, /^check-live exited with code 4; its stderr is not shown$/m);
+});
+
+test('a child past its wall-clock limit has no exit code', async t => {
+  const result = await child(process.execPath, ['-e', 'setTimeout(() => {}, 10_000)'], temp(t), {}, 100);
+  assert.equal(typeof result.code === 'number', false);
+});
+
+test('a check-live that did not finish writes the summary and exits 1', async t => {
+  const { run, checkedSha } = await fixture(t, { checkSignal: true });
+  const result = await run();
+  assert.equal(result.code, 1);
+  assert.ok(result.summary.split('\n').includes('- check-live exit: none (did not finish)'), result.summary);
+  assert.ok(result.summary.split('\n').includes('- SHA: ' + checkedSha));
+  assert.match(result.stderr, /^check-live did not finish \(wall-clock limit 600 s\)$/m);
 });
 
 test('dry run lays out and bundles the local build without credentials', async t => {

@@ -42,6 +42,10 @@ When fewer than two probes succeed, there is no pair to compare. A
 contract failure exits 1 even if a request was rate limited. Rate
 limiting alone exits 3.
 
+The deploy job adds `--wait SECONDS` to wait until staging serves the
+candidate before the contract check. If the wait times out, the checker
+exits 4 and runs no contract check. Manual and local runs need no wait.
+
 ## Cookie migration
 
 On non-production hosts, matching host-only legacy cookies can be removed

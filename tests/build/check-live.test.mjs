@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { node, server, temp } from '../fixtures/deploy.mjs';
 import { fileURLToPath } from 'node:url';
-import { checkLive } from '../../tools/check-live.mjs';
+import { checkLive, waitForCandidate } from '../../tools/check-live.mjs';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
 import { isSpoofed, replyFor, scriptedRoutes, spoofed, startScriptedServer } from '../fixtures/scripted-server.mjs';
 
@@ -335,4 +335,209 @@ test('the gzip browser probe decodes gzip, accepts identity, and refuses any oth
   const bomb = await run({ change: gzipped(() => 'x'.repeat(64 * 1024 * 1024)) });
   assert.equal(bomb.status, 1, bomb.log.join('\n'));
   assert.ok(bomb.log.some(line => /could not decode the gzip body within the artifact's length/.test(line)));
+});
+
+const previous = '<!-- previous-version-0d1e -->';
+const identityBrowser = request => request.method === 'GET' && browserAccept(request) &&
+  request.headers['accept-encoding'] === 'identity';
+const staleFor = (count, match, mutate = answer => { answer.body += previous; }) => {
+  let seen = 0;
+  return (probe, request, answer) => {
+    if (match(probe, request) && seen++ < count) mutate(answer);
+  };
+};
+const stalePage = count => staleFor(count, (probe, request) => probe.path === '/' && identityBrowser(request));
+
+test('a location still serving the previous page fails the contract check without a wait', async () => {
+  const result = await run({ change: stalePage(1) });
+  assert.equal(result.status, 1, result.log.join('\n'));
+  assert.ok(result.log.includes('C1 GET / browser identity failed: body differs from the artifact\'s file'), result.log.join('\n'));
+});
+
+// Readiness with an injected clock: each sleep advances it, and no test waits in real time.
+async function ready({ change, step = 0, ...options } = {}) {
+  const fixture = await startScriptedServer({ change, staging: true });
+  const log = [];
+  let clock = 0;
+  const common = { connect: fixture.connect, staging: true, log: line => log.push(line) };
+  try {
+    const served = await waitForCandidate(staging, {
+      ...common, limit: 300_000, now: () => clock += step, sleep: async ms => { clock += ms; }, ...options,
+    });
+    const status = served ? await checkLive(staging, common) : 4;
+    return { served, status, log, requests: fixture.requests };
+  } finally {
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
+}
+
+const roundLines = log => log.filter(line => line.startsWith('readiness round '));
+const readinessForms = [
+  /^readiness round \d+: \d+ of \d+ requests pass$/,
+  /^readiness: candidate served after \d+ s \(\d+ consecutive rounds\)$/,
+  /^readiness: timed out after \d+ s waiting for the candidate$/,
+];
+const probeLine = /^C\d{1,2} (GET|HEAD|POST|PUT) \/[!-~]*( [ -~]*)?$/;
+
+test('readiness waits for the candidate page and then runs the contract check once', async () => {
+  const result = await ready({ change: stalePage(2) });
+  assert.equal(result.served, true, result.log.join('\n'));
+  assert.equal(result.status, 0, result.log.join('\n'));
+  const rounds = roundLines(result.log);
+  assert.equal(rounds.length, 5, result.log.join('\n'));
+  assert.ok(rounds.slice(0, 2).every(line => !/: (\d+) of \1 /.test(line)), rounds.join('\n'));
+  assert.ok(rounds.slice(2).every(line => /: (\d+) of \1 /.test(line)), rounds.join('\n'));
+  assert.ok(result.log.includes('readiness: candidate served after 20 s (3 consecutive rounds)'), result.log.join('\n'));
+  assert.ok(!result.log.some(line => line.includes('failed')), result.log.join('\n'));
+  assert.equal(result.log.at(-1), 'policy mode: opt-in');
+});
+
+test('a candidate never served times out and shows the last round\'s failures without any other probe', async () => {
+  const result = await ready({ change: stalePage(Infinity), limit: 30_000 });
+  assert.equal(result.served, false);
+  const timeout = result.log.indexOf('readiness: timed out after 30 s waiting for the candidate');
+  assert.ok(timeout > 0, result.log.join('\n'));
+  assert.equal(roundLines(result.log).length, 6);
+  assert.deepEqual(result.log.slice(timeout + 1), ['C1 GET / browser identity failed: body differs from the artifact\'s file']);
+  assert.ok(result.requests.every(request => request.method === 'GET' && request.path !== policy.path &&
+    request.acceptEncoding === 'identity'), JSON.stringify(result.requests));
+  assert.ok(!result.log.includes('Hosting contract passed'));
+});
+
+test('readiness needs consecutive passing rounds when an edge flips between versions', async () => {
+  let seen = 0;
+  const result = await ready({ change: (probe, request, answer) => {
+    if (probe.path === '/' && identityBrowser(request) && ++seen === 2) answer.body += previous;
+  } });
+  assert.equal(result.status, 0, result.log.join('\n'));
+  const rounds = roundLines(result.log);
+  assert.equal(rounds.length, 5, result.log.join('\n'));
+  assert.match(rounds[0], /: (\d+) of \1 /);
+  assert.doesNotMatch(rounds[1], /: (\d+) of \1 /);
+  assert.ok(result.log.includes('readiness: candidate served after 20 s (3 consecutive rounds)'), result.log.join('\n'));
+});
+
+test('readiness waits for a previous header as well as a previous body', async () => {
+  const header = count => staleFor(count, (probe, request) => probe.id === 'C10' && request.method === 'GET',
+    answer => { answer.headers['Cache-Control'] = 'public, max-age=60'; });
+  const waited = await ready({ change: header(2) });
+  assert.equal(waited.status, 0, waited.log.join('\n'));
+  assert.equal(roundLines(waited.log).length, 5, waited.log.join('\n'));
+  const unwaited = await run({ change: header(1) });
+  assert.equal(unwaited.status, 1, unwaited.log.join('\n'));
+  assert.ok(unwaited.log.includes('C10 GET /intro-gate.js failed: Cache-Control must occur once with the contract value (observed 1 fields)'),
+    unwaited.log.join('\n'));
+});
+
+test('a refused readiness request counts as not ready and the wait goes on', async () => {
+  let first = true;
+  const result = await ready({ change: (probe, request) => {
+    if (first) { first = false; request.socket.destroy(); }
+  } });
+  assert.equal(result.status, 0, result.log.join('\n'));
+  assert.equal(roundLines(result.log).length, 4, result.log.join('\n'));
+  assert.doesNotMatch(roundLines(result.log)[0], /: (\d+) of \1 /);
+});
+
+test('readiness never echoes a body or header value and prints whole seconds', async () => {
+  const marker = 'reflected-previous-value';
+  const change = (probe, request, answer) => {
+    if (request.method !== 'GET') return;
+    if (answer.body) answer.body += marker;
+    answer.headers['Cache-Control'] = marker;
+    answer.headers['X-Frame-Options'] = marker;
+  };
+  for (const options of [{ change, limit: 30_000 }, { change: undefined }]) {
+    const result = await ready({ ...options, step: 123.4 });
+    assert.ok(!result.log.join('\n').includes(marker), result.log.join('\n'));
+    const readiness = result.log.filter(line => line.startsWith('readiness'));
+    assert.ok(readiness.length > 1);
+    for (const line of readiness) assert.ok(readinessForms.some(form => form.test(line)), line);
+    for (const line of result.log.filter(line => /^C\d/.test(line))) assert.match(line, probeLine);
+  }
+});
+
+test('--wait runs readiness through the CLI, exits 0 when served and 4 on timeout', async t => {
+  const fresh = await startScriptedServer({ staging: true });
+  const stale = await startScriptedServer({ staging: true, change: stalePage(Infinity) });
+  t.after(() => Promise.all([fresh, stale].map(fixture => new Promise(resolve => fixture.server.close(resolve)))));
+  const started = Date.now();
+  const [served, timedOut] = await Promise.all([fresh, stale].map(fixture =>
+    node('tools/check-live.mjs', ['http://' + fixture.connect, '--staging', '--wait', '30'], { env: {} })));
+  assert.equal(served.code, 0, served.stdout + served.stderr);
+  const lines = served.stdout.trimEnd().split('\n');
+  assert.equal(lines.filter(line => line.startsWith('readiness round ')).length, 3, served.stdout);
+  assert.ok(lines.some(line => /^readiness: candidate served after 1\d s \(3 consecutive rounds\)$/.test(line)), served.stdout);
+  assert.equal(lines.at(-2), 'Hosting contract passed');
+  assert.equal(timedOut.code, 4, timedOut.stdout + timedOut.stderr);
+  assert.match(timedOut.stdout, /^readiness: timed out after 3\d s waiting for the candidate$/m);
+  assert.equal(timedOut.stdout.trimEnd().split('\n').at(-1), 'C1 GET / browser identity failed: body differs from the artifact\'s file');
+  assert.ok(stale.requests.every(request => request.method === 'GET' && request.path !== policy.path));
+  assert.ok(Date.now() - started >= 30_000);
+});
+
+test('--wait takes one whole number of seconds from 30 to 600', async () => {
+  for (const wait of [[], ['29'], ['601'], ['1.5'], ['abc'], ['30', '--wait', '30']]) {
+    const result = await node('tools/check-live.mjs', [staging, '--connect', '127.0.0.1:9', '--wait', ...wait], { env: {} });
+    assert.equal(result.code, 1, wait.join(' '));
+    assert.match(result.stderr, /^Usage: check-live\.mjs .*\[--wait SECONDS\]$/m, wait.join(' '));
+  }
+});
+
+test('--wait refuses a bad --expect-country before waiting', async () => {
+  const started = Date.now();
+  const result = await node('tools/check-live.mjs',
+    [staging, '--connect', '127.0.0.1:9', '--wait', '30', '--expect-country', 'GB'], { env: {} });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /^Expected country must be US or non-US$/m);
+  assert.doesNotMatch(result.stdout, /readiness/);
+  assert.ok(Date.now() - started < 10_000);
+});
+
+test('readiness does not sleep once a round ends past the limit', async () => {
+  const fixture = await startScriptedServer({ staging: true, change: (probe, request, answer) => {
+    clock += 31_000;
+    answer.body += previous;
+  } });
+  let clock = 0;
+  const sleeps = [];
+  const log = [];
+  try {
+    const served = await waitForCandidate(staging, {
+      connect: fixture.connect, staging: true, limit: 30_000, log: line => log.push(line),
+      now: () => clock, sleep: async ms => { sleeps.push(ms); clock += ms; },
+    });
+    assert.equal(served, false);
+    assert.deepEqual(sleeps, []);
+    assert.equal(roundLines(log).length, 1);
+    assert.ok(log.includes('readiness: timed out after ' + Math.round(clock / 1000) + ' s waiting for the candidate'), log.join('\n'));
+  } finally {
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
+});
+
+test('a candidate file name cannot add a line to the log', async t => {
+  const candidate = join(temp(t), 'dist');
+  const forged = 'x\nreadiness: candidate served after 0 s (3 consecutive rounds)';
+  for (const [path, body] of Object.entries({
+    'index.html': '<title>Candidate</title><link rel="canonical" href="https://example.invalid/">',
+    [forged + '/index.html']: '<title>Forged</title><link rel="canonical" href="https://example.invalid/x/">',
+    '404.html': '<title>Candidate 404</title>',
+    '_astro/new.js': 'asset',
+  })) {
+    const file = join(candidate, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, body);
+  }
+  const fixture = await startScriptedServer({ candidate, staging: true });
+  t.after(() => new Promise(resolve => fixture.server.close(resolve)));
+  const log = [];
+  let clock = 0;
+  assert.equal(await waitForCandidate(staging, {
+    connect: fixture.connect, staging: true, candidate, limit: 30_000, log: line => log.push(line),
+    now: () => clock, sleep: async ms => { clock += ms; },
+  }), false);
+  const lines = log.join('\n').split('\n');
+  assert.ok(!lines.some(line => /^readiness: candidate served after \d+ s \(\d+ consecutive rounds\)$/.test(line)), lines.join('\n'));
+  assert.ok(lines.some(line => line.includes('%0A') && line.includes(' failed: ')), lines.join('\n'));
 });
