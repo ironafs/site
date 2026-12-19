@@ -222,7 +222,7 @@ async function deploy(args) {
     '- Readiness: ' + waited,
     '- Policy mode: ' + policy,
   ].join('\n'));
-  if (!finished) throw new DeployError('check-live did not finish within ' + checkSeconds + ' s');
+  if (!finished) throw new DeployError('check-live did not finish (wall-clock limit ' + checkSeconds + ' s)');
   if (check.code === 3) {
     console.log('::warning::Staging policy requests were rate limited.');
     summary('Warning: staging policy requests were rate limited.');

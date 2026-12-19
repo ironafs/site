@@ -507,7 +507,7 @@ test('a check-live that did not finish writes the summary and exits 1', async t 
   assert.equal(result.code, 1);
   assert.ok(result.summary.split('\n').includes('- check-live exit: none (did not finish)'), result.summary);
   assert.ok(result.summary.split('\n').includes('- SHA: ' + checkedSha));
-  assert.match(result.stderr, /^check-live did not finish within 600 s$/m);
+  assert.match(result.stderr, /^check-live did not finish \(wall-clock limit 600 s\)$/m);
 });
 
 test('dry run lays out and bundles the local build without credentials', async t => {
