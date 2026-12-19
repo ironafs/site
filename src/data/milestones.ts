@@ -114,10 +114,31 @@ export function statusPill(current: Milestone | null): string {
   return `${current.open ? pill.nowPrefix : pill.closedPrefix}${current.title}`;
 }
 
-async function fetchRaw(fetchImpl: typeof fetch): Promise<unknown> {
+/** A read failure whose message is ours: a status or a setting, never text from the response. */
+class ReadFailure extends Error {}
+
+/**
+ * The API URL; for tests, MILESTONES_API_URL may name plain http on 127.0.0.1 (no credentials), the same rule as
+ * tools/milestones.mjs, which keeps its own copy (it runs before npm ci and imports only node: modules). Empty is unset.
+ */
+function apiUrl(value: string | undefined): string {
+  if (!value) return API;
+  const refused = 'milestones: MILESTONES_API_URL must be the GitHub API URL or plain http on 127.0.0.1';
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(refused);
+  }
+  if (url.href === API) return API;
+  if (url.protocol === 'http:' && url.hostname === '127.0.0.1' && !url.username && !url.password) return url.href;
+  throw new Error(refused);
+}
+
+async function fetchRaw(fetchImpl: typeof fetch, url: string): Promise<unknown> {
   // Test hook: a path is read as if it were the API response; "unreachable" behaves as if fetch threw.
   const fixture = process.env.MILESTONES_FIXTURE;
-  if (fixture === 'unreachable') throw new Error('MILESTONES_FIXTURE=unreachable');
+  if (fixture === 'unreachable') throw new ReadFailure('MILESTONES_FIXTURE=unreachable');
   const timeoutMs = Number(process.env.MILESTONES_TIMEOUT_MS) || 8000;
   const signal = AbortSignal.timeout(timeoutMs);
   // Test hook: a fetch that never resolves on its own; only the timeout ends it.
@@ -136,32 +157,75 @@ async function fetchRaw(fetchImpl: typeof fetch): Promise<unknown> {
   }
   const headers: Record<string, string> = { Accept: 'application/vnd.github+json' };
   if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  const response = await fetchImpl(API, { headers, signal });
-  if (!response.ok) throw new Error(`GitHub API answered ${response.status}`);
+  const response = await fetchImpl(url, { headers, signal });
+  if (!response.ok) throw new ReadFailure(`GitHub API answered ${response.status}`);
   return response.json();
 }
 
+/** MILESTONES_FILE, written by `tools/milestones.mjs --out`: { fetchedAt: 'YYYY-MM-DD', milestones: [...] }. */
+function readFile(path: string): { raw: unknown; asOf: string } {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    throw new ReadFailure(`MILESTONES_FILE cannot be read (${(error as NodeJS.ErrnoException).code ?? (error as Error).name})`);
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new ReadFailure('MILESTONES_FILE is not JSON');
+  }
+  const { fetchedAt, milestones } = (data ?? {}) as { fetchedAt?: unknown; milestones?: unknown };
+  if (typeof fetchedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(fetchedAt)) {
+    throw new ReadFailure('MILESTONES_FILE has no fetchedAt of the form YYYY-MM-DD');
+  }
+  return { raw: milestones, asOf: fetchedAt };
+}
+
+/** MILESTONES_REQUIRE_LIVE: exactly '1', or empty or unset; anything else is a setting error. */
+function requireLive(): boolean {
+  const value = process.env.MILESTONES_REQUIRE_LIVE;
+  if (!value) return false;
+  if (value === '1') return true;
+  throw new Error('milestones: MILESTONES_REQUIRE_LIVE must be 1 or empty');
+}
+
 /**
- * Milestones from GitHub at build time. A failed fetch (network, HTTP status, bad JSON) falls back to the
- * committed snapshot with a warning; data that arrives but does not validate fails the build.
+ * Milestones at build time, from the first source set: MILESTONES_FIXTURE (tests), then MILESTONES_FILE (CI's push
+ * build), then GitHub's API. A failed read (network, HTTP status, bad JSON, a bad file) falls back to the committed
+ * snapshot with a warning; with MILESTONES_REQUIRE_LIVE=1 it fails the build instead, and with no fixture and no
+ * file that mode fails without a request. Data that arrives but does not validate always fails the build.
+ * An explicit `fetchImpl` is the source itself: MILESTONES_FILE and MILESTONES_REQUIRE_LIVE are ignored, and a failed
+ * read falls back as above.
  */
 type Loaded = { items: Milestone[]; asOf: string; fromSnapshot: boolean };
 let shared: Promise<Loaded> | undefined;
 
 /** Memoised per build (one API call, one warning) when called with the default fetch. */
 export function loadMilestones(fetchImpl?: typeof fetch): Promise<Loaded> {
-  if (fetchImpl) return load(fetchImpl);
-  return (shared ??= load(fetch));
+  if (fetchImpl) return load(fetchImpl, false);
+  return (shared ??= load(fetch, true));
 }
 
-async function load(fetchImpl: typeof fetch): Promise<Loaded> {
-  const asOf = new Date().toISOString().slice(0, 10);
-  let raw: unknown;
+async function load(fetchImpl: typeof fetch, buildSettings: boolean): Promise<Loaded> {
+  const live = buildSettings && requireLive();
+  const fixture = process.env.MILESTONES_FIXTURE;
+  const file = fixture || !buildSettings ? '' : process.env.MILESTONES_FILE;
+  if (live && !fixture && !file) throw new Error('milestones: MILESTONES_REQUIRE_LIVE needs MILESTONES_FILE');
+  const url = fixture || file ? API : apiUrl(process.env.MILESTONES_API_URL);
+  const source = file ? 'reading MILESTONES_FILE' : 'GitHub fetch';
+  let read: { raw: unknown; asOf: string };
   try {
-    raw = await fetchRaw(fetchImpl);
+    read = file ? readFile(file) : { raw: await fetchRaw(fetchImpl, url), asOf: new Date().toISOString().slice(0, 10) };
   } catch (error) {
-    console.warn(`milestones: GitHub fetch failed (${(error as Error).message}); using the committed snapshot`);
+    if (live) {
+      // A status or an error class only: a parser's message can quote the body.
+      const cause = error instanceof ReadFailure ? error.message : (error as Error).name;
+      throw new Error(`milestones: the build requires live milestones (MILESTONES_REQUIRE_LIVE=1); ${source} failed (${cause})`);
+    }
+    console.warn(`milestones: ${source} failed (${(error as Error).message}); using the committed snapshot`);
     return { items: parseMilestones(snapshot.milestones), asOf: snapshot.fetchedAt, fromSnapshot: true };
   }
-  return { items: parseMilestones(raw), asOf, fromSnapshot: false };
+  return { items: parseMilestones(read.raw), asOf: read.asOf, fromSnapshot: false };
 }

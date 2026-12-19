@@ -47,7 +47,10 @@ test('a second Astro and Cloudflare build drops a deleted public asset and leave
   const asset = join(dir, 'public/old.txt');
   writeFileSync(asset, 'Old asset');
   const build = () => {
+    // The fixture's page never loads the milestones, but a later one must not inherit CI's push-build settings.
     const env = { ...process.env, ASTRO_TELEMETRY_DISABLED: '1' };
+    delete env.MILESTONES_FILE;
+    delete env.MILESTONES_REQUIRE_LIVE;
     execFileSync(join(root, 'node_modules/.bin/astro'), ['build'], { cwd: dir, env });
     const ordinary = join(dir, 'dist');
     const before = hashes(ordinary);

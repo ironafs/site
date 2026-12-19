@@ -27,9 +27,23 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      # The job's read-only token reaches this step only: it runs before npm ci, so no dependency code exists yet.
+      - name: Fetch the milestones (push to main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        timeout-minutes: 2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node tools/milestones.mjs --out "$RUNNER_TEMP/milestones.json"
       - run: npm ci
       - run: npx playwright install --with-deps chromium
+      # On a push to main the build reads the fetched file and fails rather than fall back to the snapshot. Elsewhere
+      # both are '', which the build treats as unset. MILESTONES_FIXTURE comes before MILESTONES_FILE, so it is cleared:
+      # a value inherited from the runner would replace the fetched file.
       - run: npm test
+        env:
+          MILESTONES_FIXTURE: ''
+          MILESTONES_FILE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}/milestones.json', runner.temp) || '' }}
+          MILESTONES_REQUIRE_LIVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '' }}
       - name: Hero bundle size (fails above 300 KB gzip)
         run: node tools/bundle-size.mjs
       - name: Install pinned Wrangler
