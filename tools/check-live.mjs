@@ -5,6 +5,7 @@ import { connect as tcpConnect, isIP } from 'node:net';
 import { extname, join, relative } from 'node:path';
 import { connect as tlsConnect } from 'node:tls';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import contract from '../tests/fixtures/hosting-contract.json' with { type: 'json' };
 
@@ -142,6 +143,87 @@ export function headerValues(raw, name) {
   return values;
 }
 
+const labelFor = ({ id, path }, method, { spoof, shape } = {}) =>
+  [id, method, path, spoof && 'spoof ' + Object.entries(spoof)[0].join(': '), shape && 'browser ' + shape]
+    .filter(Boolean).join(' ');
+const lineFor = (label, [kind, text]) => label + ' ' + (kind ? kind + ': ' : '') + text;
+
+// One request and its assertions. Returns notes in order: failures, skips and observations, never a response value.
+async function assess(probe, method, { target, staging = false, local = false, expectCountry, spoof, shape } = {}) {
+  const { path } = probe;
+  const notes = [];
+  const result = { notes, limited: false };
+  const fail = detail => notes.push(['failed', detail]);
+  const skip = detail => notes.push(['skip', detail]);
+  let response;
+  // A browser-shaped GET sees what a visitor's browser gets, including any change the edge makes to HTML.
+  const extra = shape ? { Accept: browser.accept, 'User-Agent': browser.userAgent, 'Accept-Encoding': shape } : spoof;
+  try { response = await readReply(target, path, method, extra); } catch { fail('could not read the response'); return result; }
+  const { status, rawHeaders, body } = response;
+  const values = name => headerValues(rawHeaders, name);
+  const header = (name, expected) => {
+    const actual = values(name);
+    if (actual.length !== (expected === undefined ? 0 : 1) || actual[0] !== expected) {
+      fail(name + (expected === undefined ? ' must be absent' : ' must occur once with the contract value') +
+        ' (observed ' + actual.length + ' fields)');
+    }
+  };
+  const rateLimited = path === policy.path && status === classes.C13.status;
+  header('Location', probe.location);
+  header('Set-Cookie');
+  const robots = classes.C14.header;
+  if (rateLimited || !staging) header(robots);
+  else if (local) skip(robots + ' staging requirement');
+  else header(robots, classes.C14.value);
+  if (method === 'HEAD' && body.length) fail('expected an empty body');
+
+  if (rateLimited) {
+    result.limited = true;
+    notes.push(['', 'C13: rate limiting (unknown cause)']);
+    if (method === 'GET') skip('policy body and spoof comparison for this rate-limited response');
+    return result;
+  }
+  if (status !== probe.status) fail('status expected ' + probe.status + ', received ' + status);
+  if (local && probe.zone) {
+    const cached = values('Cache-Control');
+    skip('Cache-Control value and required presence; observed ' + cached.length + ' fields');
+    if (cached.length > 1) fail('Cache-Control appeared more than once');
+    for (const [name, value] of Object.entries(security)) {
+      const observed = values(name);
+      skip(name + ' required presence; observed ' + observed.length + ' fields');
+      if (observed.length) header(name, value);
+    }
+  } else {
+    header('Cache-Control', cache[probe.cache]);
+    for (const [name, value] of Object.entries(security)) header(name, value);
+  }
+  if (probe.type) header('Content-Type', probe.type);
+  if (probe.allow) header('Allow', probe.allow);
+  if (method === 'HEAD') return result;
+  let content = body;
+  if (shape === 'gzip') {
+    const encoding = values('Content-Encoding');
+    const token = encoding.length === 0 ? 'none' : encoding.length === 1 && encoding[0] === 'gzip' ? 'gzip' : 'other';
+    notes.push(['', 'content-encoding: ' + token]);
+    if (token === 'other') { fail('Content-Encoding must be absent or gzip'); return result; }
+    if (token === 'gzip') {
+      // Output past the artifact's length cannot match it, so decoding stops there.
+      try { content = gunzipSync(body, { maxOutputLength: probe.artifact.length + 1 }); }
+      catch { fail('could not decode the gzip body within the artifact\'s length'); return result; }
+    }
+  } else if (shape) header('Content-Encoding');
+  if (probe.body === 'empty' && content.length) fail('expected an empty body');
+  if (probe.markers && !probe.markers.every(marker => content.includes(marker))) fail('body does not identify the candidate page');
+  if (shape && !content.equals(probe.artifact)) fail('body differs from the artifact\'s file');
+  if (probe.body === 'policy') {
+    const mode = Object.values(policy.bodies).find(candidate => body.equals(Buffer.from(candidate)));
+    if (!mode) fail('unexpected policy body');
+    else if (expectCountry && mode !== policy.bodies[expectCountry]) fail('unexpected policy body for --expect-country ' + expectCountry);
+    if (status === probe.status && mode) result.mode = mode;
+  }
+  return result;
+}
+
 export async function checkLive(base, { connect, staging = false, local = false, expectCountry, candidate = dist, log = console.log } = {}) {
   const target = endpoint(base, connect);
   if (expectCountry !== undefined && !Object.hasOwn(policy.bodies, expectCountry)) throw new Error('Expected country must be US or non-US');
@@ -149,80 +231,18 @@ export async function checkLive(base, { connect, staging = false, local = false,
   let limited = 0;
   let reference;
 
-  // A browser-shaped GET sees what a visitor's browser gets, including any change the edge makes to HTML.
-  async function check(probe, method, { spoof, shape } = {}) {
-    const { id, path } = probe;
-    const label = [id, method, path, spoof && 'spoof ' + Object.entries(spoof)[0].join(': '), shape && 'browser ' + shape]
-      .filter(Boolean).join(' ');
+  async function check(probe, method, request = {}) {
+    const label = labelFor(probe, method, request);
     const fail = detail => { failures++; log(label + ' failed: ' + detail); };
-    const skip = detail => log(label + ' skip: ' + detail);
-    let response;
-    const extra = shape ? { Accept: browser.accept, 'User-Agent': browser.userAgent, 'Accept-Encoding': shape } : spoof;
-    try { response = await readReply(target, path, method, extra); } catch { fail('could not read the response'); return; }
-    const { status, rawHeaders, body } = response;
-    const values = name => headerValues(rawHeaders, name);
-    const header = (name, expected) => {
-      const actual = values(name);
-      if (actual.length !== (expected === undefined ? 0 : 1) || actual[0] !== expected) {
-        fail(name + (expected === undefined ? ' must be absent' : ' must occur once with the contract value') +
-          ' (observed ' + actual.length + ' fields)');
-      }
-    };
-    const rateLimited = path === policy.path && status === classes.C13.status;
-    header('Location', probe.location);
-    header('Set-Cookie');
-    const robots = classes.C14.header;
-    if (rateLimited || !staging) header(robots);
-    else if (local) skip(robots + ' staging requirement');
-    else header(robots, classes.C14.value);
-    if (method === 'HEAD' && body.length) fail('expected an empty body');
-
-    if (rateLimited) {
-      limited++;
-      log(label + ' C13: rate limiting (unknown cause)');
-      if (method === 'GET') skip('policy body and spoof comparison for this rate-limited response');
-      return;
+    const result = await assess(probe, method, { target, staging, local, expectCountry, ...request });
+    for (const note of result.notes) {
+      if (note[0] === 'failed') failures++;
+      log(lineFor(label, note));
     }
-    if (status !== probe.status) fail('status expected ' + probe.status + ', received ' + status);
-    if (local && probe.zone) {
-      const cached = values('Cache-Control');
-      skip('Cache-Control value and required presence; observed ' + cached.length + ' fields');
-      if (cached.length > 1) fail('Cache-Control appeared more than once');
-      for (const [name, value] of Object.entries(security)) {
-        const observed = values(name);
-        skip(name + ' required presence; observed ' + observed.length + ' fields');
-        if (observed.length) header(name, value);
-      }
-    } else {
-      header('Cache-Control', cache[probe.cache]);
-      for (const [name, value] of Object.entries(security)) header(name, value);
-    }
-    if (probe.type) header('Content-Type', probe.type);
-    if (probe.allow) header('Allow', probe.allow);
-    if (method === 'HEAD') return;
-    let content = body;
-    if (shape === 'gzip') {
-      const encoding = values('Content-Encoding');
-      const token = encoding.length === 0 ? 'none' : encoding.length === 1 && encoding[0] === 'gzip' ? 'gzip' : 'other';
-      log(label + ' content-encoding: ' + token);
-      if (token === 'other') { fail('Content-Encoding must be absent or gzip'); return; }
-      if (token === 'gzip') {
-        // Output past the artifact's length cannot match it, so decoding stops there.
-        try { content = gunzipSync(body, { maxOutputLength: probe.artifact.length + 1 }); }
-        catch { fail('could not decode the gzip body within the artifact\'s length'); return; }
-      }
-    } else if (shape) header('Content-Encoding');
-    if (probe.body === 'empty' && content.length) fail('expected an empty body');
-    if (probe.markers && !probe.markers.every(marker => content.includes(marker))) fail('body does not identify the candidate page');
-    if (shape && !content.equals(probe.artifact)) fail('body differs from the artifact\'s file');
-    if (probe.body === 'policy') {
-      const mode = Object.values(policy.bodies).find(candidate => body.equals(Buffer.from(candidate)));
-      if (!mode) fail('unexpected policy body');
-      else if (expectCountry && mode !== policy.bodies[expectCountry]) fail('unexpected policy body for --expect-country ' + expectCountry);
-      if (status === probe.status && mode) {
-        if (reference && mode !== reference) fail('policy body differs from another successful policy probe');
-        reference ??= mode;
-      }
+    if (result.limited) limited++;
+    if (result.mode) {
+      if (reference && result.mode !== reference) fail('policy body differs from another successful policy probe');
+      reference ??= result.mode;
     }
   }
 
@@ -240,15 +260,61 @@ export async function checkLive(base, { connect, staging = false, local = false,
   return limited ? 3 : 0;
 }
 
-function cli(args) {
+// Waits until every non-policy GET, and every identity browser GET, passes its contract assertions
+// in `rounds` consecutive rounds. Sends no HEAD, spoof, gzip or policy request.
+export async function waitForCandidate(base, {
+  connect, staging = false, local = false, candidate = dist, limit, interval = 5_000, rounds = 3,
+  log = console.log, now = Date.now, sleep = delay,
+} = {}) {
+  const target = endpoint(base, connect);
+  const requests = candidateProbes(candidate).filter(probe => !['C11', 'C12'].includes(probe.id))
+    .flatMap(probe => [[probe, {}], ...probe.browser ? [[probe, { shape: 'identity' }]] : []]);
+  const start = now();
+  const seconds = () => Math.round((now() - start) / 1000);
+  let round = 0;
+  let passed = 0;
+  let failed = [];
+  while (now() - start < limit) {
+    round++;
+    failed = [];
+    let pass = 0;
+    for (const [probe, request] of requests) {
+      const { notes } = await assess(probe, 'GET', { target, staging, local, ...request });
+      const failures = notes.filter(([kind]) => kind === 'failed');
+      if (!failures.length) pass++;
+      for (const note of failures) failed.push(lineFor(labelFor(probe, 'GET', request), note));
+    }
+    log('readiness round ' + round + ': ' + pass + ' of ' + requests.length + ' requests pass');
+    passed = failed.length ? 0 : passed + 1;
+    if (passed === rounds) {
+      log('readiness: candidate served after ' + seconds() + ' s (' + rounds + ' consecutive rounds)');
+      return true;
+    }
+    await sleep(interval);
+  }
+  log('readiness: timed out after ' + seconds() + ' s waiting for the candidate');
+  for (const line of failed) log(line);
+  return false;
+}
+
+const usage = 'Usage: check-live.mjs <base-url> [--connect HOST:PORT] [--staging] [--local] ' +
+  '[--expect-country US|non-US] [--candidate DIR] [--wait SECONDS]';
+
+async function cli(args) {
   const [base, ...flags] = args;
-  if (!base) throw new Error('Usage: check-live.mjs <base-url> [--connect HOST:PORT] [--staging] [--local] [--expect-country US|non-US] [--candidate DIR]');
+  if (!base) throw new Error(usage);
   const options = {};
+  let wait;
   while (flags.length) {
     const flag = flags.shift();
     if (flag === '--local') options.local = true;
     else if (flag === '--staging') options.staging = true;
-    else if (['--connect', '--expect-country', '--candidate'].includes(flag)) {
+    else if (flag === '--wait') {
+      const value = flags.shift();
+      // A whole number of seconds, long enough for three rounds.
+      if (wait !== undefined || !/^\d+$/.test(value ?? '') || Number(value) < 30 || Number(value) > 600) throw new Error(usage);
+      wait = Number(value);
+    } else if (['--connect', '--expect-country', '--candidate'].includes(flag)) {
       const value = flags.shift();
       if (!value || value.startsWith('--')) throw new Error(flag + ' needs a value');
       if (flag === '--connect') options.connect = value;
@@ -256,6 +322,7 @@ function cli(args) {
       else options.candidate = value;
     } else throw new Error('Unknown option ' + flag);
   }
+  if (wait !== undefined && !await waitForCandidate(base, { ...options, limit: wait * 1000 })) return 4;
   return checkLive(base, options);
 }
 

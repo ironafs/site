@@ -13,6 +13,20 @@ const workerInputs = ['worker/index.mjs', 'src/hosting/headers.mjs', 'src/hostin
 const wrangler = 'tools/deploy/node_modules/wrangler/bin/wrangler.js';
 const staging = 'https://staging.ironafs.org';
 const pathEnv = () => ({ PATH: process.env.PATH ?? '' });
+const waitSeconds = 300;
+const served = /^readiness: candidate served after (\d+) s \(\d+ consecutive rounds\)$/;
+const timedOut = /^readiness: timed out after (\d+) s waiting for the candidate$/;
+// check-live's own line forms. Anything else, such as a workflow command or a control character, is not printed.
+const checkLines = [
+  /^C\d{1,2} (GET|HEAD|POST|PUT) \/[!-~]*( [ -~]*)?$/,
+  /^readiness round \d+: \d+ of \d+ requests pass$/,
+  served,
+  timedOut,
+  /^Hosting contract passed$/,
+  /^policy mode: (opt-in|opt-out|none succeeded)$/,
+];
+const lineLength = 300;
+const lineCount = 1_200;
 
 class DeployError extends Error {}
 
@@ -183,17 +197,34 @@ async function deploy(args) {
   }
 
   const check = await child(process.execPath, [join(trusted, 'tools/check-live.mjs'),
-    staging, '--staging', '--candidate', assets], candidate);
+    staging, '--staging', '--candidate', assets, '--wait', String(waitSeconds)], candidate);
+  const lines = check.stdout ? check.stdout.replace(/\n$/, '').split('\n') : [];
+  let shown = 0;
+  for (const line of lines) {
+    if (shown < lineCount && line.length <= lineLength && checkLines.some(form => form.test(line))) {
+      console.log(line);
+      shown++;
+    }
+  }
+  console.log('check-live: ' + (lines.length - shown) + ' lines withheld');
+  if (check.code !== 0) console.log('check-live exited with code ' + check.code + '; its stderr is not shown');
+  const readiness = lines.findLast(line => served.test(line) || timedOut.test(line));
+  const waited = readiness === undefined ? 'unavailable' : served.test(readiness)
+    ? 'served after ' + served.exec(readiness)[1] + ' s' : 'timed out after ' + timedOut.exec(readiness)[1] + ' s';
   const last = check.stdout.trimEnd().split('\n').at(-1);
   const policy = /^policy mode: (opt-in|opt-out|none succeeded)$/.exec(last)?.[1] ?? 'unavailable';
   summary([
     ...summaryLines,
     '- check-live exit: ' + check.code,
+    '- Readiness: ' + waited,
     '- Policy mode: ' + policy,
   ].join('\n'));
   if (check.code === 3) {
     console.log('::warning::Staging policy requests were rate limited.');
     summary('Warning: staging policy requests were rate limited.');
+  } else if (check.code === 4) {
+    throw new DeployError('Timed out after ' + waitSeconds + ' s waiting for staging to pass the readiness checks; ' +
+      'the last round\'s failures are in the log above');
   } else if (check.code !== 0) throw new DeployError('Staging hosting check failed');
   return 0;
 }

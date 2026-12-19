@@ -209,15 +209,44 @@ the version to roll back from.
 8. **Activate.** `wrangler versions deploy <version>@100% --yes --config
    <candidate>/wrangler.json --message <sha>`.
 9. **Check staging,** on every deploy: `check-live
-   https://staging.ironafs.org --staging --candidate <candidate>/assets`.
+   https://staging.ironafs.org --staging --candidate <candidate>/assets
+   --wait 300`. Cloudflare's locations do not all serve a new version at
+   once, so `check-live` first waits, for up to 300 seconds, until staging
+   serves the candidate. Each round sends the plain `GET` of every
+   non-policy probe and the identity browser-shaped `GET`s, judged by the
+   contract check's own assertions. Three passing rounds in a row, five
+   seconds apart, mean it is ready, and the contract check runs once.
    Exit 1 is a failure. Exit 3 (rate limiting only) is a warning in the
-   job, though never a pass in the checks below. There is no
+   job, though never a pass in the checks below. Exit 4 means the wait
+   timed out: the job fails, and the log shows the last round's failing
+   lines. There is no
    `--expect-country`, since the runner's location is not known: the
    check relies on the policy probes agreeing and on the spoof probes.
+   - **After exit 4,** run the same `check-live` by hand a few minutes
+     later. If it passes, a location was still serving the previous
+     version. If it fails with the same lines, the version is defective:
+     roll back in the dashboard to the previous version. The summary
+     names the version to roll back from.
+   - **The known limit.** The wait sends no `HEAD`, spoofed, gzip or
+     policy request. A version that differs from the previous one only
+     there passes the wait at once, and a location still serving the
+     previous version can then fail the contract check. The log shows the
+     failing lines; run `check-live` by hand a few minutes later.
 10. **Summary:** the SHA, the CI run and attempt, both artifact ids, the
     `wrangler` version (from `trusted/tools/deploy/package.json`), the
-    Worker version id, `check-live`'s exit status, and the policy mode it
-    reported, or `unavailable` when it printed none.
+    Worker version id, `check-live`'s exit status, the readiness result
+    (`served after <s> s`, `timed out after <s> s`, or `unavailable`), and
+    the policy mode it reported, or `unavailable` when it printed none.
+
+    The job log also carries `check-live`'s output, passing or not, through
+    an allowlist of its own line forms: probe lines, readiness lines,
+    `Hosting contract passed` and the policy mode. A line is withheld if it
+    matches none of them, if its path holds a non-ASCII or non-printable
+    character, if it is over 300 characters, or if it comes after 1,200
+    printed lines. One closing line counts the withheld lines. All of
+    `check-live`'s stderr is withheld too; it only reports an error before
+    any request, which depends only on the arguments and the kept artifact,
+    so it can be reproduced by hand. On a non-zero exit the log says so.
 
 Every path passed to a child is absolute, and `wrangler` is called by its
 path under `trusted/tools/deploy/node_modules`.
@@ -403,8 +432,12 @@ The failure each guards against is reproduced in a test first.
   upload and step 7 stops before the next `wrangler` call, with no
   activation; the activation call carries `--yes`; each existing
   configuration check still refuses its mutated value; `check-live` runs
-  on every deploy; a failed
-  `check-live` still writes the summary before exit 1; exit 3 warns;
+  on every deploy, with `--wait 300`; a failed
+  `check-live` still writes the summary before exit 1, and its failure
+  lines reach the job log; the log allowlist refuses a workflow command, a
+  control character, a line over 300 characters, a readiness line without
+  digits and lines past 1,200, and counts them exactly; exit 4 writes the
+  readiness timeout to the summary and fails the run; exit 3 warns;
   `--dry-run` needs no credential; neither the token nor the account id
   appears in any output.
 - **The workflow file** (parsed): only `workflow_dispatch`; `permissions:

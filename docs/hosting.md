@@ -265,7 +265,7 @@ false`.
 ## `check-live`
 
 `tools/check-live.mjs <base-url> [--connect HOST:PORT] [--staging]
-[--local] [--expect-country US|non-US]`
+[--local] [--expect-country US|non-US] [--candidate DIR] [--wait SECONDS]`
 
 - **`--connect`** sends every request to that address while keeping the
   base URL's `Host`. This lets tests use the exact `staging.ironafs.org`
@@ -306,6 +306,15 @@ false`.
   `CF-IPCountry` headers, `US` and `DE`, and a non-US `X-Forwarded-For`,
   and requires the same answer as without them.
 - **`--staging`** requires C14. Without it, `X-Robots-Tag` must be absent.
+- **`--wait SECONDS`** (a whole number from 30 to 600) first waits until
+  the server serves the candidate. Each round sends the plain `GET` of
+  every probe but C11 and C12, and the identity browser-shaped `GET`s, and
+  judges them by the same assertions as the contract check. A request that
+  cannot be read fails its round. Three passing rounds in a row, five
+  seconds apart, mean ready; a failing round starts the count again. It
+  logs each round's count, then the time it took, or on timeout the last
+  round's failing lines. It sends no `HEAD`, spoofed, gzip or policy
+  request. The deploy job uses `--wait 300`.
 - **`--local`** skips only what depends on zone rules:
   - on C2, C3, C6 and C7: the `Cache-Control` value, and "exactly once"
     for the security headers, which may be absent or present once, with
@@ -316,7 +325,9 @@ false`.
 - **Exit codes:**
   - **0:** pass;
   - **1:** any contract failure, even if C13 also occurred;
-  - **3:** only C13 failed and everything else passed.
+  - **3:** only C13 failed and everything else passed;
+  - **4:** the `--wait` limit passed before the candidate was served. No
+    contract check ran.
 
 **Tests, in `npm test`:**
 - **Self-tests** against `tests/fixtures/scripted-server.mjs`, which can
@@ -328,6 +339,15 @@ false`.
   beacon), one changed byte with its markers intact, and the gzip probe
   with a correct gzip body, a gzip body of a changed page, another
   encoding, and an encoded reply to an identity probe.
+
+  Readiness, with an injected clock: a page that is stale for a few
+  rounds and then fresh, which also fails the contract check alone; a page
+  never fresh, which times out with the last round's failing lines and
+  only readiness `GET`s; an edge that flips back to the previous page once;
+  a previous `Cache-Control` value; a refused request; stale bodies and
+  headers carrying a marker that never reaches the log; and, through the
+  command line with real timers, `--wait 30` passing and timing out, and
+  each invalid `--wait` value refused.
 
   `check-live` must pass the correct set and fail each broken one with
   the right exit code. The broken cases are generated from the contract
