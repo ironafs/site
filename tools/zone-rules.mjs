@@ -17,6 +17,7 @@ const idPattern = /^[0-9a-f]{32}$/;
 const safeId = rule => typeof rule.id === 'string' && idPattern.test(rule.id) ? rule.id : '<unprintable>';
 const descriptionPrefix = 'IronAFS staging ';
 const apiOrigin = 'https://api.cloudflare.com';
+const absent = Symbol('absent entry point');
 
 function predicates({ path, statuses, except }) {
   const conditions = [];
@@ -79,7 +80,7 @@ function cloudflare(zone, token, base) {
     }
     const codes = Array.isArray(body?.errors) ? body.errors.map(error => error?.code).filter(Number.isSafeInteger) : [];
     if (method === 'GET' && response.status === 404 && body?.success === false &&
-      body.errors?.length === 1 && codes.length === 1 && codes[0] === 10003) return null;
+      body.errors?.length === 1 && codes.length === 1 && codes[0] === 10003) return absent;
     if (!response.ok || body?.success !== true) {
       throw new RulesError(phase + ' API call failed (HTTP ' + response.status +
         (codes.length ? ', code ' + codes.join(', ') : '') + ')');
@@ -211,11 +212,13 @@ function planPhase(phase, state, desired, log) {
 
 async function readPhase(api, phase) {
   const result = await api(phase, '/phases/' + phase + '/entrypoint');
-  if (result === null) return { rules: [] };
+  if (result === absent) return { rules: [] };
   // An entry point whose rules have all been deleted is returned without a `rules` field.
-  const rules = result && !Object.hasOwn(result, 'rules') ? [] : result?.rules;
-  if (!result || !idPattern.test(result.id ?? '') || !Array.isArray(rules) ||
-    rules.some(rule => !rule || typeof rule !== 'object')) throw new RulesError(phase + ' invalid entry point');
+  const rules = isRecord(result) && !Object.hasOwn(result, 'rules') ? [] : result?.rules;
+  if (!isRecord(result) || typeof result.id !== 'string' || !idPattern.test(result.id) ||
+    result.phase !== phase || result.kind !== 'zone' || !Array.isArray(rules) || !rules.every(isRecord)) {
+    throw new RulesError(phase + ' invalid entry point');
+  }
   return { ...result, rules };
 }
 
