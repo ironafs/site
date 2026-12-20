@@ -25,6 +25,10 @@ function candidateProbes(dist) {
   const probes = [];
   const add = (id, path, extra = {}) => probes.push({ id, path, ...classes[id], ...extra });
   const artifact = file => readFileSync(join(dist, file));
+  const addFile = (id, file) => {
+    if (!files.includes(file)) throw new Error('Candidate is missing /' + printable(file));
+    add(id, '/' + file, { file, artifact: artifact(file) });
+  };
   const markers = file => {
     const html = readFileSync(join(dist, file), 'utf8');
     const title = html.match(/<title>[^<]+<\/title>/)?.[0];
@@ -43,15 +47,15 @@ function candidateProbes(dist) {
   const notFound = markers('404.html');
   add('C3', '/404.html');
   add('C4', '/404', { markers: notFound, artifact: artifact('404.html') });
-  add('C5', '/' + hashed);
+  addFile('C5', hashed);
   add('C6', '/_astro/hosting-probe-missing.js', { markers: notFound });
   add('C7', '/hosting-probe-missing/', { markers: notFound, artifact: artifact('404.html') });
   for (const extension of weekExtensions) {
-    const file = files.find(file => !file.startsWith('_astro/') && file !== 'site.webmanifest' && extname(file) === '.' + extension);
-    if (file) add('C8', '/' + file);
+    const matching = files.filter(file => !file.startsWith('_astro/') && file !== 'site.webmanifest' && extname(file) === '.' + extension);
+    for (const file of matching) addFile('C8', file);
   }
-  add('C9', '/site.webmanifest');
-  add('C10', '/intro-gate.js');
+  addFile('C9', 'site.webmanifest');
+  addFile('C10', 'intro-gate.js');
   add('C11', policy.path);
   add('C12', policy.path);
   return probes;
@@ -78,12 +82,12 @@ function endpoint(base, connect) {
   return { address: options, host: url.host, secure };
 }
 
-function readReply(target, path, method, extra) {
+function readReply(target, path, method, extra, signal) {
   const headers = { Host: target.host, Connection: 'close', 'Accept-Encoding': 'identity', ...extra };
   if (method === 'HEAD') return readHead(target, path, headers);
   const request = target.secure ? httpsRequest : httpRequest;
   return new Promise((resolve, reject) => {
-    const req = request({ ...target.address, path, headers, method, agent: false }, response => {
+    const req = request({ ...target.address, path, headers, method, agent: false, signal }, response => {
       const chunks = [];
       response.on('data', chunk => chunks.push(chunk));
       response.once('error', reject);
@@ -152,7 +156,7 @@ const labelFor = ({ id, path }, method, { spoof, shape } = {}) =>
 const lineFor = (label, [kind, text]) => label + ' ' + (kind ? kind + ': ' : '') + text;
 
 // One request and its assertions. Returns notes in order: failures, skips and observations, never a response value.
-async function assess(probe, method, { target, staging = false, local = false, expectCountry, spoof, shape } = {}) {
+async function assess(probe, method, { target, staging = false, local = false, expectCountry, spoof, shape, signal } = {}) {
   const { path } = probe;
   const notes = [];
   const result = { notes, limited: false };
@@ -161,7 +165,13 @@ async function assess(probe, method, { target, staging = false, local = false, e
   let response;
   // A browser-shaped GET sees what a visitor's browser gets, including any change the edge makes to HTML.
   const extra = shape ? { Accept: browser.accept, 'User-Agent': browser.userAgent, 'Accept-Encoding': shape } : spoof;
-  try { response = await readReply(target, path, method, extra); } catch { fail('could not read the response'); return result; }
+  try {
+    response = await readReply(target, path, method, extra, signal);
+  } catch {
+    if (signal?.aborted) result.cancelled = true;
+    else fail('could not read the response');
+    return result;
+  }
   const { status, rawHeaders, body } = response;
   const values = name => headerValues(rawHeaders, name);
   const header = (name, expected) => {
@@ -203,6 +213,7 @@ async function assess(probe, method, { target, staging = false, local = false, e
   if (probe.type) header('Content-Type', probe.type);
   if (probe.allow) header('Allow', probe.allow);
   if (method === 'HEAD') return result;
+  const fileGet = method === 'GET' && probe.file !== undefined;
   let content = body;
   if (shape === 'gzip') {
     const encoding = values('Content-Encoding');
@@ -214,10 +225,10 @@ async function assess(probe, method, { target, staging = false, local = false, e
       try { content = gunzipSync(body, { maxOutputLength: probe.artifact.length + 1 }); }
       catch { fail('could not decode the gzip body within the artifact\'s length'); return result; }
     }
-  } else if (shape) header('Content-Encoding');
+  } else if (shape || fileGet) header('Content-Encoding');
   if (probe.body === 'empty' && content.length) fail('expected an empty body');
   if (probe.markers && !probe.markers.every(marker => content.includes(marker))) fail('body does not identify the candidate page');
-  if (shape && !content.equals(probe.artifact)) fail('body differs from the artifact\'s file');
+  if ((fileGet || shape) && !content.equals(probe.artifact)) fail('body differs from the artifact\'s file');
   if (probe.body === 'policy') {
     const mode = Object.values(policy.bodies).find(candidate => body.equals(Buffer.from(candidate)));
     if (!mode) fail('unexpected policy body');
@@ -273,35 +284,54 @@ export async function waitForCandidate(base, {
   connect, staging = false, local = false, candidate = dist, limit, interval = 5_000, rounds = 3,
   log = console.log, now = Date.now, sleep = delay,
 } = {}) {
+  if (!Number.isFinite(limit) || limit < 0) throw new Error('Readiness limit must be a finite non-negative number of milliseconds');
   const target = endpoint(base, connect);
   const requests = candidateProbes(candidate).filter(probe => !['C11', 'C12'].includes(probe.id))
     .flatMap(probe => [[probe, {}], ...probe.browser ? [[probe, { shape: 'identity' }]] : []]);
   const start = now();
+  const signal = now === Date.now ? AbortSignal.timeout(limit) : undefined;
+  const expired = () => now() - start >= limit || Boolean(signal?.aborted);
   const seconds = () => Math.round((now() - start) / 1000);
   let round = 0;
   let passed = 0;
-  let failed = [];
-  while (now() - start < limit) {
-    round++;
-    failed = [];
+  let lastCompletedFailures = [];
+  let interruptedFailures = [];
+  while (!expired()) {
+    const failed = [];
+    let started = false;
+    let finished = 0;
     let pass = 0;
     for (const [probe, request] of requests) {
-      const { notes } = await assess(probe, 'GET', { target, staging, local, ...request });
+      if (expired()) break;
+      if (!started) {
+        started = true;
+        round++;
+      }
+      const { notes, cancelled } = await assess(probe, 'GET', { target, staging, local, ...request, signal });
+      if (cancelled) break;
+      finished++;
       const failures = notes.filter(([kind]) => kind === 'failed');
       if (!failures.length) pass++;
       for (const note of failures) failed.push(lineFor(labelFor(probe, 'GET', request), note));
+      if (expired()) break;
     }
+    if (!started) break;
     log('readiness round ' + round + ': ' + pass + ' of ' + requests.length + ' requests pass');
+    if (finished !== requests.length) {
+      interruptedFailures = failed;
+      break;
+    }
+    lastCompletedFailures = failed;
+    if (expired()) break;
     passed = failed.length ? 0 : passed + 1;
     if (passed === rounds) {
       log('readiness: candidate served after ' + seconds() + ' s (' + rounds + ' consecutive rounds)');
       return true;
     }
-    if (now() - start >= limit) break;
-    await sleep(interval);
+    await sleep(Math.min(interval, Math.max(0, limit - (now() - start))));
   }
   log('readiness: timed out after ' + seconds() + ' s waiting for the candidate');
-  for (const line of failed) log(line);
+  for (const line of interruptedFailures.length ? interruptedFailures : lastCompletedFailures) log(line);
   return false;
 }
 

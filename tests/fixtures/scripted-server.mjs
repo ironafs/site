@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readFileSync, readdirSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
-import { allFiles, read } from '../build/lib.mjs';
+import { allFiles, dist, read } from '../build/lib.mjs';
 import contract from './hosting-contract.json' with { type: 'json' };
 
 export const spoofed = [
@@ -15,11 +15,12 @@ export const isSpoofed = (request, headers) => Object.entries(headers)
   .every(([name, value]) => request.headers[name.toLowerCase()] === value);
 
 function routes(candidate) {
-  const files = candidate ? readdirSync(candidate, { recursive: true, withFileTypes: true })
+  const files = (candidate ? readdirSync(candidate, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile())
-    .map(entry => relative(candidate, join(entry.parentPath, entry.name))).sort() : allFiles();
+    .map(entry => relative(candidate, join(entry.parentPath, entry.name))) : allFiles()).sort();
   const cases = [];
   const add = (id, path, extra = {}) => cases.push({ id, path, ...extra });
+  const addFile = (id, file) => add(id, '/' + file, { bytes: readFileSync(join(candidate ?? dist, file)) });
   for (const file of files.filter(file => /(^|\/)index\.html$/.test(file))) {
     const path = '/' + file.slice(0, -'index.html'.length);
     add('C1', path, { file });
@@ -27,15 +28,16 @@ function routes(candidate) {
   }
   add('C3', '/404.html');
   add('C4', '/404');
-  add('C5', '/' + files.find(file => file.startsWith('_astro/')));
+  addFile('C5', files.find(file => file.startsWith('_astro/')));
   add('C6', '/_astro/hosting-probe-missing.js');
   add('C7', '/hosting-probe-missing/');
   for (const extension of contract.weekExtensions) {
-    const file = files.find(file => !file.startsWith('_astro/') && file !== 'site.webmanifest' && extname(file) === '.' + extension);
-    if (file) add('C8', '/' + file);
+    for (const file of files.filter(file => !file.startsWith('_astro/') && file !== 'site.webmanifest' && extname(file) === '.' + extension)) {
+      addFile('C8', file);
+    }
   }
-  add('C9', '/site.webmanifest');
-  add('C10', '/intro-gate.js');
+  addFile('C9', 'site.webmanifest');
+  addFile('C10', 'intro-gate.js');
   add('C11', contract.policy.path);
   add('C12', contract.policy.path);
   return cases;
@@ -56,6 +58,7 @@ export function replyFor(probe, method, host, country, readPage = read) {
     if (values.body === '404') body = readPage('404.html');
     if (values.body === 'policy') body = contract.policy.bodies[country];
   }
+  if (method === 'GET' && probe.bytes) body = Buffer.from(probe.bytes);
   return { status: values.status, headers, body };
 }
 

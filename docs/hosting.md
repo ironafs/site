@@ -306,7 +306,10 @@ sets `persist-credentials: false`.
 [--local] [--expect-country US|non-US] [--candidate DIR] [--wait SECONDS]`
 
 - **`--candidate DIR`** selects the built site directory to probe and
-  compare against (default `dist/`).
+  compare against (default `dist/`). It must contain `index.html`,
+  `404.html`, at least one file under `_astro/`, `site.webmanifest`, and
+  `intro-gate.js`. A missing required file fails before any request,
+  including with `--wait`.
 - **`--connect HOST:PORT`** sends every request to that loopback address
   while keeping the base URL's `Host`. The base URL must be an origin
   without path, query, fragment or credentials.
@@ -321,8 +324,8 @@ sets `persist-credentials: false`.
   - **C3 and C4:** `/404.html` and `/404`;
   - **C5:** one hashed file under `/_astro/`;
   - **C6 and C7:** a missing `/_astro/` file and a missing page;
-  - **C8:** one unhashed file per week-cache extension present outside
-    `/_astro/` (excluding `/site.webmanifest`);
+  - **C8:** every candidate file with a week-cache extension outside
+    `/_astro/`, excluding the dedicated `/site.webmanifest` probe;
   - **C9:** `/site.webmanifest`;
   - **C10:** `/intro-gate.js`;
   - **C11:** `/privacy/analytics-policy`, with `GET`, `HEAD`, and three
@@ -343,15 +346,21 @@ sets `persist-credentials: false`.
   - `Server` is not asserted or recorded by `check-live`. Compression is
     an observation on the browser-shaped gzip probe of `/`, while
     browser-shaped identity probes must have no `Content-Encoding`.
-  - A `GET` page (C1) must include the candidate's `<title>` and canonical
-    link; C4, C6 and C7 must include the candidate `404.html`'s `<title>`.
+  - A page `GET` (C1) must include the candidate's `<title>` and canonical
+    link. C4, C6 and C7 must include the candidate `404.html`'s `<title>`.
+    Plain page `GET`s check these markers for body identity.
+  - Static-file `GET`s (C5, C8, C9 and C10) send
+    `Accept-Encoding: identity` and require zero `Content-Encoding` fields.
+    The body must match the corresponding candidate file byte for byte,
+    including binary files. Both readiness and the contract check apply
+    these assertions in full and local modes.
   - `HEAD` must have zero body bytes on the wire (checked on a raw TCP or
     TLS connection through close), and C12 must have an empty body.
   - Each browser-shaped identity `GET` must have no `Content-Encoding` and
     its body must equal the candidate file byte for byte (`x/index.html`
     for `/x/`, `404.html` for C4 and C7).
   - The browser-shaped gzip `GET` of `/` accepts no `Content-Encoding` or
-    exactly `gzip`, decodes `gzip` (bounded to the artifact's length),
+    exactly `gzip`, decodes `gzip` (bounded to the artifact's length plus one byte),
     compares the decoded body byte for byte, and logs only `gzip`, `none`
     or `other` (never the raw header value).
   - Diagnostic lines never echo response header or body values, and
@@ -386,12 +395,20 @@ sets `persist-credentials: false`.
   `--expect-country` before waiting) waits until the server serves the
   candidate before running the contract check. Each round sends the plain
   `GET` of every probe except C11 and C12, plus the browser-shaped identity
-  `GET`s, judged by the same contract assertions. A request that cannot be
-  read fails its round. Three passing rounds in a row, five seconds apart,
-  mean ready; a failing round resets the count. It logs each round's count
-  and then the whole seconds elapsed, or on timeout the last round's
-  failing lines. It sends no `HEAD`, spoofed, gzip or policy request. The
-  deploy job uses `--wait 300`; manual and local runs need no wait.
+  `GET`s, judged by the same contract assertions. A read error fails its
+  round. Readiness requires three consecutive complete passing rounds,
+  five seconds apart. A failing round resets the count. The deadline
+  applies within each round and cancels any outstanding request without
+  adding a probe failure. An interrupted round cannot count toward
+  readiness, and each sleep is capped at the remaining wait budget.
+  Each started round reports the number of passing requests out of the
+  full planned count. The timeout line reports whole seconds elapsed,
+  followed by all genuine failures from the interrupted round if it has
+  any. Otherwise it reports the immediately preceding completed round's
+  failures, if any. Between rounds it uses the last completed round.
+  A passing completed round replaces any earlier failures.
+  Readiness sends no `HEAD`, spoofed, gzip or policy request. The deploy
+  job uses `--wait 300`. Manual and local runs need no wait.
 - **Exit codes:**
   - **0:** pass;
   - **1:** any contract failure (even if C13 also occurred), or invalid
@@ -460,7 +477,15 @@ and `npm run test:e2e`.
   C12: status, `Set-Cookie`, missing/wrong/duplicate headers, unexpected
   `Location`, wrong bodies and wire-level illegal `HEAD` bodies;
 - every candidate C1 page and C2 redirect probed, and swapping two C1 pages
-  fails;
+  fails. A byte change confined to plain C1, C4, C6 and C7 `GET`s passes
+  when their markers match;
+- exact static files pass in readiness and the contract check, with
+  identity `GET`s and contract `HEAD`s covering both binary C8 files
+  alongside C5, C9 and C10. Same-length substitutions in each class and
+  truncation in C5 fail both checks. Encoded and raw bodies carrying
+  `Content-Encoding` fail, with raw field counts and no reflection;
+- missing `site.webmanifest` or `intro-gate.js` fails probe construction,
+  readiness and the contract check before any request;
 - `--expect-country` mismatch and each spoof header changing the answer;
 - local mode's C2/C3/C6/C7 allowances and failures, and `X-Robots-Tag`
   rejection without `--staging`;
@@ -476,11 +501,15 @@ and `npm run test:e2e`.
   payload);
 - readiness (`waitForCandidate` with an injected clock and CLI `--wait 30`
   with real timers): stale then fresh, timeout with only readiness `GET`s
-  and the last round's failures, an edge flipping back once, a stale
+  and completed-round failures, an edge flipping back once, a stale
   header, a refused connection, no body/header reflection and whole-second
-  output, no sleep past the limit, a newline in a page directory name
-  percent-encoded so it cannot forge a readiness line, invalid `--wait`
-  values, and an invalid `--expect-country` refused before waiting.
+  output, expiry inside a round and during sleep, no real timer for an
+  injected clock, bounded sleep, cancellation of an outstanding `GET`
+  without a read failure, and selection of interrupted-round or
+  completed-round failures without reviving older failures. A newline in a
+  page directory name is percent-encoded so it cannot forge a readiness
+  line. Invalid `--wait` values and an invalid `--expect-country` fail
+  before waiting.
 
 **Zone proxy tests** (`tests/build/zone-proxy.test.mjs`, in `npm test`):
 - each staging rule (Z1 to Z4) and `www` copy (Z1, Z2 and Z4) tested on
@@ -507,7 +536,8 @@ in `npm test`):
   of the harness for `http://staging.ironafs.org` (with `--staging`) and
   `http://www.ironafs.org` (without `--staging`, testing the `www` copies
   of Z1, Z2 and Z4 with no `X-Robots-Tag`), checking Z4's `bypass` and
-  `lookup` decisions.
+  `lookup` decisions and recording `GET` and `HEAD` coverage for every C8
+  path on both hosts.
 
 **Zone-rules tool tests** (`tests/build/zone-rules.test.mjs`, in `npm test`)
 verify `tools/zone-rules.mjs`'s rendered staging rules, foreign-rule

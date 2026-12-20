@@ -469,7 +469,12 @@ test('check-live\'s failure lines reach the job log, after which the run still w
 });
 
 test('only check-live\'s own line forms are printed, within the length and line caps', async t => {
-  const valid = Array.from({ length: 1_201 }, (_, i) => 'readiness round ' + (i + 1) + ': 1 of 2 requests pass');
+  const valid = [
+    'C5 GET /_astro/new.js failed: body differs from the artifact\'s file',
+    'C8 GET /nested/b.png failed: Content-Encoding must be absent (observed 2 fields)',
+    'C8 GET /nested/b.png failed: could not read the response',
+    ...Array.from({ length: 1_198 }, (_, i) => 'readiness round ' + (i + 1) + ': 1 of 2 requests pass'),
+  ];
   const refused = [
     '::error::injected', 'C1 GET /\u001b[31m failed: body differs from the artifact\'s file',
     'C1 GET /' + 'a'.repeat(293), 'readiness: candidate served after x s (3 consecutive rounds)',
@@ -485,15 +490,18 @@ test('only check-live\'s own line forms are printed, within the length and line 
 });
 
 test('a readiness timeout writes the summary, names the limit and exits 1', async t => {
+  const mismatch = 'C10 GET /intro-gate.js failed: body differs from the artifact\'s file';
   const { run, checkedSha } = await fixture(t, { checkCode: 4, checkOutput: [
     'readiness round 1: 1 of 2 requests pass', 'readiness: timed out after 300 s waiting for the candidate',
     'C1 GET / browser identity failed: body differs from the artifact\'s file',
+    mismatch,
   ] });
   const result = await run();
   assert.equal(result.code, 1);
   checkSummary(result.summary, checkedSha, 4, 'unavailable', 'timed out after 300 s');
   assert.match(result.stderr, /^Timed out after 300 s waiting for staging to pass the readiness checks; /);
   assert.match(result.stdout, /^check-live exited with code 4; its stderr is not shown$/m);
+  assert.ok(result.stdout.split('\n').includes(mismatch));
 });
 
 test('a child past its wall-clock limit has no exit code', async t => {

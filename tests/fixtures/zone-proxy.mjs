@@ -32,7 +32,7 @@ export async function startZoneProxy(upstream, rules = zoneRules) {
     const host = request.headers.host?.split(':')[0].toLowerCase();
     const url = new URL(request.url, 'http://localhost');
     const path = url.pathname;
-    decisions.push({ host, path, decision: cacheDecision(rules, host, path) });
+    decisions.push({ host, path, method: request.method, decision: cacheDecision(rules, host, path) });
     try {
       const headers = new Headers();
       for (const name of ['CF-IPCountry', 'X-Forwarded-For']) {

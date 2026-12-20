@@ -228,12 +228,19 @@ the version to roll back from.
    once, so `check-live` first waits, for up to 300 seconds, until staging
    serves the candidate. Each round sends the plain `GET` of every
    non-policy probe and the identity browser-shaped `GET`s, judged by the
-   contract check's own assertions. Three passing rounds in a row, five
-   seconds apart, mean it is ready, and the contract check runs once.
+   contract check's own assertions. The wait caps each sleep at the
+   remaining budget and enforces the deadline during a round, cancelling
+   any outstanding GET without a probe failure. The contract check runs
+   once after three consecutive complete passing rounds, five seconds
+   apart.
    Exit 1 is a failure. Exit 3 (rate limiting only) is a warning in the
    job, though never a pass in the checks below. Exit 4 means the wait
-   timed out: the job fails, and the log shows the last round's failing
-   lines. The whole check has a wall-clock limit of 600 seconds. If
+   timed out and the job fails. After the timeout line, the log shows any
+   genuine failures from the interrupted round. If that round recorded
+   none, or the deadline fell between rounds, it uses the last completed
+   round's failures. A passing completed round clears earlier failures.
+   The whole check has a wall-clock limit of 600 seconds. An exceptionally
+   slow contract can still exhaust that limit after readiness passes. If
    `check-live` does not finish by then, or ends on a signal, the summary
    says `check-live exit: none (did not finish)` and the job fails.
    There is no

@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { node, server, temp } from '../fixtures/deploy.mjs';
 import { fileURLToPath } from 'node:url';
-import { checkLive, waitForCandidate } from '../../tools/check-live.mjs';
+import { candidateProbes, checkLive, waitForCandidate } from '../../tools/check-live.mjs';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
 import { isSpoofed, replyFor, scriptedRoutes, spoofed, startScriptedServer } from '../fixtures/scripted-server.mjs';
 
@@ -21,12 +22,12 @@ const variants = (headers, name) => [
   ['duplicate ' + name, answer => { answer.headers[name] = [headers[name], headers[name]]; }],
 ];
 
-async function run({ base = staging, change, country, ...flags } = {}) {
-  const fixture = await startScriptedServer({ change, country });
+async function run({ base = staging, change, country, candidate, ...flags } = {}) {
+  const fixture = await startScriptedServer({ change, country, candidate });
   const log = [];
   try {
     const status = await checkLive(base, {
-      connect: fixture.connect, staging: base === staging, log: line => log.push(line), ...flags,
+      connect: fixture.connect, staging: base === staging, candidate, log: line => log.push(line), ...flags,
     });
     return { status, log, requests: fixture.requests };
   } finally {
@@ -197,18 +198,30 @@ test('agreeing spoof probes must honor expected country when the GET baseline is
   assert.equal(match.status, 3, match.log.join('\n'));
 });
 
-test('a staging check uses the supplied Cloudflare candidate and reports the policy mode last', async t => {
-  const candidate = join(temp(t), 'dist-cloudflare');
+function syntheticCandidate(t, { directory = 'dist-cloudflare', pages = {
+  'new/index.html': '<title>New</title><link rel="canonical" href="https://example.invalid/new/">',
+} } = {}) {
+  const candidate = join(temp(t), directory);
   for (const [path, body] of Object.entries({
     'index.html': '<title>Candidate</title><link rel="canonical" href="https://example.invalid/">',
-    'new/index.html': '<title>New</title><link rel="canonical" href="https://example.invalid/new/">',
     '404.html': '<title>Candidate 404</title>',
     '_astro/new.js': 'asset',
+    '_astro/z.png': Buffer.from([0, 0xff]),
+    'a.png': Buffer.from([0, 0xff, 0xc0]),
+    'nested/b.png': Buffer.from([0xfe, 0, 0xf5]),
+    'site.webmanifest': '{"name":"Candidate"}',
+    'intro-gate.js': 'void "candidate gate";',
+    ...pages,
   })) {
     const file = join(candidate, path);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, body);
   }
+  return candidate;
+}
+
+test('a staging check uses the supplied Cloudflare candidate and reports the policy mode last', async t => {
+  const candidate = syntheticCandidate(t);
   const requestMethods = new Set();
   const fixture = await startScriptedServer({
     candidate, staging: true, country: 'US',
@@ -355,11 +368,11 @@ test('a location still serving the previous page fails the contract check withou
 });
 
 // Readiness with an injected clock: each sleep advances it, and no test waits in real time.
-async function ready({ change, step = 0, ...options } = {}) {
-  const fixture = await startScriptedServer({ change, staging: true });
+async function ready({ change, candidate, local = false, step = 0, ...options } = {}) {
+  const fixture = await startScriptedServer({ change, candidate, staging: true });
   const log = [];
   let clock = 0;
-  const common = { connect: fixture.connect, staging: true, log: line => log.push(line) };
+  const common = { connect: fixture.connect, staging: true, candidate, local, log: line => log.push(line) };
   try {
     const served = await waitForCandidate(staging, {
       ...common, limit: 300_000, now: () => clock += step, sleep: async ms => { clock += ms; }, ...options,
@@ -378,6 +391,134 @@ const readinessForms = [
   /^readiness: timed out after \d+ s waiting for the candidate$/,
 ];
 const probeLine = /^C\d{1,2} (GET|HEAD|POST|PUT) \/[!-~]*( [ -~]*)?$/;
+
+const staticPaths = [
+  ['C5', '/_astro/new.js'], ['C8', '/nested/b.png'], ['C9', '/site.webmanifest'], ['C10', '/intro-gate.js'],
+];
+const bodyMismatch = (id, path) => id + ' GET ' + path + ' failed: body differs from the artifact\'s file';
+const failureLines = log => log.filter(line => line.includes(' failed: '));
+const timeoutLine = seconds => 'readiness: timed out after ' + seconds + ' s waiting for the candidate';
+
+test('exact static files pass readiness and contract with exhaustive identity GET and HEAD coverage', async t => {
+  const candidate = syntheticCandidate(t);
+  const waited = await ready({ candidate });
+  const standalone = await run({ candidate });
+  assert.equal(waited.served, true, waited.log.join('\n'));
+  assert.equal(waited.status, 0, waited.log.join('\n'));
+  assert.equal(standalone.status, 0, standalone.log.join('\n'));
+  for (const [result, gets] of [[waited, 4], [standalone, 1]]) {
+    for (const path of [...staticPaths.map(([, path]) => path), '/a.png']) {
+      const requests = result.requests.filter(request => request.path === path);
+      assert.deepEqual(requests.map(request => request.method), [...Array(gets).fill('GET'), 'HEAD'], path);
+      assert.ok(requests.filter(request => request.method === 'GET').every(request =>
+        request.acceptEncoding === 'identity' && request.accept === undefined && request.userAgent === undefined), path);
+    }
+    assert.ok(!result.requests.some(request => request.path === '/_astro/z.png'));
+  }
+});
+
+const bodySentinel = 'OLD!';
+function substitute(answer) {
+  assert.ok(answer.body.length >= bodySentinel.length);
+  answer.body.write(bodySentinel);
+}
+
+async function staticFailure(t, [id, path], mutate, expected, flags = {}) {
+  const candidate = syntheticCandidate(t);
+  const change = (probe, request, answer) => {
+    if (probe.id === id && probe.path === path && request.method === 'GET') mutate(answer);
+  };
+  for (const [name, check] of [['readiness', ready], ['contract', run]]) {
+    await t.test(name, async () => {
+      const result = await check({ candidate, change, ...flags, ...(name === 'readiness' ? { limit: 30_000 } : {}) });
+      if (name === 'readiness') {
+        assert.equal(result.served, false, result.log.join('\n'));
+        assert.ok(result.log.includes(timeoutLine(30)), result.log.join('\n'));
+        assert.deepEqual(result.log.slice(result.log.indexOf(timeoutLine(30)) + 1), expected);
+      } else assert.equal(result.status, 1, result.log.join('\n'));
+      assert.deepEqual(failureLines(result.log), expected);
+      for (const sentinel of [bodySentinel, 'unique-static-encoding']) assert.ok(!result.log.join('\n').includes(sentinel));
+    });
+  }
+}
+
+test('only changing static GET bytes fails readiness and contract', async t => {
+  for (const [id, path] of staticPaths) {
+    await t.test(id, t => staticFailure(t, [id, path], answer => {
+      if (id === 'C8') answer.body[0] ^= 1;
+      else substitute(answer);
+    }, [bodyMismatch(id, path)]));
+  }
+  const [id, path] = staticPaths[0];
+  await t.test('truncated C5', t => staticFailure(t, [id, path],
+    answer => { answer.body = answer.body.subarray(0, -1); }, [bodyMismatch(id, path)]));
+});
+
+test('any Content-Encoding on a static GET fails readiness and contract', async t => {
+  for (const [id, path] of staticPaths) {
+    for (const gzipBody of [true, false]) {
+      const expected = [id + ' GET ' + path + ' failed: Content-Encoding must be absent (observed 1 fields)'];
+      if (gzipBody) expected.push(bodyMismatch(id, path));
+      await t.test(id + (gzipBody ? ' gzip bytes' : ' raw bytes'), t => staticFailure(t, [id, path], answer => {
+        answer.headers['Content-Encoding'] = 'gzip';
+        if (gzipBody) answer.body = gzipSync(answer.body);
+      }, expected));
+    }
+  }
+  for (const encoding of [['gzip', 'identity'], 'unique-static-encoding', '', 'identity']) {
+    const fields = Array.isArray(encoding) ? encoding.length : 1;
+    await t.test(JSON.stringify(encoding), t => staticFailure(t, staticPaths[1],
+      answer => { answer.headers['Content-Encoding'] = encoding; },
+      ['C8 GET /nested/b.png failed: Content-Encoding must be absent (observed ' + fields + ' fields)'], { local: true }));
+  }
+});
+
+test('plain page GETs can change bytes while keeping their markers', async t => {
+  const candidate = syntheticCandidate(t);
+  for (const check of [ready, run]) {
+    const changed = new Set();
+    const result = await check({ candidate, change: (probe, request, answer) => {
+      if (['C1', 'C4', 'C6', 'C7'].includes(probe.id) && request.method === 'GET' && !browserAccept(request)) {
+        changed.add(probe.id);
+        answer.body += previous;
+      }
+    } });
+    assert.equal(result.status, 0, result.log.join('\n'));
+    assert.deepEqual(changed, new Set(['C1', 'C4', 'C6', 'C7']));
+  }
+});
+
+test('a missing required static file fails before making any request', async t => {
+  let requests = 0;
+  const base = await server(t, (_, response) => { requests++; response.writeHead(500).end(); });
+  for (const file of ['site.webmanifest', 'intro-gate.js']) {
+    await t.test(file, async t => {
+      const candidate = syntheticCandidate(t);
+      rmSync(join(candidate, file));
+      const expected = { message: 'Candidate is missing /' + file };
+      let clock = 0;
+      const options = { candidate, limit: 30_000, log: () => {}, now: () => clock, sleep: async ms => { clock += ms; } };
+      await Promise.all([
+        assert.rejects(waitForCandidate(base, options), expected),
+        assert.rejects(checkLive(base, options), expected),
+        Promise.resolve().then(() => assert.throws(() => candidateProbes(candidate), expected)),
+      ]);
+      assert.equal(requests, 0);
+      for (const flags of [[], ['--wait', '30']]) {
+        const result = await node('tools/check-live.mjs', [base, '--candidate', candidate, ...flags], { env: {} });
+        assert.equal(result.code, 1);
+        assert.equal(result.stderr.trim(), expected.message);
+        assert.equal(result.stdout, '');
+      }
+      assert.equal(requests, 0);
+    });
+  }
+  for (const file of ['index.html', '_astro']) {
+    const candidate = syntheticCandidate(t);
+    rmSync(join(candidate, file), { recursive: true });
+    assert.throws(() => candidateProbes(candidate), { message: 'Build the candidate with npm run build first' });
+  }
+});
 
 test('readiness waits for the candidate page and then runs the contract check once', async () => {
   const result = await ready({ change: stalePage(2) });
@@ -437,6 +578,12 @@ test('a refused readiness request counts as not ready and the wait goes on', asy
   assert.equal(result.status, 0, result.log.join('\n'));
   assert.equal(roundLines(result.log).length, 4, result.log.join('\n'));
   assert.doesNotMatch(roundLines(result.log)[0], /: (\d+) of \1 /);
+  const unreadable = await ready({ limit: 30_000, change: (probe, request) => {
+    if (probe.id === 'C10') request.socket.destroy();
+  } });
+  assert.equal(unreadable.served, false);
+  assert.deepEqual(unreadable.log.filter(line => line.includes(' failed: ')),
+    ['C10 GET /intro-gate.js failed: could not read the response']);
 });
 
 test('readiness never echoes a body or header value and prints whole seconds', async () => {
@@ -494,41 +641,180 @@ test('--wait refuses a bad --expect-country before waiting', async () => {
   assert.ok(Date.now() - started < 10_000);
 });
 
-test('readiness does not sleep once a round ends past the limit', async () => {
-  const fixture = await startScriptedServer({ staging: true, change: (probe, request, answer) => {
-    clock += 31_000;
-    answer.body += previous;
-  } });
-  let clock = 0;
-  const sleeps = [];
-  const log = [];
-  try {
-    const served = await waitForCandidate(staging, {
-      connect: fixture.connect, staging: true, limit: 30_000, log: line => log.push(line),
-      now: () => clock, sleep: async ms => { sleeps.push(ms); clock += ms; },
+test('readiness requires a finite non-negative limit in either clock mode', async t => {
+  const candidate = syntheticCandidate(t);
+  const timeout = t.mock.method(AbortSignal, 'timeout');
+  const expected = { message: 'Readiness limit must be a finite non-negative number of milliseconds' };
+  for (const now of [() => assert.fail('invalid limit reached the clock'), Date.now]) {
+    for (const limit of [undefined, -1, NaN, Infinity, '30000', null]) {
+      await assert.rejects(waitForCandidate('http://127.0.0.1:9', { candidate, limit, now }), expected);
+    }
+  }
+  assert.equal(timeout.mock.callCount(), 0);
+});
+
+function roundSize(candidate) {
+  return scriptedRoutes(candidate).filter(probe => !['C11', 'C12'].includes(probe.id))
+    .reduce((count, probe) => count + (classes[probe.id].browser ? 2 : 1), 0);
+}
+
+test('the injected readiness clock stops dispatch during a round and prevents expired success', async t => {
+  for (const expiryRound of [1, 3]) {
+    await t.test('round ' + expiryRound, async t => {
+      const candidate = syntheticCandidate(t);
+      const timeout = t.mock.method(AbortSignal, 'timeout');
+      let clock = 0;
+      let round = 0;
+      const sleeps = [];
+      const result = await ready({ candidate, limit: 30_000, now: () => clock, sleep: async ms => {
+        sleeps.push(ms);
+        clock += ms;
+      }, change: (probe, request, answer) => {
+        if (probe.path === '/' && !browserAccept(request)) round++;
+        if (round !== expiryRound) return;
+        if (expiryRound === 1 && probe.path === '/' && identityBrowser(request)) answer.body += previous;
+        if (probe.id === 'C5') clock = 30_000;
+      } });
+      assert.equal(timeout.mock.callCount(), 0);
+      assert.equal(result.served, false, result.log.join('\n'));
+      assert.deepEqual(sleeps, Array(expiryRound - 1).fill(5_000));
+      assert.equal(result.requests.length, (expiryRound - 1) * roundSize(candidate) + 9);
+      assert.equal(result.requests.at(-1).path, '/_astro/new.js');
+      assert.equal(roundLines(result.log).length, expiryRound);
+      assert.deepEqual(result.log.slice(expiryRound - 1), [
+        'readiness round ' + expiryRound + ': ' + (expiryRound === 1 ? 8 : 9) + ' of ' + roundSize(candidate) + ' requests pass',
+        timeoutLine(30),
+        ...(expiryRound === 1 ? [bodyMismatch('C1', '/ browser identity')] : []),
+      ]);
     });
-    assert.equal(served, false);
-    assert.deepEqual(sleeps, []);
-    assert.equal(roundLines(log).length, 1);
-    assert.ok(log.includes('readiness: timed out after ' + Math.round(clock / 1000) + ' s waiting for the candidate'), log.join('\n'));
-  } finally {
-    await new Promise(resolve => fixture.server.close(resolve));
+  }
+  await t.test('sleep is capped to the remaining budget', async t => {
+    const candidate = syntheticCandidate(t);
+    const timeout = t.mock.method(AbortSignal, 'timeout');
+    const sleeps = [];
+    let clock = 0;
+    const result = await ready({
+      candidate, change: stalePage(Infinity), limit: 30_000, interval: 11_000, now: () => clock,
+      sleep: async ms => { sleeps.push(ms); clock += ms; },
+    });
+    assert.equal(timeout.mock.callCount(), 0);
+    assert.equal(result.served, false);
+    assert.deepEqual(sleeps, [11_000, 11_000, 8_000]);
+    assert.deepEqual(result.log.slice(3), [timeoutLine(30), bodyMismatch('C1', '/ browser identity')]);
+  });
+});
+
+async function outstandingGet(t, candidate, change, options) {
+  const routes = scriptedRoutes(candidate);
+  const readPage = file => readFileSync(join(candidate, file), 'utf8');
+  const requests = [];
+  const closedWhileWaiting = [];
+  const log = [];
+  let round = 0;
+  const base = await server(t, (request, response) => {
+    if (request.url === '/' && !browserAccept(request)) round++;
+    requests.push(request.url);
+    const probe = routes.find(probe => probe.path === request.url);
+    const answer = replyFor(probe, request.method, 'staging.ironafs.org', 'non-US', readPage);
+    const send = () => response.writeHead(answer.status, answer.headers).end(answer.body);
+    if (change(round, probe, request, answer)) {
+      const fallback = setTimeout(send, 3_000);
+      closedWhileWaiting.push(new Promise(resolve => response.once('close', () => {
+        clearTimeout(fallback);
+        resolve(!response.writableEnded);
+      })));
+    } else send();
+  });
+  const served = await waitForCandidate(base, { candidate, staging: true, log: line => log.push(line), ...options });
+  return { served, requests, log, cancelled: await Promise.all(closedWhileWaiting) };
+}
+
+test('readiness cancellation selects failures from the interrupted or preceding round', async t => {
+  for (const interruptedFailure of [false, true]) {
+    await t.test(interruptedFailure ? 'interrupted C5' : 'preceding C10', async t => {
+      const candidate = syntheticCandidate(t);
+      const controller = new AbortController();
+      const timeout = t.mock.method(AbortSignal, 'timeout', () => controller.signal);
+      const heldPath = interruptedFailure ? '/site.webmanifest' : '/';
+      const result = await outstandingGet(t, candidate, (round, probe, request, answer) => {
+        if (probe.id === 'C10' || (round === 2 && interruptedFailure && probe.id === 'C5')) substitute(answer);
+        if (round !== 2 || probe.path !== heldPath) return false;
+        controller.abort();
+        return true;
+      }, { limit: 1_000, interval: 1_000, sleep: async ms => {
+        if (controller.signal.aborted) await delay(ms);
+      } });
+      assert.equal(timeout.mock.callCount(), 1);
+      assert.equal(timeout.mock.calls[0].arguments[0], 1_000);
+      assert.equal(result.served, false, result.log.join('\n'));
+      assert.deepEqual(result.cancelled, [true]);
+      assert.equal(result.requests.at(-1), heldPath);
+      assert.equal(roundLines(result.log).length, 2);
+      assert.match(result.log[2], /^readiness: timed out after \d+ s waiting for the candidate$/);
+      assert.deepEqual(result.log.slice(3), [interruptedFailure ?
+        bodyMismatch('C5', '/_astro/new.js') : bodyMismatch('C10', '/intro-gate.js')]);
+    });
   }
 });
 
-test('a candidate file name cannot add a line to the log', async t => {
-  const candidate = join(temp(t), 'dist');
-  const forged = 'x\nreadiness: candidate served after 0 s (3 consecutive rounds)';
-  for (const [path, body] of Object.entries({
-    'index.html': '<title>Candidate</title><link rel="canonical" href="https://example.invalid/">',
-    [forged + '/index.html']: '<title>Forged</title><link rel="canonical" href="https://example.invalid/x/">',
-    '404.html': '<title>Candidate 404</title>',
-    '_astro/new.js': 'asset',
-  })) {
-    const file = join(candidate, path);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, body);
+test('the real readiness deadline cancels an outstanding GET without reviving old failures', async t => {
+  for (const heldRound of [1, 3]) {
+    await t.test('round ' + heldRound, async t => {
+      const candidate = syntheticCandidate(t);
+      const result = await outstandingGet(t, candidate, (round, probe, request, answer) => {
+        if (heldRound === 3 && round === 1 && probe.id === 'C10') substitute(answer);
+        return round === heldRound && probe.path === '/';
+      }, { limit: 2_000, interval: 5 });
+      assert.equal(result.served, false, result.log.join('\n'));
+      assert.deepEqual(result.cancelled, [true]);
+      assert.equal(result.requests.length, (heldRound - 1) * roundSize(candidate) + 1);
+      const size = roundSize(candidate);
+      assert.deepEqual(roundLines(result.log), [
+        ...(heldRound === 3 ? [
+          'readiness round 1: ' + (size - 1) + ' of ' + size + ' requests pass',
+          'readiness round 2: ' + size + ' of ' + size + ' requests pass',
+        ] : []),
+        'readiness round ' + heldRound + ': 0 of ' + size + ' requests pass',
+      ]);
+      assert.equal(result.log.length, heldRound + 1);
+      assert.match(result.log.at(-1), /^readiness: timed out after \d+ s waiting for the candidate$/);
+      assert.deepEqual(failureLines(result.log), []);
+    });
   }
+});
+
+test('a readiness signal expiring during sleep preserves the completed round without starting another', async t => {
+  const candidate = syntheticCandidate(t);
+  const controller = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => controller.signal);
+  const limit = 30_000;
+  const start = Date.now();
+  const slept = [];
+  const result = await ready({
+    candidate, limit, now: Date.now, change: (probe, request, answer) => {
+      if (probe.id === 'C10') substitute(answer);
+    },
+    sleep: async ms => {
+      slept.push(ms);
+      controller.abort();
+      if (slept.length > 1) throw new Error('readiness slept again after cancellation');
+    },
+  });
+  assert.equal(timeout.mock.callCount(), 1);
+  assert.equal(result.served, false);
+  assert.ok(Date.now() - start < limit);
+  assert.deepEqual(slept, [5_000]);
+  assert.equal(result.requests.length, roundSize(candidate));
+  assert.equal(roundLines(result.log).length, 1);
+  assert.match(result.log[1], /^readiness: timed out after \d+ s waiting for the candidate$/);
+  assert.deepEqual(result.log.slice(2), [bodyMismatch('C10', '/intro-gate.js')]);
+});
+
+test('a candidate file name cannot add a line to the log', async t => {
+  const forged = 'x\nreadiness: candidate served after 0 s (3 consecutive rounds)';
+  const candidate = syntheticCandidate(t, { directory: 'dist', pages: {
+    [forged + '/index.html']: '<title>Forged</title><link rel="canonical" href="https://example.invalid/x/">',
+  } });
   const fixture = await startScriptedServer({ candidate, staging: true });
   t.after(() => new Promise(resolve => fixture.server.close(resolve)));
   const log = [];
