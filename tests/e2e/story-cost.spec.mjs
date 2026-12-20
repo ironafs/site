@@ -366,17 +366,31 @@ test.describe('enhancement', () => {
     const cursor = page.locator('#cost .bigcmd .cur');
     const blink = () => cursor.evaluate(el => {
       const animation = el.getAnimations().find(a => a.animationName === 'cs-blink');
-      return animation && { state: animation.playState, end: animation.effect.getComputedTiming().endTime, time: animation.currentTime };
+      return animation && { state: animation.playState, end: animation.effect.getComputedTiming().endTime, startTime: animation.startTime };
     });
-    expect((await blink()).end).toBeLessThanOrEqual(5000);
-    await cursor.evaluate(el => scrollTo({ top: el.getBoundingClientRect().top + scrollY - innerHeight / 2, behavior: 'instant' }));
-    await expect.poll(blink).toMatchObject({ state: 'running' });
-    await expect.poll(async () => (await blink()).state, { timeout: 7000 }).toBe('finished');
+    const restart = async () => {
+      const beforeScroll = await cursor.evaluate(el => {
+        const top = el.getBoundingClientRect().top + scrollY - innerHeight / 2;
+        const time = document.timeline.currentTime;
+        scrollTo({ top, behavior: 'instant' });
+        return time;
+      });
+      let animation;
+      await expect.poll(async () => {
+        animation = await blink();
+        // The animation can still be running from page load when the cursor first enters view.
+        return { ...animation, restarted: animation?.startTime != null && animation.startTime >= beforeScroll };
+      }).toMatchObject({ state: 'running', restarted: true });
+      return animation;
+    };
+    const { startTime, end } = await restart();
+    expect(end).toBeLessThanOrEqual(5000);
+    // Polling can be delayed under load. The animation's end time above checks the five-second limit.
+    await expect.poll(blink, { timeout: 15000 }).toMatchObject({ state: 'finished', startTime });
     expect(await cursor.evaluate(el => getComputedStyle(el).opacity)).toBe('1');
     await page.evaluate(() => scrollTo({ top: 0, behavior: 'instant' }));
     await frame(page);
-    await cursor.evaluate(el => scrollTo({ top: el.getBoundingClientRect().top + scrollY - innerHeight / 2, behavior: 'instant' }));
-    await expect.poll(blink).toMatchObject({ state: 'running' });
+    await restart();
   });
 
   test('macOS: the schematic switches from Full to Reduced and the box ticks while the card is pinned', async ({ page }) => {

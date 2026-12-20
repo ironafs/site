@@ -320,6 +320,44 @@ test.describe('desktop, enhanced', () => {
     expect(seen).toEqual(['tab-windows']);
   });
 
+  test('the chosen tab stays selected during a slow scroll across two thirds', async ({ page }) => {
+    await pinnedAt(page, 0.05);
+    const linux = page.locator('#tab-linux');
+    await expect(linux).toHaveAttribute('aria-selected', 'true');
+    const result = await page.evaluate(async () => {
+      const scrollTo = window.scrollTo;
+      const selected = () => document.querySelector('#design [role="tab"][aria-selected="true"]').id;
+      const seen = new Set();
+      const finished = new Promise(resolve => {
+        window.scrollTo = options => {
+          const { top, behavior } = options;
+          if (behavior !== 'smooth') return scrollTo.call(window, options);
+          window.scrollTo = scrollTo;
+          // Move through real scroll positions at a controlled pace. The instant steps are one scroll for this test.
+          const suppressScrollEnd = event => event.stopImmediatePropagation();
+          window.addEventListener('scrollend', suppressScrollEnd, true);
+          const from = scrollY;
+          const start = performance.now();
+          const move = () => {
+            seen.add(selected());
+            const fraction = Math.min(1, ((performance.now() - start) / 4000) ** 2);
+            scrollTo.call(window, { top: from + (top - from) * fraction, behavior: 'instant' });
+            if (fraction < 1) requestAnimationFrame(move);
+            else requestAnimationFrame(() => {
+              window.removeEventListener('scrollend', suppressScrollEnd, true);
+              seen.add(selected());
+              resolve({ seen: [...seen], arrived: Math.abs(scrollY - top) <= 1, behavior });
+            });
+          };
+          requestAnimationFrame(move);
+        };
+      });
+      document.getElementById('tab-linux').dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      return finished;
+    });
+    expect(result).toEqual({ seen: ['tab-windows'], arrived: true, behavior: 'smooth' });
+  });
+
   test('focus inside a panel that the scroll hides moves to the selected tab', async ({ page }) => {
     await pinnedAt(page, 0.1);
     const summary = page.locator('#panel-linux summary').first();
