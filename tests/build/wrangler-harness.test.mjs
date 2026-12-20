@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkLive } from '../../tools/check-live.mjs';
 import { withWrangler, wranglerEnvironment } from '../fixtures/wrangler-harness.mjs';
 import { startZoneProxy } from '../fixtures/zone-proxy.mjs';
+import { allFiles } from './lib.mjs';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
 
 test('Wrangler gets a fresh HOME, a strict environment allowlist and loopback-only Node connections', () => {
@@ -74,6 +75,8 @@ test('the same candidate supplies Worker inputs and assets to local, staging and
     }
 
     const proxy = await startZoneProxy(url);
+    const weekPaths = allFiles().filter(file => !file.startsWith('_astro/') && file !== 'site.webmanifest' &&
+      contract.weekExtensions.includes(extname(file).slice(1))).sort().map(file => '/' + file);
     try {
       for (const [host, staging] of [['staging.ironafs.org', true], ['www.ironafs.org', false]]) {
         const log = [];
@@ -81,6 +84,11 @@ test('the same candidate supplies Worker inputs and assets to local, staging and
           log.join('\n'));
         assert.ok(proxy.decisions.some(entry => entry.host === host && entry.path === '/' && entry.decision === 'lookup'));
         assert.ok(proxy.decisions.some(entry => entry.host === host && entry.path === contract.policy.path && entry.decision === 'bypass'));
+        for (const method of ['GET', 'HEAD']) {
+          const observed = proxy.decisions.filter(entry => entry.host === host && entry.method === method)
+            .map(entry => entry.path).filter(path => weekPaths.includes(path)).sort();
+          assert.deepEqual(observed, weekPaths, host + ' ' + method + ' week-cache paths');
+        }
       }
     } finally {
       await new Promise(resolve => proxy.server.close(resolve));

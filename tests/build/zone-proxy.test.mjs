@@ -80,8 +80,8 @@ test('the proxy itself logs both Z4 variants and detects removal of either bypas
   await once(upstream, 'listening');
   t.after(() => new Promise(resolve => upstream.close(resolve)));
   const expected = [staging, www].flatMap(host => [
-    { host, path: policy, decision: 'bypass' },
-    { host, path: '/', decision: 'lookup' },
+    { host, path: policy, method: 'GET', decision: 'bypass' },
+    { host, path: '/', method: 'GET', decision: 'lookup' },
   ]);
   async function logFor(rules) {
     const proxy = await startZoneProxy('http://127.0.0.1:' + upstream.address().port, rules);
