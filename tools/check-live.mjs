@@ -284,6 +284,7 @@ export async function waitForCandidate(base, {
   connect, staging = false, local = false, candidate = dist, limit, interval = 5_000, rounds = 3,
   log = console.log, now = Date.now, sleep = delay,
 } = {}) {
+  if (!Number.isFinite(limit) || limit < 0) throw new Error('Readiness limit must be a finite non-negative number of milliseconds');
   const target = endpoint(base, connect);
   const requests = candidateProbes(candidate).filter(probe => !['C11', 'C12'].includes(probe.id))
     .flatMap(probe => [[probe, {}], ...probe.browser ? [[probe, { shape: 'identity' }]] : []]);

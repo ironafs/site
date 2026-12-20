@@ -641,6 +641,18 @@ test('--wait refuses a bad --expect-country before waiting', async () => {
   assert.ok(Date.now() - started < 10_000);
 });
 
+test('readiness requires a finite non-negative limit in either clock mode', async t => {
+  const candidate = syntheticCandidate(t);
+  const timeout = t.mock.method(AbortSignal, 'timeout');
+  const expected = { message: 'Readiness limit must be a finite non-negative number of milliseconds' };
+  for (const now of [() => assert.fail('invalid limit reached the clock'), Date.now]) {
+    for (const limit of [undefined, -1, NaN, Infinity, '30000', null]) {
+      await assert.rejects(waitForCandidate('http://127.0.0.1:9', { candidate, limit, now }), expected);
+    }
+  }
+  assert.equal(timeout.mock.callCount(), 0);
+});
+
 function roundSize(candidate) {
   return scriptedRoutes(candidate).filter(probe => !['C11', 'C12'].includes(probe.id))
     .reduce((count, probe) => count + (classes[probe.id].browser ? 2 : 1), 0);
@@ -706,7 +718,7 @@ async function outstandingGet(t, candidate, change, options) {
     const answer = replyFor(probe, request.method, 'staging.ironafs.org', 'non-US', readPage);
     const send = () => response.writeHead(answer.status, answer.headers).end(answer.body);
     if (change(round, probe, request, answer)) {
-      const fallback = setTimeout(send, 800);
+      const fallback = setTimeout(send, 3_000);
       closedWhileWaiting.push(new Promise(resolve => response.once('close', () => {
         clearTimeout(fallback);
         resolve(!response.writableEnded);
@@ -752,7 +764,7 @@ test('the real readiness deadline cancels an outstanding GET without reviving ol
       const result = await outstandingGet(t, candidate, (round, probe, request, answer) => {
         if (heldRound === 3 && round === 1 && probe.id === 'C10') substitute(answer);
         return round === heldRound && probe.path === '/';
-      }, { limit: 500, interval: 5 });
+      }, { limit: 2_000, interval: 5 });
       assert.equal(result.served, false, result.log.join('\n'));
       assert.deepEqual(result.cancelled, [true]);
       assert.equal(result.requests.length, (heldRound - 1) * roundSize(candidate) + 1);
