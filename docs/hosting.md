@@ -365,6 +365,66 @@ sets `persist-credentials: false`.
     or `other` (never the raw header value).
   - Diagnostic lines never echo response header or body values, and
     percent-encode path characters outside printable ASCII in probe labels.
+- **Response limits** apply in local and live modes, in readiness and the
+  contract check. All byte limits are inclusive. `A` is the size in bytes
+  of the corresponding candidate file.
+
+  | Response | Byte limit |
+  | --- | ---: |
+  | C1 page, plain or browser identity | A + 65,536 |
+  | C2 and C3 redirects | 65,536 |
+  | C4, C6 and C7, including browser identity where applicable | `404.html` size + 65,536 |
+  | C5, C8, C9 and C10 static files | A + 65,536 |
+  | C11 policy GET, including spoofs | 1,024 |
+  | C12 policy POST and PUT | 1,024 |
+  | C13 policy 429, any non-HEAD method | 262,144 |
+  | Every raw HEAD, including C13 | 65,536 for the entire response |
+  | Browser gzip GET of `/`, received body | A + 65,536 |
+  | Browser gzip GET of `/`, decoded gzip output | A + 1 |
+
+  HTTP body limits count bytes after HTTP framing and before decoding.
+  They do not use `Content-Length`. Node's usual HTTP header parsing
+  limits apply. Raw HEAD counts every byte through socket EOF, including
+  status lines, informational and final headers, delimiters, unfinished
+  header blocks and any bytes after the headers. A small illegal HEAD body
+  still fails with `expected an empty body`.
+
+  The gzip probe checks received and decoded bytes independently as they
+  arrive. Identity fallback uses the received-body limit and compares
+  directly. A gzip error or an empty compressed input reports
+  `could not decode the gzip body` after checking status and headers and
+  recording `content-encoding: gzip`. A valid member producing zero bytes
+  reaches body comparison. Decoded overflow has its own numeric failure.
+  The allowances bound application-retained data. Transport and decoder
+  buffers have their own overhead.
+
+  A policy-path 429 selects the separate C13 allowance. Cloudflare's actual
+  429 body size is unverified, so a larger legitimate reply fails the probe.
+  Other unexpected statuses keep the requested probe's allowance.
+- **Request time limits** apply independently. Each request has 30 seconds
+  total from before request or socket construction through address
+  resolution, connection setup, TLS, request transmission, response
+  headers and body, gzip completion or raw HEAD EOF. Activity does not
+  restart that deadline. The existing 10-second inactivity timeout still
+  reports `could not read the response`. The total allowance was chosen
+  from workstation cache-HIT measurements. Runner and cache-MISS timings
+  are unmeasured. Sequential requests can collectively exhaust the
+  deploy's existing 600-second checker budget.
+
+  A limit crossing closes the connection immediately and fails that probe.
+  The checker prints the configured limit once per reported crossing.
+  The failure lines use these forms with decimal numbers.
+
+  ```text
+  <label> failed: response body exceeded <N> bytes
+  <label> failed: raw HEAD response exceeded <N> bytes
+  <label> failed: decoded gzip body exceeded <N> bytes
+  <label> failed: request exceeded <M> ms
+  ```
+
+  The contract check continues with subsequent probes and exits 1 on any
+  failure, including an oversized 429 or a failure alongside an allowed
+  429. Deploy log forwarding still applies its line length and count caps.
 - **Policy checks, `--expect-country` and C13:**
   - `--expect-country` requires `opt-out` (`US`) or `opt-in` (`non-US`).
     Without it, either exact body passes.
@@ -375,7 +435,7 @@ sets `persist-credentials: false`.
     such response, `Location`, `Set-Cookie` and `X-Robots-Tag` must be
     absent, and `HEAD` must have an empty body. `Cache-Control` and the
     seven security headers are exempt in both modes, including their
-    counts. `Content-Type`, `Allow` and non-`HEAD` bodies are unspecified.
+    counts. `Content-Type`, `Allow` and non-`HEAD` body contents are unspecified.
   - If the baseline policy `GET` is rate limited, the first successful
     probe supplies the comparison body. When fewer than two policy `GET`
     probes succeed, there is no pair to compare.
@@ -395,12 +455,15 @@ sets `persist-credentials: false`.
   `--expect-country` before waiting) waits until the server serves the
   candidate before running the contract check. Each round sends the plain
   `GET` of every probe except C11 and C12, plus the browser-shaped identity
-  `GET`s, judged by the same contract assertions. A read error fails its
-  round. Readiness requires three consecutive complete passing rounds,
-  five seconds apart. A failing round resets the count. The deadline
-  applies within each round and cancels any outstanding request without
-  adding a probe failure. An interrupted round cannot count toward
-  readiness, and each sleep is capped at the remaining wait budget.
+  `GET`s, judged by the same contract assertions. A read error or request
+  limit failure fails its probe and the checker continues the round while
+  wait budget remains. Readiness requires three consecutive complete
+  passing rounds, five seconds apart. A failing round resets the count. The deadline
+  applies within each round. If it wins before the individual request
+  settles, it cancels the outstanding request without adding a probe
+  failure. A request limit that wins first remains a probe failure. An
+  interrupted round cannot count toward readiness, and each sleep is
+  capped at the remaining wait budget.
   Each started round reports the number of passing requests out of the
   full planned count. The timeout line reports whole seconds elapsed,
   followed by all genuine failures from the interrupted round if it has
@@ -497,14 +560,28 @@ and `npm run test:e2e`.
 - browser-shaped probes: a beacon injected only for browser-shaped
   requests, a one-byte page change with markers intact, and the gzip probe
   (valid gzip, identity, modified gzip body, other encoding without
-  reflection, encoded reply to an identity probe, and an oversize gzip
-  payload);
+  reflection, encoded reply to an identity probe, malformed and zero-input
+  gzip, empty decoded output, and decoded overflow);
+- exact and one-byte-over body allowances across probe classes, including
+  C13, and a poster-sized candidate file that passes both phases. Raw HEAD
+  counts informational headers and illegal body bytes against the same
+  allowance. Open streams demonstrate early connection closure for an
+  undeclared-length GET in both phases, HEAD with complete and incomplete
+  headers, and received and decoded gzip crossings. Limit lines report
+  only configured values and a limit failure takes precedence over C13;
+- injected per-request deadlines close dripping GET and raw HEAD replies,
+  including an unfinished GET header. Readiness completes a failed round
+  after a request deadline and cancels the request when its own deadline
+  wins. Invalid programmatic request deadlines fail before dispatch or
+  readiness timing;
 - readiness (`waitForCandidate` with an injected clock and CLI `--wait 30`
   with real timers): stale then fresh, timeout with only readiness `GET`s
   and completed-round failures, an edge flipping back once, a stale
   header, a refused connection, no body/header reflection and whole-second
-  output, expiry inside a round and during sleep, no real timer for an
-  injected clock, bounded sleep, cancellation of an outstanding `GET`
+  output, a transient limit failure followed by recovery, CLI exit 4
+  with a persistent limit failure, expiry inside a round and during sleep,
+  no real readiness timer for an injected clock, bounded sleep,
+  cancellation of an outstanding `GET`
   without a read failure, and selection of interrupted-round or
   completed-round failures without reviving older failures. A newline in a
   page directory name is percent-encoded so it cannot forge a readiness
