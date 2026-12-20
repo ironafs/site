@@ -18,9 +18,18 @@ export function initOsTabs(section: HTMLElement, on: boolean): (on: boolean) => 
   const stepText = section.querySelector('[data-step-current]')?.firstChild;
   let stop: (() => void) | null = null;
   let frame = 0;
-  // the tab chosen by a click or a key, held until the scroll reaches its third (or gives up)
+  // the tab chosen by a click or a key, held until the scroll reaches its third or stops
   let chosen: number | null = null;
   let chosenTimer = 0;
+  let lastY = 0;
+  let endY: number | null = null;
+
+  const clearChoice = () => {
+    clearTimeout(chosenTimer);
+    chosenTimer = 0;
+    chosen = null;
+    endY = null;
+  };
 
   /** 0..1 through the pinned scroll: the section's top at the viewport's top to its bottom at the bottom. */
   const progress = () => Math.max(0, Math.min(1, -section.getBoundingClientRect().top / Math.max(1, section.offsetHeight - innerHeight)));
@@ -30,7 +39,7 @@ export function initOsTabs(section: HTMLElement, on: boolean): (on: boolean) => 
     if (!stop) return;
     const position = progress() * count;
     const scrolled = Math.min(count - 1, Math.floor(position));
-    if (chosen === scrolled) chosen = null;
+    if (chosen === scrolled) clearChoice();
     const active = chosen ?? scrolled;
     const step = Math.min(4, Math.floor((position - active) * 4) + 1);
     section.dataset.step = String(step);
@@ -54,10 +63,34 @@ export function initOsTabs(section: HTMLElement, on: boolean): (on: boolean) => 
     });
   };
 
+  const onScroll = () => {
+    if (endY !== null && scrollY !== endY) endY = null;
+    if (chosenTimer && scrollY !== lastY) {
+      lastY = scrollY;
+      clearTimeout(chosenTimer);
+      chosenTimer = 'onscrollend' in window ? 0 : fallback(3000);
+    }
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (endY !== null && scrollY === endY) clearChoice();
+      endY = null;
+      sync();
+    });
+  };
+
+  // The fallback can run after the page has moved but before its scroll event.
+  const fallback = (delay: number) => window.setTimeout(() => {
+    endY = lastY;
+    onScroll();
+  }, delay);
+
   const select = (i: number) => {
+    clearChoice();
     chosen = i;
-    clearTimeout(chosenTimer);
-    chosenTimer = window.setTimeout(() => { chosen = null; sync(); }, 2000);
+    lastY = scrollY;
+    // A busy browser can take much longer to start the scroll than to move between frames.
+    chosenTimer = fallback(30_000);
     sync();
     const top = scrollY + section.getBoundingClientRect().top;
     scrollTo({ top: top + (section.offsetHeight - innerHeight) * (i + 0.5) / count, behavior: 'smooth' });
@@ -72,9 +105,17 @@ export function initOsTabs(section: HTMLElement, on: boolean): (on: boolean) => 
       // the panel is the text column's scroll area when its disclosure is open: keyboard-reachable
       panel.tabIndex = 0;
     });
-    const onScroll = () => {
-      if (frame) return;
-      frame = requestAnimationFrame(() => { frame = 0; sync(); });
+    const onScrollEnd = () => {
+      // Until the first movement, a scrollend belongs to an earlier scroll.
+      if (chosen === null || chosenTimer) return;
+      // scrollend runs before this frame's callbacks. Sync now and check the position in the next frame.
+      endY = scrollY;
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        sync();
+        if (endY !== null) onScroll();
+      });
     };
     const onClick = (event: MouseEvent) => {
       const i = tabs.indexOf((event.target as Element).closest('[role="tab"]') as HTMLButtonElement);
@@ -90,19 +131,20 @@ export function initOsTabs(section: HTMLElement, on: boolean): (on: boolean) => 
       tabs[next].focus();
     };
     addEventListener('scroll', onScroll, { passive: true });
+    addEventListener('scrollend', onScrollEnd);
     addEventListener('resize', onScroll);
     tablist.addEventListener('click', onClick);
     tablist.addEventListener('keydown', onKey);
     section.dataset.tabs = 'on';
     stop = () => {
       removeEventListener('scroll', onScroll);
+      removeEventListener('scrollend', onScrollEnd);
       removeEventListener('resize', onScroll);
       tablist.removeEventListener('click', onClick);
       tablist.removeEventListener('keydown', onKey);
       if (frame) cancelAnimationFrame(frame);
       frame = 0;
-      clearTimeout(chosenTimer);
-      chosen = null;
+      clearChoice();
       stop = null;
     };
     sync();
