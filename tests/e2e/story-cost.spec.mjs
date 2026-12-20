@@ -369,6 +369,12 @@ test.describe('enhancement', () => {
       return animation && { state: animation.playState, end: animation.effect.getComputedTiming().endTime, startTime: animation.startTime };
     });
     const restart = async () => {
+      // The previous blink can still be waiting for its start time when the page loads.
+      let previousStart;
+      await expect.poll(async () => {
+        previousStart = (await blink())?.startTime;
+        return previousStart != null;
+      }).toBe(true);
       const beforeScroll = await cursor.evaluate(el => {
         const top = el.getBoundingClientRect().top + scrollY - innerHeight / 2;
         const time = document.timeline.currentTime;
@@ -378,8 +384,8 @@ test.describe('enhancement', () => {
       let animation;
       await expect.poll(async () => {
         animation = await blink();
-        // The animation can still be running from page load when the cursor first enters view.
-        return { ...animation, restarted: animation?.startTime != null && animation.startTime >= beforeScroll };
+        const restarted = animation?.startTime != null && animation.startTime > previousStart && animation.startTime >= beforeScroll;
+        return { ...animation, restarted };
       }).toMatchObject({ state: 'running', restarted: true });
       return animation;
     };

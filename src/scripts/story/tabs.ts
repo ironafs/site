@@ -64,8 +64,8 @@ export function initOsTabs(section: HTMLElement, on: boolean): (on: boolean) => 
   };
 
   const onScroll = () => {
+    if (endY !== null && scrollY !== endY) endY = null;
     if (chosenTimer && scrollY !== lastY) {
-      endY = null;
       lastY = scrollY;
       clearTimeout(chosenTimer);
       chosenTimer = 'onscrollend' in window ? 0 : fallback(3000);
@@ -79,13 +79,11 @@ export function initOsTabs(section: HTMLElement, on: boolean): (on: boolean) => 
     });
   };
 
-  // A scrollend can belong to an earlier scroll. The fallback can also run after the page
-  // has moved but before its scroll event, so check against the last observed position.
-  const checkEnd = (y: number) => {
-    endY = y;
+  // The fallback can run after the page has moved but before its scroll event.
+  const fallback = (delay: number) => window.setTimeout(() => {
+    endY = lastY;
     onScroll();
-  };
-  const fallback = (delay: number) => window.setTimeout(() => checkEnd(lastY), delay);
+  }, delay);
 
   const select = (i: number) => {
     clearChoice();
@@ -110,7 +108,14 @@ export function initOsTabs(section: HTMLElement, on: boolean): (on: boolean) => 
     const onScrollEnd = () => {
       // Until the first movement, a scrollend belongs to an earlier scroll.
       if (chosen === null || chosenTimer) return;
-      checkEnd(scrollY);
+      // scrollend runs before this frame's callbacks. Sync now and check the position in the next frame.
+      endY = scrollY;
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        sync();
+        if (endY !== null) onScroll();
+      });
     };
     const onClick = (event: MouseEvent) => {
       const i = tabs.indexOf((event.target as Element).closest('[role="tab"]') as HTMLButtonElement);

@@ -324,10 +324,13 @@ test.describe('desktop, enhanced', () => {
     await pinnedAt(page, 0.05);
     const linux = page.locator('#tab-linux');
     await expect(linux).toHaveAttribute('aria-selected', 'true');
-    const result = await page.evaluate(async () => {
+    const { macSamples, finalProgress, ...result } = await page.evaluate(async () => {
       const scrollTo = window.scrollTo;
+      const section = document.getElementById('design');
+      const progress = () => -section.getBoundingClientRect().top / (section.offsetHeight - innerHeight);
       const selected = () => document.querySelector('#design [role="tab"][aria-selected="true"]').id;
       const seen = new Set();
+      let macSamples = 0;
       const finished = new Promise(resolve => {
         window.scrollTo = options => {
           const { top, behavior } = options;
@@ -340,13 +343,15 @@ test.describe('desktop, enhanced', () => {
           const start = performance.now();
           const move = () => {
             seen.add(selected());
+            const position = progress();
+            if (position >= 1 / 3 && position < 2 / 3) macSamples++;
             const fraction = Math.min(1, ((performance.now() - start) / 4000) ** 2);
             scrollTo.call(window, { top: from + (top - from) * fraction, behavior: 'instant' });
             if (fraction < 1) requestAnimationFrame(move);
             else requestAnimationFrame(() => {
               window.removeEventListener('scrollend', suppressScrollEnd, true);
               seen.add(selected());
-              resolve({ seen: [...seen], arrived: Math.abs(scrollY - top) <= 1, behavior });
+              resolve({ seen: [...seen], arrived: Math.abs(scrollY - top) <= 1, behavior, macSamples, finalProgress: progress() });
             });
           };
           requestAnimationFrame(move);
@@ -356,6 +361,9 @@ test.describe('desktop, enhanced', () => {
       return finished;
     });
     expect(result).toEqual({ seen: ['tab-windows'], arrived: true, behavior: 'smooth' });
+    expect(macSamples).toBeGreaterThan(0);
+    expect(finalProgress).toBeGreaterThanOrEqual(2 / 3);
+    expect(finalProgress).toBeLessThanOrEqual(1);
   });
 
   test('focus inside a panel that the scroll hides moves to the selected tab', async ({ page }) => {
