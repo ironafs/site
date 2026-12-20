@@ -5,9 +5,8 @@
 
 Class S. This is how the site reaches `staging.ironafs.org`, and the
 checks that must pass before production (Part B, class R) is designed. The
-code, the policy Worker and the response contract are in
-`docs/hosting.md`. The checker's assertions are in
-`docs/hosting-checks.md`.
+code, the policy Worker, the response contract and the checker's
+assertions are in `docs/hosting.md`.
 
 One section is one-time: "Checks before production". Once the checks
 have run, it moves to #12 with their results, and this document keeps only
@@ -383,12 +382,24 @@ exists, the owner removes the custom domain.
   answers from the same URL, it also shows that no answer is shared
   between countries.
 - **S5. Caching.** From either exit, request the policy path three times,
-  and a missing `/_astro/` file and a missing page twice each. Pass: every
-  policy answer is 200 with that exit's exact body and `Cache-Control:
-  private, no-store`; every missing path is 404 with `no-store,
-  no-transform`; no
-  response carries `cf-cache-status` `HIT`, `STALE`, `REVALIDATED` or
-  `UPDATING`.
+  a missing `/_astro/` file and a missing page twice each, and one
+  existing hashed `/_astro/` file. Pass: every policy answer is 200 with
+  that exit's exact body and `Cache-Control: private, no-store`, and
+  carries no `Age` header and no `cf-cache-status` `HIT`, `EXPIRED`,
+  `STALE`, `REVALIDATED` or `UPDATING`; every missing path is 404 with
+  `no-store, no-transform`, no `Age` header, and no `cf-cache-status`
+  `EXPIRED`, `STALE`, `REVALIDATED` or `UPDATING`, and neither
+  twice-requested missing path answers `MISS` on its first request and
+  `HIT` on its second; the existing hashed `/_astro/` file answers 200
+  with `public, max-age=31536000, immutable` and `cf-cache-status: HIT`.
+  On a missing path, `cf-cache-status: HIT` passes only when the tester
+  confirms it comes from the Workers static-asset store serving the shared
+  `404.html` rather than an answer cached for that URL: three fresh
+  never-requested probes — `/_astro/never-<random>.js`, `/never-<random>/`
+  and `/_astro/never-<random>.js?<unique>` — must each answer 404 with
+  `no-store, no-transform`, `cf-cache-status: HIT` on their very first
+  request, and no `Age` header, matching `cf-cache-status: HIT` on that
+  existing hashed `/_astro/` file.
 - **S6. Deploy with the check.** The owner deploys the head of `main`
   again. Pass: the job's `check-live` exits 0, the custom
   domain is still listed, and the dashboard shows the new version active.
