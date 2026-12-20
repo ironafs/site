@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { node, server, temp } from '../fixtures/deploy.mjs';
+import { dist } from './lib.mjs';
 import { fileURLToPath } from 'node:url';
 import { candidateProbes, checkLive, waitForCandidate } from '../../tools/check-live.mjs';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
@@ -22,8 +23,8 @@ const variants = (headers, name) => [
   ['duplicate ' + name, answer => { answer.headers[name] = [headers[name], headers[name]]; }],
 ];
 
-async function run({ base = staging, change, country, candidate, ...flags } = {}) {
-  const fixture = await startScriptedServer({ change, country, candidate });
+async function run({ base = staging, change, stream, country, candidate, ...flags } = {}) {
+  const fixture = await startScriptedServer({ change, stream, country, candidate });
   const log = [];
   try {
     const status = await checkLive(base, {
@@ -347,7 +348,9 @@ test('the gzip browser probe decodes gzip, accepts identity, and refuses any oth
   assert.equal(identityProbeEncoded.status, 1, identityProbeEncoded.log.join('\n'));
   const bomb = await run({ change: gzipped(() => 'x'.repeat(64 * 1024 * 1024)) });
   assert.equal(bomb.status, 1, bomb.log.join('\n'));
-  assert.ok(bomb.log.some(line => /could not decode the gzip body within the artifact's length/.test(line)));
+  assert.deepEqual(failureLines(bomb.log), [
+    'C1 GET / browser gzip failed: decoded gzip body exceeded ' + (readFileSync(join(dist, 'index.html')).length + 1) + ' bytes',
+  ]);
 });
 
 const previous = '<!-- previous-version-0d1e -->';
@@ -368,8 +371,8 @@ test('a location still serving the previous page fails the contract check withou
 });
 
 // Readiness with an injected clock: each sleep advances it, and no test waits in real time.
-async function ready({ change, candidate, local = false, step = 0, ...options } = {}) {
-  const fixture = await startScriptedServer({ change, candidate, staging: true });
+async function ready({ change, stream, candidate, local = false, step = 0, ...options } = {}) {
+  const fixture = await startScriptedServer({ change, stream, candidate, staging: true });
   const log = [];
   let clock = 0;
   const common = { connect: fixture.connect, staging: true, candidate, local, log: line => log.push(line) };
@@ -607,10 +610,18 @@ test('readiness never echoes a body or header value and prints whole seconds', a
 test('--wait runs readiness through the CLI, exits 0 when served and 4 on timeout', async t => {
   const fresh = await startScriptedServer({ staging: true });
   const stale = await startScriptedServer({ staging: true, change: stalePage(Infinity) });
-  t.after(() => Promise.all([fresh, stale].map(fixture => new Promise(resolve => fixture.server.close(resolve)))));
+  const candidate = syntheticCandidate(t);
+  const limit = artifactLength(candidate, 'index.html') + allowance;
+  const oversized = await startScriptedServer({ candidate, staging: true, change: (probe, request, answer) => {
+    if (plainHome(probe, request)) answer.body = answer.body.padEnd(limit + 1, sentinel);
+  } });
+  const fixtures = [fresh, stale, oversized];
+  t.after(() => Promise.all(fixtures.map(fixture => new Promise(resolve => fixture.server.close(resolve)))));
   const started = Date.now();
-  const [served, timedOut] = await Promise.all([fresh, stale].map(fixture =>
-    node('tools/check-live.mjs', ['http://' + fixture.connect, '--staging', '--wait', '30'], { env: {} })));
+  const [served, timedOut, over] = await Promise.all(fixtures.map(fixture =>
+    node('tools/check-live.mjs', ['http://' + fixture.connect, '--staging', '--wait', '30',
+      ...(fixture === oversized ? ['--candidate', candidate] : []),
+    ], { env: {} })));
   assert.equal(served.code, 0, served.stdout + served.stderr);
   const lines = served.stdout.trimEnd().split('\n');
   assert.equal(lines.filter(line => line.startsWith('readiness round ')).length, 3, served.stdout);
@@ -621,6 +632,11 @@ test('--wait runs readiness through the CLI, exits 0 when served and 4 on timeou
   assert.equal(timedOut.stdout.trimEnd().split('\n').at(-1), 'C1 GET / browser identity failed: body differs from the artifact\'s file');
   assert.ok(stale.requests.every(request => request.method === 'GET' && request.path !== policy.path));
   assert.ok(Date.now() - started >= 30_000);
+  assert.equal(over.code, 4, over.stdout + over.stderr);
+  assert.deepEqual(failureLines(over.stdout.trimEnd().split('\n')), [bodyLimit('C1 GET /', limit)]);
+  assert.ok(oversized.requests.length >= roundSize(candidate));
+  assert.ok(oversized.requests.every(request => request.method === 'GET' && request.path !== policy.path &&
+    request.acceptEncoding === 'identity'));
 });
 
 test('--wait takes one whole number of seconds from 30 to 600', async () => {
@@ -826,4 +842,449 @@ test('a candidate file name cannot add a line to the log', async t => {
   const lines = log.join('\n').split('\n');
   assert.ok(!lines.some(line => /^readiness: candidate served after \d+ s \(\d+ consecutive rounds\)$/.test(line)), lines.join('\n'));
   assert.ok(lines.some(line => line.includes('%0A') && line.includes(' failed: ')), lines.join('\n'));
+});
+
+const allowance = 65_536;
+const sentinel = 'untrusted-response-value';
+const artifactLength = (candidate, file) => readFileSync(join(candidate, file)).length;
+const plainHome = (probe, request) => probe.path === '/' && request.method === 'GET' && !browserAccept(request);
+const gzipHome = (probe, request) => probe.path === '/' && request.method === 'GET' &&
+  request.headers['accept-encoding'] === 'gzip';
+const bodyLimit = (label, limit) => label + ' failed: response body exceeded ' + limit + ' bytes';
+const rawLimit = 'C1 HEAD / failed: raw HEAD response exceeded 65536 bytes';
+const decodedLimit = length => 'C1 GET / browser gzip failed: decoded gzip body exceeded ' + (length + 1) + ' bytes';
+
+test('inclusive response body allowances preserve the ordinary assertions', async t => {
+  const candidate = syntheticCandidate(t);
+  const at404 = '404.html';
+  const policyPath = policy.path;
+  for (const [id, path, method, size, within, shape, rate, spoof] of [
+    ['C1', '/', 'GET', 'index.html'],
+    ['C1', '/new/', 'GET', 'new/index.html', 'artifact', 'identity'],
+    ['C1', '/', 'GET', 'index.html', 'artifact', 'gzip'],
+    ['C2', '/new', 'GET', allowance],
+    ['C3', '/404.html', 'GET', allowance],
+    ['C4', '/404', 'GET', at404],
+    ['C4', '/404', 'GET', at404, 'artifact', 'identity'],
+    ['C6', '/_astro/hosting-probe-missing.js', 'GET', at404],
+    ['C7', '/hosting-probe-missing/', 'GET', at404],
+    ['C7', '/hosting-probe-missing/', 'GET', at404, 'artifact', 'identity'],
+    ['C5', '/_astro/new.js', 'GET', '_astro/new.js', 'artifact'],
+    ['C8', '/nested/b.png', 'GET', 'nested/b.png', 'artifact'],
+    ['C9', '/site.webmanifest', 'GET', 'site.webmanifest', 'artifact'],
+    ['C10', '/intro-gate.js', 'GET', 'intro-gate.js', 'artifact'],
+    ['C11', policyPath, 'GET', 1_024, 'unexpected policy body'],
+    ['C11', policyPath, 'GET', 1_024, 'unexpected policy body', undefined, false, spoofed[0]],
+    ['C12', policyPath, 'POST', 1_024, 'expected an empty body'],
+    ['C12', policyPath, 'PUT', 1_024, 'expected an empty body'],
+    ['C11', policyPath, 'GET', 262_144, undefined, undefined, true],
+    ['C12', policyPath, 'POST', 262_144, undefined, undefined, true],
+    ['C12', policyPath, 'PUT', 262_144, undefined, undefined, true],
+  ]) {
+    const label = [id, method, path, shape && 'browser ' + shape,
+      spoof && 'spoof ' + Object.entries(spoof)[0].join(': ')].filter(Boolean).join(' ');
+    const limit = typeof size === 'number' ? size : artifactLength(candidate, size) + allowance;
+    const prefix = label + (rate ? ' with 429' : '');
+    const change = length => (probe, request, answer) => {
+      if (probe.path !== path || request.method !== method || browserAccept(request) !== Boolean(shape) ||
+        (shape && request.headers['accept-encoding'] !== shape) ||
+        (spoof ? !isSpoofed(request, spoof) : spoofed.some(fields => isSpoofed(request, fields)))) return;
+      if (rate) rateLimit(answer);
+      const body = Buffer.alloc(length, sentinel);
+      Buffer.from(answer.body).copy(body);
+      answer.body = body;
+    };
+    await t.test(prefix + ' at the limit', async () => {
+      const result = await run({ candidate, change: change(limit) });
+      assert.equal(result.status, rate ? 3 : within ? 1 : 0, result.log.join('\n'));
+      assert.deepEqual(failureLines(result.log), within ? [
+        within === 'artifact' ? bodyMismatch(id, label.slice((id + ' GET ').length)) : label + ' failed: ' + within,
+      ] : []);
+    });
+    await t.test(prefix + ' one byte over', async () => {
+      const result = await run({ candidate, change: change(limit + 1) });
+      assert.deepEqual(failureLines(result.log), [bodyLimit(label, limit)]);
+      assert.equal(result.status, 1);
+      assert.ok(!result.log.join('\n').includes(sentinel));
+    });
+  }
+});
+
+function headBlock(answer) {
+  const fields = Object.entries(answer.headers).map(([name, value]) => name + ': ' + value);
+  return Buffer.from(['HTTP/1.1 ' + answer.status + ' Fixture', ...fields, 'Connection: close', '', ''].join('\r\n'));
+}
+
+test('the raw HEAD allowance includes informational headers, final headers and body', async t => {
+  const candidate = syntheticCandidate(t);
+  for (const rate of [false, true]) {
+    for (const extra of [0, 1]) {
+      const label = rate ? 'C11 HEAD ' + policy.path : 'C1 HEAD /';
+      await t.test(label + ' at ' + (allowance + extra) + ' bytes', async () => {
+        const result = await run({ candidate, stream: (probe, request, _, answer) => {
+          if (request.method !== 'HEAD' || probe.path !== (rate ? policy.path : '/')) return false;
+          if (rate) rateLimit(answer);
+          const headers = headBlock(answer);
+          const wire = Buffer.alloc(allowance + extra, sentinel);
+          const info = Buffer.from('HTTP/1.1 103 Early Hints\r\nX-Fixture: yes\r\n\r\n');
+          info.copy(wire);
+          headers.copy(wire, info.length);
+          request.socket.end(wire);
+          return true;
+        } });
+        assert.equal(result.status, 1);
+        assert.deepEqual(failureLines(result.log), [label + (extra ?
+          ' failed: raw HEAD response exceeded 65536 bytes' : ' failed: expected an empty body')]);
+      });
+    }
+  }
+});
+
+test('the gzip decoded allowance admits a one-byte difference and rejects two bytes', async t => {
+  const candidate = syntheticCandidate(t);
+  const length = artifactLength(candidate, 'index.html');
+  for (const extra of [1, 2]) {
+    await t.test('artifact plus ' + extra, async () => {
+      const result = await run({ candidate, change: (probe, request, answer) => {
+        if (!gzipHome(probe, request)) return;
+        answer.headers['Content-Encoding'] = 'gzip';
+        answer.body = gzipSync(answer.body + 'x'.repeat(extra));
+      } });
+      assert.equal(result.status, 1);
+      assert.deepEqual(failureLines(result.log), [extra === 1 ?
+        bodyMismatch('C1', '/ browser gzip') : decodedLimit(length)]);
+    });
+  }
+});
+
+test('the received gzip allowance is inclusive even with a matching decoded body', async t => {
+  const candidate = syntheticCandidate(t);
+  const limit = artifactLength(candidate, 'index.html') + allowance;
+  for (const extra of [0, 1]) {
+    await t.test('received ' + (limit + extra), async () => {
+      const result = await run({ candidate, change: (probe, request, answer) => {
+        if (!gzipHome(probe, request)) return;
+        const member = gzipSync(answer.body);
+        answer.headers['Content-Encoding'] = 'gzip';
+        answer.body = Buffer.alloc(limit + extra); // Gzip padding leaves the decoded length unchanged.
+        member.copy(answer.body);
+      } });
+      assert.deepEqual(failureLines(result.log), extra ? [bodyLimit('C1 GET / browser gzip', limit)] : []);
+      assert.equal(result.status, extra ? 1 : 0);
+    });
+  }
+});
+
+test('a poster-sized C5 passes both phases and its allowance follows the selected file size', async t => {
+  const candidate = syntheticCandidate(t);
+  const file = '_astro/new.js';
+  for (const length of [1_369_154, 23]) {
+    writeFileSync(join(candidate, file), Buffer.alloc(length, 0xbc));
+    const pass = await ready({ candidate });
+    assert.equal(pass.served, true, pass.log.join('\n'));
+    assert.equal(pass.status, 0, pass.log.join('\n'));
+    await t.test('one byte over with C5 size ' + length, async () => {
+      const result = await run({ candidate, change: (probe, request, answer) => {
+        if (probe.id === 'C5' && request.method === 'GET') answer.body = Buffer.alloc(length + allowance + 1);
+      } });
+      assert.equal(result.status, 1);
+      assert.deepEqual(failureLines(result.log), [bodyLimit('C5 GET /' + file, length + allowance)]);
+    });
+  }
+});
+
+test('malformed gzip gives a fixed decode failure and still checks status and headers', async t => {
+  const candidate = syntheticCandidate(t);
+  const label = 'C1 GET / browser gzip';
+  for (const [name, body] of [
+    ['invalid bytes', Buffer.from(sentinel)], ['no received bytes', Buffer.alloc(0)], ['valid empty member', gzipSync('')],
+  ]) {
+    await t.test(name, async () => {
+      const result = await run({ candidate, change: (probe, request, answer) => {
+        if (!gzipHome(probe, request)) return;
+        if (name === 'invalid bytes') {
+          answer.status = 201;
+          answer.headers['Set-Cookie'] = sentinel;
+        }
+        answer.headers['Content-Encoding'] = 'gzip';
+        answer.body = body;
+      } });
+      assert.equal(result.status, 1);
+      assert.ok(result.log.includes(label + ' content-encoding: gzip'));
+      assert.deepEqual(failureLines(result.log), [
+        ...(name === 'invalid bytes' ? [
+          label + ' failed: Set-Cookie must be absent (observed 1 fields)',
+          label + ' failed: status expected 200, received 201',
+        ] : []),
+        ...(name === 'valid empty member' ? [
+          label + ' failed: body does not identify the candidate page', bodyMismatch('C1', '/ browser gzip'),
+        ] : [label + ' failed: could not decode the gzip body']),
+      ]);
+      assert.ok(!result.log.join('\n').includes(sentinel));
+    });
+  }
+});
+
+test('requestMs is validated before dispatch or readiness timing in either clock mode', async t => {
+  const candidate = syntheticCandidate(t);
+  let requests = 0;
+  const base = await server(t, (_, response) => { requests++; response.writeHead(500).end(); });
+  const timeout = t.mock.method(AbortSignal, 'timeout');
+  const expected = { message: 'Request limit must be an integer from 1 to 30000 milliseconds' };
+  for (const requestMs of [0, -1, 1.5, 30001, NaN, Infinity, '1000', null]) {
+    await t.test(String(requestMs), async () => {
+      const calls = await Promise.allSettled([
+        checkLive(base, { candidate, requestMs, log: () => {} }),
+        waitForCandidate(base, { candidate, requestMs, limit: 100, log: () => {} }),
+        waitForCandidate(base, { candidate, requestMs, limit: 100, now: () => assert.fail('reached the clock') }),
+      ]);
+      assert.deepEqual(calls.map(call => call.reason?.message), Array(3).fill(expected.message));
+    });
+  }
+  assert.equal(requests, 0);
+  assert.equal(timeout.mock.callCount(), 0);
+});
+
+// The observation is registered before writing and collected before server teardown.
+function holdOpen(observations, transport, first, next, start = () => {}) {
+  let serverEnded = false;
+  let writes = 0;
+  const write = chunk => {
+    if (transport.destroyed) return;
+    transport.write(chunk);
+    writes++;
+  };
+  const fallback = setTimeout(() => {
+    serverEnded = true;
+    transport.destroy();
+  }, 5_000);
+  const ticks = setInterval(() => write(next(writes)), 25);
+  observations.push(new Promise(resolve => transport.once('close', () => {
+    clearTimeout(fallback);
+    clearInterval(ticks);
+    resolve({ serverEnded, writes, writableEnded: transport.writableEnded });
+  })));
+  start();
+  write(first);
+  return true;
+}
+
+const byte = () => 'x';
+
+async function openCheck(t, candidate, stream, check) {
+  const observations = [];
+  const fixture = await startScriptedServer({
+    candidate, stream: (...args) => stream(observations, ...args),
+  });
+  t.after(() => new Promise(resolve => fixture.server.close(resolve)));
+  const log = [];
+  const result = await check(staging, {
+    candidate, connect: fixture.connect, staging: true, log: line => log.push(line),
+  });
+  return { result, log, requests: fixture.requests, closed: await Promise.all(observations) };
+}
+
+function assertPeerClosed(closed, { http = true, minimum = 2 } = {}) {
+  assert.equal(closed.serverEnded, false, 'server fallback closed the stream');
+  if (http) assert.equal(closed.writableEnded, false);
+  assert.ok(closed.writes >= minimum, 'only ' + closed.writes + ' writes before closure');
+}
+
+test('an open undeclared-length GET crosses the body cap in each phase', async t => {
+  for (const phase of ['contract', 'readiness']) {
+    await t.test(phase, async t => {
+      const candidate = syntheticCandidate(t);
+      const limit = artifactLength(candidate, 'index.html') + allowance;
+      let clock = 0;
+      const result = await openCheck(t, candidate, (observations, probe, request, response, answer) => {
+        if (!plainHome(probe, request)) return false;
+        const first = Buffer.alloc(limit, sentinel);
+        Buffer.from(answer.body).copy(first);
+        return holdOpen(observations, response, first, byte, () => response.writeHead(answer.status, answer.headers));
+      }, (base, options) => phase === 'contract' ? checkLive(base, options) : waitForCandidate(base, {
+        ...options, limit: 5_000, now: () => clock, sleep: async ms => { clock += ms; },
+      }));
+      assert.deepEqual(failureLines(result.log), [bodyLimit('C1 GET /', limit)]);
+      assert.equal(result.closed.length, 1);
+      assertPeerClosed(result.closed[0]);
+      assert.equal(result.result, phase === 'contract' ? 1 : false);
+      if (phase === 'readiness') {
+        const size = roundSize(candidate);
+        assert.deepEqual(result.log, [
+          'readiness round 1: ' + (size - 1) + ' of ' + size + ' requests pass',
+          timeoutLine(5), bodyLimit('C1 GET /', limit),
+        ]);
+        assert.equal(result.requests.length, size);
+      }
+    });
+  }
+});
+
+test('an open raw HEAD crosses its cumulative cap before or after final headers', async t => {
+  for (const complete of [false, true]) {
+    await t.test(complete ? 'complete headers and excess body' : 'unterminated headers', async t => {
+      const candidate = syntheticCandidate(t);
+      const result = await openCheck(t, candidate, (observations, probe, request, _, answer) => {
+        if (probe.path !== '/' || request.method !== 'HEAD') return false;
+        const first = Buffer.alloc(allowance, sentinel);
+        const info = Buffer.from('HTTP/1.1 103 Early Hints\r\nX-Fixture: yes\r\n\r\n');
+        info.copy(first);
+        const headers = complete ? headBlock(answer) : Buffer.from('HTTP/1.1 200 Fixture\r\nX-Unterminated: ');
+        headers.copy(first, info.length);
+        return holdOpen(observations, request.socket, first, byte);
+      }, checkLive);
+      assert.deepEqual(failureLines(result.log), [rawLimit]);
+      assert.equal(result.result, 1);
+      assert.equal(result.closed.length, 1);
+      assertPeerClosed(result.closed[0], { http: false });
+    });
+  }
+});
+
+test('an open gzip response crosses either independent byte allowance', async t => {
+  for (const received of [true, false]) {
+    await t.test(received ? 'received' : 'decoded', async t => {
+      const candidate = syntheticCandidate(t);
+      const length = artifactLength(candidate, 'index.html');
+      const limit = length + allowance;
+      const empty = gzipSync('');
+      const members = Buffer.concat(Array(Math.ceil((limit + 1) / empty.length) + 1).fill(empty));
+      const result = await openCheck(t, candidate, (observations, probe, request, response, answer) => {
+        if (!gzipHome(probe, request)) return false;
+        answer.headers['Content-Encoding'] = 'gzip';
+        const first = received ? members.subarray(0, limit) : gzipSync(answer.body + 'x');
+        const next = received ? writes => members.subarray(limit + writes - 1, limit + writes) : () => gzipSync('x');
+        return holdOpen(observations, response, first, next, () => response.writeHead(answer.status, answer.headers));
+      }, checkLive);
+      assert.deepEqual(failureLines(result.log), [received ? bodyLimit('C1 GET / browser gzip', limit) : decodedLimit(length)]);
+      assert.equal(result.result, 1);
+      assert.equal(result.closed.length, 1);
+      assertPeerClosed(result.closed[0]);
+    });
+  }
+});
+
+test('a malformed gzip member closes an open response before HTTP message end', async t => {
+  const candidate = syntheticCandidate(t);
+  const result = await openCheck(t, candidate, (observations, probe, request, response, answer) => {
+    if (!gzipHome(probe, request)) return false;
+    answer.headers['Content-Encoding'] = 'gzip';
+    return holdOpen(observations, response, sentinel, byte, () => response.writeHead(answer.status, answer.headers));
+  }, checkLive);
+  assert.deepEqual(failureLines(result.log), ['C1 GET / browser gzip failed: could not decode the gzip body']);
+  assert.ok(result.log.includes('C1 GET / browser gzip content-encoding: gzip'));
+  assert.ok(!result.log.join('\n').includes(sentinel));
+  assert.equal(result.result, 1);
+  assert.equal(result.closed.length, 1);
+  assertPeerClosed(result.closed[0], { minimum: 1 });
+});
+
+const requestTimeout = label => label + ' failed: request exceeded 1000 ms';
+
+test('the contract total deadline cuts off drips in the body, HEAD and incomplete GET headers', async t => {
+  for (const phase of ['GET body', 'HEAD', 'GET headers']) {
+    await t.test(phase, async t => {
+      const candidate = syntheticCandidate(t);
+      const result = await openCheck(t, candidate, (observations, probe, request, response, answer) => {
+        if (phase === 'HEAD') {
+          if (probe.path !== '/' || request.method !== 'HEAD') return false;
+          return holdOpen(observations, request.socket, headBlock(answer), byte);
+        }
+        if (!plainHome(probe, request)) return false;
+        if (phase === 'GET headers') {
+          return holdOpen(observations, request.socket, 'HTTP/1.1 200 Fixture\r\nX-Unterminated: ', byte);
+        }
+        return holdOpen(observations, response, byte(), byte, () => response.writeHead(answer.status, answer.headers));
+      }, (base, options) => checkLive(base, { ...options, requestMs: 1_000 }));
+      assert.deepEqual(failureLines(result.log), [requestTimeout('C1 ' + (phase === 'HEAD' ? 'HEAD' : 'GET') + ' /')]);
+      assert.equal(result.result, 1);
+      assert.equal(result.closed.length, 1);
+      assertPeerClosed(result.closed[0], { http: phase === 'GET body' });
+    });
+  }
+});
+
+test('a readiness request deadline fails round 1 and still allows later probes', async t => {
+  const candidate = syntheticCandidate(t);
+  const result = await openCheck(t, candidate, (observations, probe, request, response, answer) => {
+    if (!plainHome(probe, request)) return false;
+    return holdOpen(observations, response, byte(), byte, () => response.writeHead(answer.status, answer.headers));
+  }, (base, options) => waitForCandidate(base, { ...options, limit: 3_000, requestMs: 1_000 }));
+  const size = roundSize(candidate);
+  assert.deepEqual(failureLines(result.log), [requestTimeout('C1 GET /')]);
+  assert.equal(roundLines(result.log)[0], 'readiness round 1: ' + (size - 1) + ' of ' + size + ' requests pass');
+  assert.equal(result.log.at(-2), timeoutLine(3));
+  assert.equal(result.log.at(-1), requestTimeout('C1 GET /'));
+  assert.equal(result.result, false);
+  assert.ok(result.requests.length >= size && result.requests.length <= size + 1);
+  assert.ok(result.requests.slice(1, size).some(request => request.path === '/intro-gate.js'));
+  assert.ok(result.requests.every(request => request.method === 'GET' && request.path !== policy.path));
+  assert.ok(result.closed.length >= 1 && result.closed.length <= 2);
+  assertPeerClosed(result.closed[0]);
+  if (result.closed[1]) assertPeerClosed(result.closed[1], { minimum: 0 });
+});
+
+test('the outer readiness deadline cancels a drip before a longer request deadline', async t => {
+  const candidate = syntheticCandidate(t);
+  let round = 0;
+  const result = await openCheck(t, candidate, (observations, probe, request, response, answer) => {
+    if (plainHome(probe, request) && ++round === 2) {
+      return holdOpen(observations, response, byte(), byte, () => response.writeHead(answer.status, answer.headers));
+    }
+    if (round === 1 && probe.id === 'C10') substitute(answer);
+    return false;
+  }, (base, options) => waitForCandidate(base, { ...options, limit: 1_000, interval: 5, requestMs: 3_000 }));
+  assert.equal(result.result, false);
+  assert.equal(result.requests.length, roundSize(candidate) + 1);
+  assert.equal(result.closed.length, 1);
+  assertPeerClosed(result.closed[0]);
+  assert.deepEqual(failureLines(result.log), [bodyMismatch('C10', '/intro-gate.js')]);
+  assert.equal(roundLines(result.log).at(-1), 'readiness round 2: 0 of ' + roundSize(candidate) + ' requests pass');
+  assert.deepEqual(result.log.slice(2), [timeoutLine(1), bodyMismatch('C10', '/intro-gate.js')]);
+});
+
+test('body limits take precedence over an independent C13 and never reflect response values', async t => {
+  const candidate = syntheticCandidate(t);
+  const limit = artifactLength(candidate, 'index.html') + allowance;
+  const limited = await run({ candidate, change: rateLimitBaseline });
+  assert.equal(limited.status, 3, limited.log.join('\n'));
+  const result = await run({ candidate, change: (probe, request, answer) => {
+    rateLimitBaseline(probe, request, answer);
+    if (!plainHome(probe, request)) return;
+    answer.body = answer.body.padEnd(limit + 1, sentinel);
+    answer.headers['Set-Cookie'] = sentinel;
+    answer.status = 429; // Only the policy path uses the C13 allowance.
+  } });
+  assert.deepEqual(failureLines(result.log), [bodyLimit('C1 GET /', limit)]);
+  assert.equal(result.status, 1);
+  assert.ok(result.log.some(line => line.includes('C13: rate limiting (unknown cause)')));
+  assert.ok(!result.log.join('\n').includes(sentinel));
+});
+
+test('an unexpected policy status retains the requested probe allowance', async t => {
+  const candidate = syntheticCandidate(t);
+  const result = await run({ candidate, change: (probe, request, answer) => {
+    if (probe.id !== 'C12' || request.method !== 'PUT') return;
+    answer.status = 500;
+    answer.body = Buffer.alloc(1_025, sentinel);
+  } });
+  assert.deepEqual(failureLines(result.log), [bodyLimit('C12 PUT ' + policy.path, 1_024)]);
+  assert.equal(result.status, 1);
+});
+
+test('three passing readiness rounds suppress a transient body limit failure', async t => {
+  const candidate = syntheticCandidate(t);
+  let first = true;
+  const limit = artifactLength(candidate, 'index.html') + allowance;
+  const result = await ready({ candidate, change: (probe, request, answer) => {
+    if (!first || !plainHome(probe, request)) return;
+    first = false;
+    answer.body = answer.body.padEnd(limit + 1, sentinel);
+  } });
+  const size = roundSize(candidate);
+  assert.equal(result.served, true);
+  assert.equal(result.status, 0);
+  assert.deepEqual(roundLines(result.log), [1, 2, 3, 4].map(round =>
+    'readiness round ' + round + ': ' + (round === 1 ? size - 1 : size) + ' of ' + size + ' requests pass'));
+  assert.deepEqual(failureLines(result.log), []);
 });

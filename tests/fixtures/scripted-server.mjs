@@ -62,11 +62,14 @@ export function replyFor(probe, method, host, country, readPage = read) {
   return { status: values.status, headers, body };
 }
 
-export async function startScriptedServer({ change = () => {}, country = 'non-US', candidate, staging = false } = {}) {
+export async function startScriptedServer({ change = () => {}, stream, country = 'non-US', candidate, staging = false } = {}) {
   const cases = routes(candidate);
   const readPage = candidate ? file => readFileSync(join(candidate, file), 'utf8') : read;
   const requests = [];
   const server = createServer((request, response) => {
+    request.socket.on('error', error => {
+      if (!['EPIPE', 'ECONNRESET'].includes(error.code)) throw error;
+    });
     const { method } = request;
     const host = request.headers.host?.split(':')[0];
     const probe = cases.find(probe => probe.path === request.url && (probe.id === 'C12') === ['POST', 'PUT'].includes(method));
@@ -77,6 +80,7 @@ export async function startScriptedServer({ change = () => {}, country = 'non-US
     });
     const answer = replyFor(probe, method, staging ? 'staging.ironafs.org' : host, country, readPage);
     change(probe, request, answer);
+    if (stream?.(probe, request, response, answer)) return;
     const fields = Object.entries(answer.headers).flatMap(([name, values]) => [values].flat().map(value => [name, value]));
     if (method === 'HEAD' && answer.body) {
       // Node's HTTP response suppresses HEAD bodies. Write the deliberately broken reply to the wire.

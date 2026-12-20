@@ -6,12 +6,19 @@ import { extname, join, relative } from 'node:path';
 import { connect as tlsConnect } from 'node:tls';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { gunzipSync } from 'node:zlib';
+import { createGunzip } from 'node:zlib';
 import contract from '../tests/fixtures/hosting-contract.json' with { type: 'json' };
 
 const { browser, cache, classes, policy, security, weekExtensions } = contract;
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 const timeout = 10_000;
+const requestLimit = 30_000;
+const artifactAllowance = 65_536;
+const redirectLimit = 65_536;
+const headLimit = 65_536;
+const policyLimit = 1_024;
+const rateLimitBody = 262_144;
+const gzipAllowance = 1;
 const spoofed = [
   { 'CF-IPCountry': 'US' },
   { 'CF-IPCountry': 'DE' },
@@ -29,8 +36,8 @@ function candidateProbes(dist) {
     if (!files.includes(file)) throw new Error('Candidate is missing /' + printable(file));
     add(id, '/' + file, { file, artifact: artifact(file) });
   };
-  const markers = file => {
-    const html = readFileSync(join(dist, file), 'utf8');
+  const markers = (file, bytes) => {
+    const html = bytes.toString('utf8');
     const title = html.match(/<title>[^<]+<\/title>/)?.[0];
     const canonical = html.match(/<link rel="canonical" href="[^"]+">/)?.[0];
     if (!title || (file !== '404.html' && !canonical)) throw new Error('Candidate page has no identity: ' + file);
@@ -38,18 +45,20 @@ function candidateProbes(dist) {
   };
   for (const file of files.filter(file => /(^|\/)index\.html$/.test(file))) {
     const path = '/' + file.slice(0, -'index.html'.length);
-    add('C1', path, { markers: markers(file), artifact: artifact(file) });
+    const bytes = artifact(file);
+    add('C1', path, { markers: markers(file, bytes), artifact: bytes });
     if (path !== '/') add('C2', path.slice(0, -1), { location: path });
   }
 
   const hashed = files.find(file => file.startsWith('_astro/'));
   if (!probes.some(probe => probe.path === '/') || !hashed) throw new Error('Build the candidate with npm run build first');
-  const notFound = markers('404.html');
+  const missingPage = artifact('404.html');
+  const notFound = { markers: markers('404.html', missingPage), artifact: missingPage };
   add('C3', '/404.html');
-  add('C4', '/404', { markers: notFound, artifact: artifact('404.html') });
+  add('C4', '/404', notFound);
   addFile('C5', hashed);
-  add('C6', '/_astro/hosting-probe-missing.js', { markers: notFound });
-  add('C7', '/hosting-probe-missing/', { markers: notFound, artifact: artifact('404.html') });
+  add('C6', '/_astro/hosting-probe-missing.js', notFound);
+  add('C7', '/hosting-probe-missing/', notFound);
   for (const extension of weekExtensions) {
     const matching = files.filter(file => !file.startsWith('_astro/') && file !== 'site.webmanifest' && extname(file) === '.' + extension);
     for (const file of matching) addFile('C8', file);
@@ -82,21 +91,128 @@ function endpoint(base, connect) {
   return { address: options, host: url.host, secure };
 }
 
-function readReply(target, path, method, extra, signal) {
-  const headers = { Host: target.host, Connection: 'close', 'Accept-Encoding': 'identity', ...extra };
-  if (method === 'HEAD') return readHead(target, path, headers);
-  const request = target.secure ? httpsRequest : httpRequest;
+class RequestLimitError extends Error {}
+const cancelled = Symbol('outer cancellation');
+
+function requestLifecycle(requestMs, signal, dispatch) {
   return new Promise((resolve, reject) => {
-    const req = request({ ...target.address, path, headers, method, agent: false, signal }, response => {
-      const chunks = [];
-      response.on('data', chunk => chunks.push(chunk));
-      response.once('error', reject);
-      response.once('end', () => resolve({
-        status: response.statusCode, rawHeaders: response.rawHeaders, body: Buffer.concat(chunks),
-      }));
+    const resources = [];
+    let settled = false;
+    let timer;
+    const abort = () => settle(cancelled);
+    function settle(error, reply) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (error || reply.gzipError) for (const resource of resources) resource.destroy();
+      if (error) reject(error);
+      else resolve(reply);
+    }
+    if (signal?.aborted) { abort(); return; }
+    signal?.addEventListener('abort', abort, { once: true });
+    timer = setTimeout(() => settle(new RequestLimitError('request exceeded ' + requestMs + ' ms')), requestMs);
+    try { dispatch(settle, resources, () => !settled); }
+    catch (error) { settle(error); }
+  });
+}
+
+function boundedBody(limit, label, settle, retain = true) {
+  const buffer = retain ? Buffer.allocUnsafe(limit) : undefined;
+  let used = 0;
+  return {
+    append(chunk) {
+      if (chunk.length > limit - used) {
+        settle(new RequestLimitError(label + ' exceeded ' + limit + ' bytes'));
+        return false;
+      }
+      if (buffer) chunk.copy(buffer, used);
+      used += chunk.length;
+      return true;
+    },
+    get size() { return used; },
+    body: () => buffer.subarray(0, used),
+  };
+}
+
+function contentEncoding(rawHeaders) {
+  const values = headerValues(rawHeaders, 'Content-Encoding');
+  return values.length === 0 ? 'none' : values.length === 1 && values[0] === 'gzip' ? 'gzip' : 'other';
+}
+
+function responseLimit(probe, status) {
+  if (probe.path === policy.path) return status === classes.C13.status ? rateLimitBody : policyLimit;
+  return probe.artifact ? probe.artifact.length + artifactAllowance : redirectLimit;
+}
+
+function receiveBody(response, probe, shape, settle, resources, pending) {
+  const reply = { status: response.statusCode, rawHeaders: response.rawHeaders };
+  const gzip = shape === 'gzip' && contentEncoding(reply.rawHeaders) === 'gzip';
+  const received = boundedBody(responseLimit(probe, reply.status), 'response body', settle, !gzip);
+  response.once('close', () => {
+    if (!response.readableEnded) settle(new Error('incomplete HTTP response'));
+  });
+  if (!gzip) {
+    response.on('data', chunk => { if (pending()) received.append(chunk); });
+    response.once('end', () => {
+      if (pending()) settle(null, { ...reply, body: received.body() });
     });
-    req.setTimeout(timeout, () => req.destroy(new Error('response timed out')));
-    req.once('error', reject);
+    return;
+  }
+
+  const decoded = boundedBody(probe.artifact.length + gzipAllowance, 'decoded gzip body', settle);
+  const decoder = createGunzip();
+  resources.push(decoder);
+  const decodeError = () => settle(null, { ...reply, gzipError: true });
+  const resume = () => { if (pending()) response.resume(); };
+  decoder.on('error', decodeError);
+  decoder.on('data', chunk => { if (pending()) decoded.append(chunk); });
+  // Gzip padding can end the readable side before all input has arrived.
+  const complete = () => {
+    if (pending() && response.readableEnded && decoder.readableEnded && decoder.writableFinished) {
+      settle(null, { ...reply, body: decoded.body() });
+    }
+  };
+  decoder.once('end', complete);
+  decoder.once('finish', complete);
+  decoder.once('close', () => {
+    if (!decoder.readableEnded || !decoder.writableFinished) settle(new Error('incomplete gzip body'));
+  });
+  response.on('data', chunk => {
+    if (!pending() || !received.append(chunk)) return;
+    if (!decoder.write(chunk)) {
+      response.pause();
+      decoder.once('drain', resume);
+    }
+  });
+  response.once('end', () => {
+    if (!pending()) return;
+    if (received.size === 0) decodeError();
+    else decoder.end();
+  });
+}
+
+function readReply(target, probe, method, extra, shape, signal, requestMs) {
+  const { path } = probe;
+  const headers = { Host: target.host, Connection: 'close', 'Accept-Encoding': 'identity', ...extra };
+  if (method === 'HEAD') return readHead(target, path, headers, signal, requestMs);
+  const request = target.secure ? httpsRequest : httpRequest;
+  return requestLifecycle(requestMs, signal, (settle, resources, pending) => {
+    let gotResponse = false;
+    const req = request({ ...target.address, path, headers, method, agent: false }, response => {
+      response.on('error', settle);
+      if (!pending()) { response.destroy(); return; }
+      gotResponse = true;
+      resources.push(response);
+      try { receiveBody(response, probe, shape, settle, resources, pending); }
+      catch (error) { settle(error); }
+    });
+    resources.push(req);
+    req.on('error', settle);
+    req.once('close', () => {
+      if (!gotResponse) settle(new Error('incomplete HTTP response'));
+    });
+    req.setTimeout(timeout, () => settle(new Error('response timed out')));
     req.end();
   });
 }
@@ -121,22 +237,26 @@ function parseHead(wire) {
   throw new Error('no complete HTTP response');
 }
 
-function readHead({ address, secure }, path, headers) {
+function readHead({ address, secure }, path, headers, signal, requestMs) {
   // Node's HTTP client treats HEAD as bodyless. Read through connection close to see any illegal bytes.
-  return new Promise((resolve, reject) => {
+  return requestLifecycle(requestMs, signal, (settle, resources, pending) => {
     const socket = secure
       ? tlsConnect({ ...address, servername: isIP(address.host) ? undefined : address.host, ALPNProtocols: ['http/1.1'] })
       : tcpConnect(address);
-    const chunks = [];
+    resources.push(socket);
+    socket.on('error', settle);
+    const wire = boundedBody(headLimit, 'raw HEAD response', settle);
     socket.once(secure ? 'secureConnect' : 'connect', () => {
+      if (!pending()) return;
       const fields = Object.entries(headers).map(([name, value]) => name + ': ' + value);
       socket.write(['HEAD ' + path + ' HTTP/1.1', ...fields, '', ''].join('\r\n'));
     });
-    socket.on('data', chunk => chunks.push(chunk));
-    socket.setTimeout(timeout, () => socket.destroy(new Error('response timed out')));
-    socket.once('error', reject);
+    socket.on('data', chunk => { if (pending()) wire.append(chunk); });
+    socket.setTimeout(timeout, () => settle(new Error('response timed out')));
+    socket.once('close', () => settle(new Error('incomplete HTTP response')));
     socket.once('end', () => {
-      try { resolve(parseHead(Buffer.concat(chunks))); } catch (error) { reject(error); }
+      if (!pending()) return;
+      try { settle(null, parseHead(wire.body())); } catch (error) { settle(error); }
     });
   });
 }
@@ -156,7 +276,7 @@ const labelFor = ({ id, path }, method, { spoof, shape } = {}) =>
 const lineFor = (label, [kind, text]) => label + ' ' + (kind ? kind + ': ' : '') + text;
 
 // One request and its assertions. Returns notes in order: failures, skips and observations, never a response value.
-async function assess(probe, method, { target, staging = false, local = false, expectCountry, spoof, shape, signal } = {}) {
+async function assess(probe, method, { target, staging = false, local = false, expectCountry, spoof, shape, signal, requestMs } = {}) {
   const { path } = probe;
   const notes = [];
   const result = { notes, limited: false };
@@ -166,13 +286,14 @@ async function assess(probe, method, { target, staging = false, local = false, e
   // A browser-shaped GET sees what a visitor's browser gets, including any change the edge makes to HTML.
   const extra = shape ? { Accept: browser.accept, 'User-Agent': browser.userAgent, 'Accept-Encoding': shape } : spoof;
   try {
-    response = await readReply(target, path, method, extra, signal);
-  } catch {
-    if (signal?.aborted) result.cancelled = true;
+    response = await readReply(target, probe, method, extra, shape, signal, requestMs);
+  } catch (error) {
+    if (error === cancelled) result.cancelled = true;
+    else if (error instanceof RequestLimitError) fail(error.message);
     else fail('could not read the response');
     return result;
   }
-  const { status, rawHeaders, body } = response;
+  const { status, rawHeaders, body, gzipError } = response;
   const values = name => headerValues(rawHeaders, name);
   const header = (name, expected) => {
     const actual = values(name);
@@ -214,21 +335,15 @@ async function assess(probe, method, { target, staging = false, local = false, e
   if (probe.allow) header('Allow', probe.allow);
   if (method === 'HEAD') return result;
   const fileGet = method === 'GET' && probe.file !== undefined;
-  let content = body;
   if (shape === 'gzip') {
-    const encoding = values('Content-Encoding');
-    const token = encoding.length === 0 ? 'none' : encoding.length === 1 && encoding[0] === 'gzip' ? 'gzip' : 'other';
+    const token = contentEncoding(rawHeaders);
     notes.push(['', 'content-encoding: ' + token]);
     if (token === 'other') { fail('Content-Encoding must be absent or gzip'); return result; }
-    if (token === 'gzip') {
-      // Output past the artifact's length cannot match it, so decoding stops there.
-      try { content = gunzipSync(body, { maxOutputLength: probe.artifact.length + 1 }); }
-      catch { fail('could not decode the gzip body within the artifact\'s length'); return result; }
-    }
+    if (gzipError) { fail('could not decode the gzip body'); return result; }
   } else if (shape || fileGet) header('Content-Encoding');
-  if (probe.body === 'empty' && content.length) fail('expected an empty body');
-  if (probe.markers && !probe.markers.every(marker => content.includes(marker))) fail('body does not identify the candidate page');
-  if ((fileGet || shape) && !content.equals(probe.artifact)) fail('body differs from the artifact\'s file');
+  if (probe.body === 'empty' && body.length) fail('expected an empty body');
+  if (probe.markers && !probe.markers.every(marker => body.includes(marker))) fail('body does not identify the candidate page');
+  if ((fileGet || shape) && !body.equals(probe.artifact)) fail('body differs from the artifact\'s file');
   if (probe.body === 'policy') {
     const mode = Object.values(policy.bodies).find(candidate => body.equals(Buffer.from(candidate)));
     if (!mode) fail('unexpected policy body');
@@ -242,9 +357,18 @@ function checkCountry(expectCountry) {
   if (expectCountry !== undefined && !Object.hasOwn(policy.bodies, expectCountry)) throw new Error('Expected country must be US or non-US');
 }
 
-export async function checkLive(base, { connect, staging = false, local = false, expectCountry, candidate = dist, log = console.log } = {}) {
+function checkRequestLimit(requestMs) {
+  if (!Number.isInteger(requestMs) || requestMs < 1 || requestMs > requestLimit) {
+    throw new Error('Request limit must be an integer from 1 to 30000 milliseconds');
+  }
+}
+
+export async function checkLive(base, {
+  connect, staging = false, local = false, expectCountry, candidate = dist, log = console.log, requestMs = requestLimit,
+} = {}) {
   const target = endpoint(base, connect);
   checkCountry(expectCountry);
+  checkRequestLimit(requestMs);
   let failures = 0;
   let limited = 0;
   let reference;
@@ -252,7 +376,7 @@ export async function checkLive(base, { connect, staging = false, local = false,
   async function check(probe, method, request = {}) {
     const label = labelFor(probe, method, request);
     const fail = detail => { failures++; log(label + ' failed: ' + detail); };
-    const result = await assess(probe, method, { target, staging, local, expectCountry, ...request });
+    const result = await assess(probe, method, { target, staging, local, expectCountry, ...request, requestMs });
     for (const note of result.notes) {
       if (note[0] === 'failed') failures++;
       log(lineFor(label, note));
@@ -282,9 +406,10 @@ export async function checkLive(base, { connect, staging = false, local = false,
 // in `rounds` consecutive rounds. Sends no HEAD, spoof, gzip or policy request.
 export async function waitForCandidate(base, {
   connect, staging = false, local = false, candidate = dist, limit, interval = 5_000, rounds = 3,
-  log = console.log, now = Date.now, sleep = delay,
+  log = console.log, now = Date.now, sleep = delay, requestMs = requestLimit,
 } = {}) {
   if (!Number.isFinite(limit) || limit < 0) throw new Error('Readiness limit must be a finite non-negative number of milliseconds');
+  checkRequestLimit(requestMs);
   const target = endpoint(base, connect);
   const requests = candidateProbes(candidate).filter(probe => !['C11', 'C12'].includes(probe.id))
     .flatMap(probe => [[probe, {}], ...probe.browser ? [[probe, { shape: 'identity' }]] : []]);
@@ -307,7 +432,7 @@ export async function waitForCandidate(base, {
         started = true;
         round++;
       }
-      const { notes, cancelled } = await assess(probe, 'GET', { target, staging, local, ...request, signal });
+      const { notes, cancelled } = await assess(probe, 'GET', { target, staging, local, ...request, signal, requestMs });
       if (cancelled) break;
       finished++;
       const failures = notes.filter(([kind]) => kind === 'failed');

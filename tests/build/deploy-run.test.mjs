@@ -169,12 +169,18 @@ if (args[1] === ${JSON.stringify(options.failWrangler)}) process.exitCode = 1;
   return { run, callArgs, checkedSha, path, source, trusted, runner, candidate, state, downloadCalls, signed };
 }
 
-function checkSummary(summary, sha, code, policy, readiness = 'unavailable') {
-  for (const item of [
+function expectedSummary(sha, code, policy, readiness = 'unavailable') {
+  return 'Staging deploy\n\n' + [
     'SHA: ' + sha, 'CI run: 91', 'CI attempt: 2', 'Assets artifact: 101', 'Inventory artifact: 102',
     'Wrangler: ' + pin, 'Worker version: ' + version, 'check-live exit: ' + code, 'Readiness: ' + readiness,
     'Policy mode: ' + policy,
-  ]) assert.ok(summary.split('\n').includes('- ' + item), item);
+  ].map(item => '- ' + item + '\n').join('');
+}
+
+function checkSummary(summary, sha, code, policy, readiness) {
+  for (const line of expectedSummary(sha, code, policy, readiness).trimEnd().split('\n')) {
+    assert.ok(summary.split('\n').includes(line), line);
+  }
 }
 
 test('the handoff scopes credentials and activates only the checked uploaded version', async t => {
@@ -454,54 +460,68 @@ test('after activation every check writes a summary, failure exits 1 and rate li
   }
 });
 
+const limitLines = [
+  'C1 GET / failed: response body exceeded 145208 bytes',
+  'C1 HEAD / failed: raw HEAD response exceeded 65536 bytes',
+  'C1 GET / browser gzip failed: decoded gzip body exceeded 79673 bytes',
+  'C12 PUT /privacy/analytics-policy failed: request exceeded 30000 ms',
+];
+
 test('check-live\'s failure lines reach the job log, after which the run still writes the summary and exits 1', async t => {
   const failures = [
     'C1 GET / browser identity failed: body differs from the artifact\'s file',
     'C10 GET /intro-gate.js failed: Cache-Control must occur once with the contract value (observed 1 fields)',
+    ...limitLines,
   ];
   const { run, checkedSha } = await fixture(t, { checkCode: 1, checkOutput: failures });
   const result = await run();
   assert.equal(result.code, 1);
   assert.deepEqual(result.stdout.trimEnd().split('\n'),
     [...failures, 'check-live: 0 lines withheld', 'check-live exited with code 1; its stderr is not shown']);
-  checkSummary(result.summary, checkedSha, 1, 'unavailable');
+  assert.equal(result.summary, expectedSummary(checkedSha, 1, 'unavailable'));
   assert.match(result.stderr, /Staging hosting check failed/);
 });
 
 test('only check-live\'s own line forms are printed, within the length and line caps', async t => {
+  const last = limitLines.at(-1);
   const valid = [
     'C5 GET /_astro/new.js failed: body differs from the artifact\'s file',
     'C8 GET /nested/b.png failed: Content-Encoding must be absent (observed 2 fields)',
     'C8 GET /nested/b.png failed: could not read the response',
-    ...Array.from({ length: 1_198 }, (_, i) => 'readiness round ' + (i + 1) + ': 1 of 2 requests pass'),
+    ...Array.from({ length: 1_193 }, (_, i) => 'readiness round ' + (i + 1) + ': 1 of 2 requests pass'),
+    ...limitLines.slice(0, -1),
+    last.replace('/privacy/analytics-policy', '/privacy/' + 'a'.repeat(300 - last.length) + 'analytics-policy'),
   ];
   const refused = [
     '::error::injected', 'C1 GET /\u001b[31m failed: body differs from the artifact\'s file',
     'C1 GET /' + 'a'.repeat(293), 'readiness: candidate served after x s (3 consecutive rounds)',
   ];
   assert.equal(refused[2].length, 301);
-  const { run, checkedSha } = await fixture(t, { checkOutput: [...refused, ...valid, 'policy mode: opt-in'] });
+  assert.equal(valid.at(-1).length, 300);
+  const { run, checkedSha } = await fixture(t, { checkOutput: [...refused, ...valid, limitLines[0], 'policy mode: opt-in'] });
   const result = await run();
   assert.equal(result.code, 0, result.stderr);
   const lines = result.stdout.trimEnd().split('\n');
-  assert.deepEqual(lines, [...valid.slice(0, 1_200), 'check-live: 6 lines withheld']);
+  assert.deepEqual(lines, [...valid, 'check-live: 6 lines withheld']);
   assert.ok(!result.stdout.includes('\u001b') && !result.stdout.includes('::error::'));
   checkSummary(result.summary, checkedSha, 0, 'opt-in');
 });
 
 test('a readiness timeout writes the summary, names the limit and exits 1', async t => {
   const mismatch = 'C10 GET /intro-gate.js failed: body differs from the artifact\'s file';
-  const { run, checkedSha } = await fixture(t, { checkCode: 4, checkOutput: [
+  const checkOutput = [
     'readiness round 1: 1 of 2 requests pass', 'readiness: timed out after 300 s waiting for the candidate',
     'C1 GET / browser identity failed: body differs from the artifact\'s file',
     mismatch,
-  ] });
+    limitLines[0],
+  ];
+  const { run, checkedSha } = await fixture(t, { checkCode: 4, checkOutput });
   const result = await run();
   assert.equal(result.code, 1);
-  checkSummary(result.summary, checkedSha, 4, 'unavailable', 'timed out after 300 s');
+  assert.equal(result.summary, expectedSummary(checkedSha, 4, 'unavailable', 'timed out after 300 s'));
   assert.match(result.stderr, /^Timed out after 300 s waiting for staging to pass the readiness checks; /);
-  assert.match(result.stdout, /^check-live exited with code 4; its stderr is not shown$/m);
-  assert.ok(result.stdout.split('\n').includes(mismatch));
+  assert.deepEqual(result.stdout.trimEnd().split('\n'),
+    [...checkOutput, 'check-live: 0 lines withheld', 'check-live exited with code 4; its stderr is not shown']);
 });
 
 test('a child past its wall-clock limit has no exit code', async t => {
