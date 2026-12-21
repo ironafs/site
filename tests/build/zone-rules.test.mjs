@@ -5,6 +5,7 @@ import test from 'node:test';
 import { renderRules } from '../../tools/zone-rules.mjs';
 import { command, guard, root, temp } from '../fixtures/deploy.mjs';
 import golden from '../fixtures/staging-zone-rules.json' with { type: 'json' };
+import wwwGolden from '../fixtures/www-zone-rules.json' with { type: 'json' };
 import { cache, firewall, response, rulesetsFixture, zone } from '../fixtures/rulesets-api.mjs';
 
 const host = 'http.host eq "staging.ironafs.org"';
@@ -25,8 +26,8 @@ const foreignResponse = {
 async function fixture(t, rules) {
   const api = await rulesetsFixture(t, rules);
   const dir = temp(t);
-  const run = async mode => {
-    const result = await command(process.execPath, ['--import', guard, join(root, 'tools/zone-rules.mjs'), mode, '--zone', zone], {
+  const run = async (mode, ...flags) => {
+    const result = await command(process.execPath, ['--import', guard, join(root, 'tools/zone-rules.mjs'), mode, '--zone', zone, ...flags], {
       cwd: dir, env: api.env,
     });
     assert.ok(![marker, api.env.CLOUDFLARE_ZONE_RULES_TOKEN].some(key => (result.stdout + result.stderr).includes(key)),
@@ -39,6 +40,172 @@ async function fixture(t, rules) {
 
 test('pure renderer matches the independently specified expressions, phases and actions', () => {
   assert.deepEqual(renderRules(), golden);
+});
+
+const wwwHost = 'http.host eq "www.ironafs.org"';
+const bareHsts = {
+  ...foreignResponse, ref: 'bare-hsts', expression: '(http.host eq "ironafs.org" and http.response.code eq 308)',
+  action_parameters: headerSet({ 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload' }),
+};
+const both = () => Object.fromEntries([cache, response].map(phase => [phase, [...wwwGolden[phase], ...golden[phase]]]));
+const phaseRules = (rulesets, phase) => rulesets.get(phase).rules;
+
+test('production plan and apply add only the exact www rules before staging and a second apply writes nothing', async t => {
+  const { run, rulesets, writes } = await fixture(t, {
+    [firewall]: [foreignFirewall], [cache]: [foreignCache, ...golden[cache]], [response]: [bareHsts, ...golden[response]],
+  });
+  const previous = structuredClone(rulesets);
+  const plan = await run('plan', '--www');
+  assert.equal(plan.code, 1);
+  assert.match(plan.stdout, /ironafs-www-z4 add/);
+  assert.deepEqual(writes(), []);
+  const applied = await run('apply', '--www');
+  assert.equal(applied.code, 0, applied.stdout);
+  assert.deepEqual(writes().map(({ method, body }) => [method, body]), [
+    ['POST', { ...wwwGolden[cache][0], position: { index: 2 } }],
+    ['POST', { ...wwwGolden[response][0], position: { index: 2 } }],
+    ['POST', { ...wwwGolden[response][1], position: { index: 3 } }],
+  ]);
+  for (const phase of [cache, response]) {
+    const rules = phaseRules(rulesets, phase);
+    assert.deepEqual(rules.map(rule => rule.ref), [previous.get(phase).rules[0].ref, ...both()[phase].map(rule => rule.ref)]);
+    assert.deepEqual(rules.filter(rule => !rule.ref.startsWith('ironafs-www-')), previous.get(phase).rules);
+  }
+  assert.deepEqual(rulesets.get(firewall), previous.get(firewall));
+  for (const flags of [[], ['--www']]) assert.equal((await run('verify', ...flags)).code, 0);
+  assert.equal((await run('apply', '--www')).code, 0);
+  assert.equal(writes().length, 3);
+});
+
+test('production moves and repairs rules at the end of the prefix without moving staging', async t => {
+  const [z1, z2] = wwwGolden[response];
+  const { run, rulesets, writes } = await fixture(t, {
+    [cache]: [...wwwGolden[cache], foreignCache, ...golden[cache]],
+    [response]: [{ ...z2, enabled: false }, bareHsts, z1, ...golden[response]],
+  });
+  const previous = structuredClone(rulesets);
+  const applied = await run('apply', '--www');
+  assert.equal(applied.code, 0, applied.stdout);
+  assert.deepEqual(writes().map(({ method, body }) => [method, body]), [
+    ['PATCH', { ...wwwGolden[cache][0], position: { index: 2 } }], ['PATCH', { ...z2, position: { index: 3 } }],
+  ]);
+  for (const phase of [cache, response]) {
+    const rules = phaseRules(rulesets, phase);
+    assert.deepEqual(rules.slice(1).map(rule => rule.ref), both()[phase].map(rule => rule.ref));
+    assert.deepEqual(rules.filter(rule => !rule.ref.startsWith('ironafs-www-')),
+      previous.get(phase).rules.filter(rule => !rule.ref.startsWith('ironafs-www-')));
+  }
+});
+
+test('production rejects Z3, invalid managed identities and unresolved overlaps before writes', async t => {
+  const noindex = { ...foreignResponse, expression: wwwHost, action_parameters: headerSet({ 'x-RoBots-TaG': 'noindex' }) };
+  const z1 = wwwGolden[response][0];
+  for (const [name, phase, rule, error] of [
+    ['production Z3', response, { ...noindex, ref: 'ironafs-www-z3', enabled: false }, /ironafs-www-z3 invalid identity/],
+    ['duplicate ref', response, z1, /ironafs-www-z1 invalid identity/],
+    ['wrong phase', cache, z1, /ironafs-www-z1 invalid identity/],
+    ['missing ref', response, { ...z1, ref: undefined }, /missing managed ref/],
+    ['wrong ref', response, { ...z1, ref: 'unrelated' }, /invalid managed ref/],
+    ['foreign noindex', response, noindex, /unresolved precedence/],
+    ['lookalike OR', response, { ...noindex, expression: '(http.host eq "www.ironafs.org.example" or ' + wwwHost + ')' }, /unresolved precedence/],
+    ['lookalike operator', response, { ...noindex, expression: 'http.host contains "www.ironafs.org"' }, /unresolved precedence/],
+    ['lookalike string', response, { ...noindex, expression: String.raw`http.request.uri.path eq r#"http.host eq "other.ironafs.org""#` }, /unresolved precedence/],
+    ['overlapping cache', cache, { ...foreignCache, expression: wwwHost }, /unresolved precedence/],
+    ['foreign skip', firewall, { ...foreignFirewall, action: 'skip' }, /foreign skip/],
+  ]) await t.test(name, async t => {
+    const initial = both();
+    initial[phase] = [rule, ...(initial[phase] ?? [])];
+    const { run, writes } = await fixture(t, initial);
+    const result = await run('apply', '--www');
+    assert.match(result.stdout, error);
+    assert.equal(result.code, 2);
+    assert.deepEqual(writes(), []);
+  });
+});
+
+test('both modes accept a leading bare HSTS rule and report it after the staging block', async t => {
+  const initial = both();
+  initial[response].unshift(bareHsts);
+  const { run, rulesets, writes, stored } = await fixture(t, initial);
+  const rules = phaseRules(rulesets, response);
+  rules.unshift(stored({ ...foreignResponse, expression: 'http.host eq "www.ironafs.org.example"' }));
+  const before = structuredClone(rulesets);
+  for (const flags of [[], ['--www']]) {
+    for (const command of ['plan', 'verify', 'apply']) {
+      const result = await run(command, ...flags);
+      assert.equal(result.code, 0, result.stdout);
+    }
+  }
+  assert.deepEqual(rulesets, before);
+  rules.push(...rules.splice(1, 1));
+  const staging = await run('verify');
+  assert.equal(staging.code, 1, staging.stdout);
+  assert.match(staging.stdout, /ironafs-staging-z1 move/);
+  const production = await run('verify', '--www');
+  assert.equal(production.code, 2, production.stdout);
+  assert.match(production.stdout, /staging block/);
+  assert.deepEqual(writes(), []);
+});
+
+test('staging plan, apply and verify preserve the complete www siblings during staging repair', async t => {
+  const initial = both();
+  initial[response].push(bareHsts);
+  const { run, rulesets, writes } = await fixture(t, initial);
+  const wwwSiblings = phase => phaseRules(rulesets, phase).filter(rule => rule.ref.startsWith('ironafs-www-'));
+  const previous = [cache, response].map(phase => structuredClone(wwwSiblings(phase)));
+  for (const command of ['plan', 'verify']) assert.equal((await run(command)).code, 1);
+  assert.deepEqual(writes(), []);
+  assert.equal((await run('apply')).code, 0);
+  assert.equal((await run('verify')).code, 0);
+  assert.ok(writes().every(call => call.body.ref.startsWith('ironafs-staging-')));
+  assert.deepEqual([cache, response].map(wwwSiblings), previous);
+});
+
+test('production refuses incomplete, changed or displaced staging on initial read, refresh and read-back', async t => {
+  for (const [name, count, phase, change, error] of [
+    ['absent staging', 1, cache, rules => rules.pop(), /staging block/],
+    ['staging drift', 1, response, rules => { rules.at(-1).enabled = false; }, /staging block/],
+    ['staging displaced', 1, response, rules => rules.push(rules.shift()), /staging block/],
+    ['duplicate staging ref', 1, response, rules => rules.unshift(rules.at(-1)), /ironafs-staging-z3 invalid identity/],
+    ['staging retirement pending', 1, firewall, (rules, stored) => rules.push(stored(z5)), /staging block/],
+    ['refresh displacement', 2, cache, rules => rules.push(rules.shift()), /staging block/],
+    ['refreshed sibling version', 2, cache, rules => { rules.at(-1).version = '99'; }, /foreign rule changed or moved/],
+    ['read-back displacement', 3, cache, rules => rules.push(rules.shift()), /staging block/],
+    ['read-back sibling version', 3, cache, rules => { rules.at(-1).version = '99'; }, /foreign rule changed or moved/],
+  ]) await t.test(name, async t => {
+    const { run, hooks, writes, reads, stored } = await fixture(t, { ...both(), [firewall]: [foreignFirewall] });
+    hooks.onRead = (current, result, read) => {
+      if (current === phase && read === count) change(result.rules, stored);
+      return result;
+    };
+    const result = await run('apply', '--www');
+    assert.match(result.stdout, error);
+    assert.equal(result.code, count === 3 || name.includes('version') ? 1 : 2);
+    assert.deepEqual(writes(), []);
+    if (count > 1) assert.equal(reads.get(phase), count);
+  });
+});
+
+test('production stops after a partial write and retries around untouched staging and foreign rules', async t => {
+  const { run, hooks, rulesets, writes } = await fixture(t, {
+    ...golden, [response]: [bareHsts, ...golden[response]],
+  });
+  const previous = structuredClone(rulesets);
+  hooks.beforeCall = call => call.method === 'POST' && call.body?.ref === 'ironafs-www-z2' ? [429, 991, marker] : undefined;
+  const failed = await run('apply', '--www');
+  assert.match(failed.stdout, /HTTP 429, code 991/);
+  assert.equal(failed.code, 1);
+  assert.deepEqual(writes().map(call => call.body.ref), ['ironafs-www-z4', 'ironafs-www-z1', 'ironafs-www-z2']);
+  assert.equal((await run('verify', '--www')).code, 1);
+  hooks.beforeCall = () => {};
+  assert.equal((await run('apply', '--www')).code, 0);
+  assert.equal((await run('verify', '--www')).code, 0);
+  assert.equal((await run('verify')).code, 0);
+  assert.equal((await run('apply', '--www')).code, 0);
+  assert.deepEqual(writes().map(call => call.body.ref), ['ironafs-www-z4', 'ironafs-www-z1', 'ironafs-www-z2', 'ironafs-www-z2']);
+  for (const phase of [cache, response]) {
+    assert.deepEqual(phaseRules(rulesets, phase).filter(rule => !rule.ref.startsWith('ironafs-www-')), previous.get(phase).rules);
+  }
 });
 
 test('plan and verify are GET-only and detect every projected field and order', async t => {

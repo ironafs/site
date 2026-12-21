@@ -11,11 +11,14 @@ const phases = {
 const managed = new Map([['Z1', 'response'], ['Z2', 'response'], ['Z3', 'response'], ['Z4', 'request']]
   .map(([id, phase]) => ['ironafs-staging-' + id.toLowerCase(), phases[phase]]));
 const retired = new Map([['ironafs-staging-z5', phases.firewall]]);
-const ownedRefs = [...managed.keys(), ...retired.keys()];
+const stagingScope = { host: staging, key: 'staging', descriptionPrefix: 'IronAFS staging ', managed, retired };
+const wwwScope = {
+  host: 'www.ironafs.org', key: 'www', descriptionPrefix: 'IronAFS www ', retired: new Map(),
+  managed: new Map([['ironafs-www-z1', phases.response], ['ironafs-www-z2', phases.response], ['ironafs-www-z4', phases.request]]),
+};
 const fields = ['ref', 'description', 'expression', 'action', 'action_parameters', 'enabled'];
 const idPattern = /^[0-9a-f]{32}$/;
 const safeId = rule => typeof rule.id === 'string' && idPattern.test(rule.id) ? rule.id : '<unprintable>';
-const descriptionPrefix = 'IronAFS staging ';
 const apiOrigin = 'https://api.cloudflare.com';
 const absent = Symbol('absent entry point');
 
@@ -28,16 +31,16 @@ function predicates({ path, statuses, except }) {
   return conditions;
 }
 
-export function renderRules() {
+export function renderRules(scope = stagingScope) {
   const byPhase = Object.fromEntries(Object.values(phases).map(phase => [phase, []]));
-  for (const rule of zoneRules.filter(rule => rule.hosts.includes(staging))) {
-    const ref = 'ironafs-staging-' + rule.id.toLowerCase();
-    if (!managed.has(ref)) continue;
+  for (const rule of zoneRules.filter(rule => rule.hosts.includes(scope.host))) {
+    const ref = 'ironafs-' + scope.key + '-' + rule.id.toLowerCase();
+    if (!scope.managed.has(ref)) continue;
     const phase = phases[rule.phase];
-    if (managed.get(ref) !== phase || rule.hosts.length !== 1) throw new Error('Invalid managed rule definition');
+    if (scope.managed.get(ref) !== phase || rule.hosts.length !== 1) throw new Error('Invalid managed rule definition');
     const host = 'http.host eq ' + JSON.stringify(rule.hosts[0]);
     const rendered = {
-      ref, description: descriptionPrefix + rule.id,
+      ref, description: scope.descriptionPrefix + rule.id,
       expression: '(' + [host, ...predicates(rule.when)].join(' and ') + ')',
       enabled: true,
     };
@@ -51,7 +54,7 @@ export function renderRules() {
     }
     byPhase[phase].push(rendered);
   }
-  if (Object.values(byPhase).flat().length !== managed.size) throw new Error('Incomplete managed rule definitions');
+  if (Object.values(byPhase).flat().length !== scope.managed.size) throw new Error('Incomplete managed rule definitions');
   return byPhase;
 }
 
@@ -89,12 +92,12 @@ function cloudflare(zone, token, base) {
   };
 }
 
-const owned = ref => managed.has(ref) || retired.has(ref);
-const foreignRules = rules => rules.filter(rule => !owned(rule.ref));
+const ownedPhase = (scope, ref) => scope.managed.get(ref) ?? scope.retired.get(ref);
+const foreignRules = (rules, scope) => rules.filter(rule => !ownedPhase(scope, rule.ref));
 const differs = (current, desired) => fields.filter(field => !isDeepStrictEqual(
   field === 'enabled' && !Object.hasOwn(current, field) ? true : current[field], desired[field]));
 
-function excludesStaging(expression) {
+function excludesHost(expression, hostname) {
   const clauses = [];
   let depth = 0;
   let start = 0;
@@ -113,7 +116,7 @@ function excludesStaging(expression) {
       if (depth < 0) return false;
       if (depth === 0 && outer) {
         // A pair enclosing the entire expression may hide its top-level operators.
-        if (index === expression.length - 1) return excludesStaging(expression.slice(1, -1).trim());
+        if (index === expression.length - 1) return excludesHost(expression.slice(1, -1).trim(), hostname);
         outer = false;
       }
     } else if (depth === 0) {
@@ -125,22 +128,22 @@ function excludesStaging(expression) {
   if (depth !== 0) return false;
   if (clauses.length) {
     clauses.push(expression.slice(start).trim());
-    return clauses.some(excludesStaging);
+    return clauses.some(clause => excludesHost(clause, hostname));
   }
   const host = /^http\.host\s+eq\s+"([a-z0-9.-]+)"$/i.exec(expression);
-  return host !== null && host[1].toLowerCase() !== staging;
+  return host !== null && host[1].toLowerCase() !== hostname;
 }
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function assertPrecedenceIsResolvable(phase, rule, desired) {
+function assertPrecedenceIsResolvable(phase, rule, desired, scope) {
   if (phase === phases.firewall) {
     if (rule.action === 'skip') throw new RulesError(phase + ' ' + safeId(rule) + ' foreign skip', 2);
     return;
   }
   if (rule.enabled === false) return;
   const expression = typeof rule.expression === 'string' ? rule.expression.trim() : '';
-  if (excludesStaging(expression)) return;
+  if (excludesHost(expression, scope.host)) return;
   const unresolved = () => { throw new RulesError(phase + ' ' + safeId(rule) + ' unresolved precedence', 2); };
   const matching = desired.filter(item => item.expression === expression || item.expression.slice(1, -1) === expression);
   if (phase === phases.request) {
@@ -154,44 +157,50 @@ function assertPrecedenceIsResolvable(phase, rule, desired) {
   const names = Object.keys(headers).map(name => name.toLowerCase());
   const modified = matching
     .flatMap(item => Object.keys(item.action_parameters.headers).map(name => name.toLowerCase()));
-  const controlled = new Set(['set-cookie', 'location', 'content-type', 'allow',
+  const controlled = new Set(['set-cookie', 'location', 'content-type', 'allow', 'x-robots-tag',
     ...desired.flatMap(item => Object.keys(item.action_parameters.headers).map(name => name.toLowerCase()))]);
   // A later set supersedes a known overlapping rewrite only for requests on which it runs.
   if (names.some(name => controlled.has(name) && !modified.includes(name))) unresolved();
 }
 
-function inspect(phase, state, desired, log, notice = false) {
+function inspect(phase, state, desired, log, notice = false, scope = stagingScope) {
   const refs = new Set();
   for (const rule of state.rules) {
-    const ref = ownedRefs.find(ref => ref === rule.ref);
-    if (ref !== undefined) {
-      if ((managed.get(ref) ?? retired.get(ref)) !== phase || refs.has(ref)) {
+    const ref = rule.ref;
+    const expectedPhase = ownedPhase(scope, ref);
+    if (expectedPhase !== undefined) {
+      if (expectedPhase !== phase || refs.has(ref)) {
         throw new RulesError(phase + ' ' + ref + ' invalid identity', 2);
       }
       if (safeId(rule) === '<unprintable>') throw new RulesError(phase + ' ' + ref + ' invalid rule id');
       refs.add(ref);
     } else {
-      if (!rule.ref && typeof rule.description === 'string' && rule.description.startsWith(descriptionPrefix)) {
-        throw new RulesError(phase + ' ' + safeId(rule) + ' missing managed ref', 2);
+      if (scope === wwwScope && typeof ref === 'string' && ref.startsWith('ironafs-www-')) {
+        const label = ref === 'ironafs-www-z3' ? ref : safeId(rule);
+        throw new RulesError(phase + ' ' + label + ' invalid identity', 2);
+      }
+      if (typeof rule.description === 'string' && rule.description.startsWith(scope.descriptionPrefix)) {
+        if (!ref) throw new RulesError(phase + ' ' + safeId(rule) + ' missing managed ref', 2);
+        if (scope === wwwScope) throw new RulesError(phase + ' ' + safeId(rule) + ' invalid managed ref', 2);
       }
       if (notice) log(phase + ' foreign rule ' + safeId(rule));
-      assertPrecedenceIsResolvable(phase, rule, desired);
+      assertPrecedenceIsResolvable(phase, rule, desired, scope);
     }
   }
 }
 
-function ordered(rules, desired) {
-  const active = rules.filter(rule => !retired.has(rule.ref));
+function ordered(rules, desired, scope) {
+  const active = rules.filter(rule => !scope.retired.has(rule.ref));
   const present = desired.filter(want => active.some(rule => rule.ref === want.ref));
   const block = active.slice(active.length - present.length);
   return present.every((want, i) => want.ref === block[i].ref && want.ref === desired[i].ref);
 }
 
-function planPhase(phase, state, desired, log) {
+function planPhase(phase, state, desired, log, scope = stagingScope) {
   const add = [];
   const change = [];
-  const remove = state.rules.filter(rule => retired.has(rule.ref));
-  const move = !ordered(state.rules, desired);
+  const remove = state.rules.filter(rule => scope.retired.has(rule.ref));
+  const move = !ordered(state.rules, desired, scope);
   for (const want of desired) {
     const current = state.rules.find(rule => rule.ref === want.ref);
     if (!current) {
@@ -206,7 +215,7 @@ function planPhase(phase, state, desired, log) {
     }
     if (move) log(phase + ' ' + want.ref + ' move (order)');
   }
-  for (const ref of retired.keys()) if (remove.some(rule => rule.ref === ref)) log(phase + ' ' + ref + ' retire');
+  for (const ref of scope.retired.keys()) if (remove.some(rule => rule.ref === ref)) log(phase + ' ' + ref + ' retire');
   return { move, changed: Boolean(add.length || change.length || remove.length || move), change, remove };
 }
 
@@ -268,40 +277,59 @@ function preserveForeign(phase, before, after) {
 
 export async function zoneRulesCommand(args, { env = process.env, log = console.log } = {}) {
   try {
-    const [command, flag, zone, ...extra] = args;
+    const [command, flag, zone, target, ...extra] = args;
     if (!['plan', 'apply', 'verify'].includes(command) || flag !== '--zone' ||
-      !idPattern.test(zone ?? '') || extra.length) throw new RulesError('Usage: zone-rules.mjs plan|apply|verify --zone ZONE_ID');
+      !idPattern.test(zone ?? '') || (target !== undefined && target !== '--www') || extra.length) {
+      throw new RulesError('Usage: zone-rules.mjs plan|apply|verify --zone ZONE_ID [--www]');
+    }
     if (!env.CLOUDFLARE_ZONE_RULES_TOKEN) throw new RulesError('Zone rules token is required');
-    const desired = renderRules();
+    const scope = target === '--www' ? wwwScope : stagingScope;
+    const desired = renderRules(scope);
+    const stagingDesired = scope === wwwScope ? renderRules() : undefined;
     const api = cloudflare(zone, env.CLOUDFLARE_ZONE_RULES_TOKEN, env.ZONE_RULES_API_URL ?? apiOrigin);
+
+    function inspectPhase(phase, state, notice = false) {
+      inspect(phase, state, desired[phase], log, notice, scope);
+      if (!stagingDesired) return state;
+
+      const block = stagingDesired[phase];
+      inspect(phase, state, block, log);
+      const end = state.rules.length - block.length;
+      if (end < 0 || state.rules.some(rule => retired.has(rule.ref)) ||
+        block.some((want, i) => differs(state.rules[end + i], want).length)) {
+        throw new RulesError(phase + ' staging block must be complete, current and last', 2);
+      }
+      return { ...state, rules: state.rules.slice(0, end) };
+    }
+
     const initial = new Map();
     let changed = false;
     for (const phase of Object.keys(desired)) initial.set(phase, await readPhase(api, phase));
     for (const [phase, wants] of Object.entries(desired)) {
-      const state = initial.get(phase);
-      inspect(phase, state, wants, log, true);
-      changed = planPhase(phase, state, wants, log).changed || changed;
+      const prefix = inspectPhase(phase, initial.get(phase), true);
+      changed = planPhase(phase, prefix, wants, log, scope).changed || changed;
     }
     if (command !== 'apply') return changed ? 1 : 0;
 
     const refreshed = new Map();
     for (const [phase, wants] of Object.entries(desired)) {
       const state = await readPhase(api, phase);
-      inspect(phase, state, wants, log);
-      preserveForeign(phase, foreignRules(initial.get(phase).rules), foreignRules(state.rules));
+      const prefix = inspectPhase(phase, state);
+      preserveForeign(phase, foreignRules(initial.get(phase).rules, scope), foreignRules(state.rules, scope));
       refreshed.set(phase, state);
-      await applyPhase(api, phase, state, wants, planPhase(phase, state, wants, log));
+      await applyPhase(api, phase, prefix, wants, planPhase(phase, prefix, wants, log, scope));
     }
     changed = false;
     for (const [phase, wants] of Object.entries(desired)) {
       const state = await readPhase(api, phase);
-      try { inspect(phase, state, wants, log); }
+      let prefix;
+      try { prefix = inspectPhase(phase, state); }
       catch (error) {
         if (error instanceof RulesError) throw new RulesError(error.message);
         throw error;
       }
-      preserveForeign(phase, foreignRules(refreshed.get(phase).rules), foreignRules(state.rules));
-      changed = planPhase(phase, state, wants, log).changed || changed;
+      preserveForeign(phase, foreignRules(refreshed.get(phase).rules, scope), foreignRules(state.rules, scope));
+      changed = planPhase(phase, prefix, wants, log, scope).changed || changed;
     }
     return changed ? 1 : 0;
   } catch (error) {
