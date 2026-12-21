@@ -16,8 +16,6 @@ const pin = '4.0.123';
 const inputs = ['wrangler.jsonc', 'worker/index.mjs', 'src/hosting/headers.mjs', 'src/hosting/policy.mjs'];
 const baseAssets = { _headers: 'headers', 'index.html': 'page' };
 const served = 'readiness: candidate served after 12 s (3 consecutive rounds)';
-// One-time production creation.
-const creationVersionLine = 'Current Version ID: ' + version;
 const childPaths = {
   wrangler: 'tools/deploy/node_modules/wrangler/bin/wrangler.js',
   check: 'tools/check-live.mjs',
@@ -140,13 +138,6 @@ console.error('child diagnostic');
   write(join(trusted, childPaths.wrangler), recording + `
 if (args[1] === 'upload') console.log(${JSON.stringify(options.versionLine ?? 'Worker Version ID: ' + version)});
 if (args[1] === ${JSON.stringify(options.failWrangler)}) process.exitCode = 1;
-// One-time production creation.
-if (args[0] === 'deploy') {
-  const assert = require('node:assert/strict');
-  assert.deepEqual(args, ['deploy', '--config', path.join(process.cwd(), 'wrangler.json'), '--message', ${JSON.stringify(checkedSha)}]);
-  console.log(${JSON.stringify(options.creationOutput ?? creationVersionLine)});
-  process.exitCode = ${options.creationCode ?? 0};
-}
 `);
   write(join(trusted, childPaths.check), "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\n" +
     recording + 'for (const line of ' + JSON.stringify(options.checkOutput ?? [served, 'policy mode: opt-in']) +
@@ -571,14 +562,19 @@ test('production selector still requires the full checked CI identity', async t 
   assert.match(result.stderr, /identity|SHA/i);
 });
 
-test('production uses the independent golden config and exact public checker arguments', async t => {
+test('production uploads and activates the checked version with the golden config and exact public checker arguments', async t => {
   const { run, callArgs, candidate, checkedSha, trusted, source, state } = await fixture(t);
   const result = await run(['--production', ...callArgs]);
   const config = join(candidate, 'wrangler.json');
   assert.ok(existsSync(config), result.stderr);
   assert.deepEqual(JSON.parse(readFileSync(config, 'utf8')), productionGolden);
   assert.equal(result.code, 0, result.stderr);
-  const check = result.calls.at(-1);
+  assert.deepEqual(result.calls.slice(0, -1).map(call => call.args), [
+    ['versions', 'upload', '--config', config, '--tag', checkedSha, '--message', checkedSha],
+    ['versions', 'deploy', version + '@100%', '--yes', '--config', config, '--message', checkedSha],
+  ]);
+  const [upload, activate, check] = result.calls;
+  for (const call of [upload, activate]) assert.equal(call.entry, join(trusted, childPaths.wrangler));
   assert.equal(check.entry, join(trusted, childPaths.check));
   assert.deepEqual(check.args, ['https://www.ironafs.org', '--candidate', join(candidate, 'assets'), '--wait', '300']);
   assert.deepEqual(check.names, ['PATH']);
@@ -587,9 +583,34 @@ test('production uses the independent golden config and exact public checker arg
   assert.deepEqual(state.calls.map(call => call.path), [
     ...lookup, '/actions/artifacts/101/zip', '/actions/artifacts/102/zip', ...lookup, ...lookup,
   ]);
-  for (const line of expectedSummary(checkedSha, 0, 'opt-in', 'served after 12 s').replace('Staging deploy', 'Production deploy').trimEnd().split('\n')) {
-    assert.ok(result.summary.split('\n').includes(line), line);
-  }
+  assert.equal(result.summary, expectedSummary(checkedSha, 0, 'opt-in', 'served after 12 s').replace('Staging deploy', 'Production deploy'));
+});
+
+test('production leaves the uploaded version inactive when the CI identity changes after upload', async t => {
+  const { run, callArgs } = await fixture(t, {
+    duringLookup(state, { lookup }) {
+      if (lookup === 3) state.artifacts[1].id++;
+    },
+  });
+  const result = await run(['--production', ...callArgs]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Candidate CI identity changed/);
+  assert.equal(result.summary, '');
+  assert.deepEqual(result.calls.map(call => call.args.slice(0, 2)), [['versions', 'upload']]);
+});
+
+test('production reports the uploaded version when activation fails', async t => {
+  const { run, callArgs, checkedSha } = await fixture(t, { failWrangler: 'deploy' });
+  const result = await run(['--production', ...callArgs]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Wrangler activation failed/);
+  assert.deepEqual(result.calls.map(call => call.args.slice(0, 2)), [['versions', 'upload'], ['versions', 'deploy']]);
+  assert.equal(result.summary, [
+    'Production deploy', '', '- SHA: ' + checkedSha, '- CI run: 91', '- CI attempt: 2',
+    '- Assets artifact: 101', '- Inventory artifact: 102', '- Wrangler: ' + pin,
+    '- Worker version: ' + version,
+    '- Activation result is unknown. Check the active version in the Cloudflare dashboard.', '',
+  ].join('\n'));
 });
 
 test('production copies the checked compatibility date into its generated config', async t => {
@@ -643,78 +664,6 @@ test('production records checker failures and filters diagnostics without turnin
         .replace('Staging deploy', 'Production deploy').trimEnd().split('\n')) assert.ok(result.summary.split('\n').includes(line), line);
     });
   }
-});
-
-// One-time production creation.
-test('production creation calls top-level deploy once with the SHA message and never uploads a separate version', async t => {
-  const { run, callArgs, checkedSha, candidate } = await fixture(t);
-  const result = await run(['--production', ...callArgs]);
-  assert.deepEqual(result.calls[0]?.args, ['deploy', '--config', join(candidate, 'wrangler.json'), '--message', checkedSha]);
-  assert.equal(result.code, 0, result.stderr);
-  assert.equal(result.calls.length, 2);
-  assert.deepEqual(result.calls[0].names, ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN', 'HOME', 'PATH', 'WRANGLER_SEND_METRICS']);
-  assert.equal(result.calls[0].credentials, true);
-  assert.equal(result.calls[0].metrics, 'false');
-});
-
-test('production creation rejects unsupported operation and Wrangler arguments before candidate checks', async t => {
-  const { run, callArgs, state } = await fixture(t);
-  for (const extra of [['--create'], ['--message', 'm'], ['--tag', 't'], ['--config', 'alternate.json']]) {
-    const result = await run(['--production', ...callArgs, ...extra]);
-    assert.equal(result.code, 1);
-    assert.match(result.stderr, /Invalid deployment argument/);
-    assert.deepEqual(result.calls, []);
-  }
-  assert.deepEqual(state.calls, []);
-});
-
-test('production creation requires one valid UUID under the top-level deploy label', async t => {
-  for (const [name, creationOutput] of [
-    ['upload label only', 'Worker Version ID: ' + version],
-    ['malformed', 'Current Version ID: ' + apiToken],
-    ['ambiguous', creationVersionLine + '\n' + creationVersionLine],
-    ['valid and malformed', creationVersionLine + '\nCurrent Version ID: malformed'],
-  ]) {
-    await t.test(name, async t => {
-      const { run, callArgs } = await fixture(t, { creationOutput });
-      const result = await run(['--production', ...callArgs]);
-      assert.match(result.stderr, /creation.*uncertain.*dashboard/i);
-      assert.equal(result.code, 1);
-      assert.deepEqual(result.calls.map(call => call.args[0]), ['deploy']);
-      assert.match(result.summary, /creation.*uncertain.*dashboard/i);
-      assert.doesNotMatch(result.summary, /Worker version:/);
-    });
-  }
-});
-
-test('production creation records the version and CI identity before a failed post-creation recheck', async t => {
-  let atRecheck;
-  const { run, callArgs, checkedSha } = await fixture(t, {
-    duringLookup(state, { lookup, runner }) {
-      if (lookup !== 3) return;
-      atRecheck = readFileSync(join(runner, 'summary'), 'utf8');
-      state.artifacts[1].id++;
-    },
-  });
-  const result = await run(['--production', ...callArgs]);
-  assert.ok(atRecheck, 'creation summary must already exist at the third identity check');
-  assert.equal(result.summary, atRecheck);
-  assert.equal(result.code, 1);
-  assert.match(result.stderr, /Candidate CI identity changed/);
-  assert.deepEqual(result.calls.map(call => call.args[0]), ['deploy']);
-  for (const line of ['SHA: ' + checkedSha, 'CI run: 91', 'CI attempt: 2', 'Assets artifact: 101',
-    'Inventory artifact: 102', 'Wrangler: ' + pin, 'Worker version: ' + version]) assert.ok(atRecheck.split('\n').includes('- ' + line), line);
-});
-
-test('a failed production creation reports uncertainty even when Wrangler has printed a UUID', async t => {
-  const { run, callArgs } = await fixture(t, { creationCode: 1 });
-  const result = await run(['--production', ...callArgs]);
-  assert.match(result.stderr, /creation.*uncertain.*dashboard/i);
-  assert.equal(result.code, 1);
-  assert.deepEqual(result.calls.map(call => call.args[0]), ['deploy']);
-  assert.match(result.summary, /creation.*uncertain.*dashboard/i);
-  assert.ok(result.summary.split('\n').includes('- Worker version: ' + version));
-  assert.doesNotMatch(result.summary, /check-live exit:/);
 });
 
 async function dryRunFixture(t, expected, args) {

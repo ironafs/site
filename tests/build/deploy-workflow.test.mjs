@@ -99,24 +99,24 @@ test('the isolated install runs no scripts and only the deploy command receives 
   assert.equal(JSON.stringify(publish).match(/secrets\./gi).length, 2);
 });
 
-// One-time production creation.
-test('production creation is visibly named and only accepts a required SHA dispatch', () => {
+test('the permanent production workflow only accepts a required SHA dispatch', () => {
   const production = productionWorkflow();
-  assert.equal(production.name, 'create production once');
+  assert.equal(production.name, 'deploy production');
+  assert.deepEqual(Object.keys(production).sort(), Object.keys(workflow).sort());
   assert.deepEqual(production.on, { workflow_dispatch: { inputs: { sha: { type: 'string', required: true } } } });
   assert.deepEqual(production.permissions, {});
   assert.deepEqual(Object.keys(production.jobs).sort(), ['deploy', 'identify']);
   assert.deepEqual(production.jobs.identify, identify);
 });
 
-test('production creation is gated and serialized separately from staging', () => {
+test('production deploy is gated and serialized separately from staging', () => {
   const job = productionWorkflow().jobs.deploy;
   assert.equal(job.environment, 'production');
   assert.deepEqual(job.concurrency, { group: 'deploy-production', 'cancel-in-progress': false });
   for (const key of ['runs-on', 'timeout-minutes', 'permissions', 'needs']) assert.deepEqual(job[key], deploy[key]);
 });
 
-test('production creation refuses reruns before checkout', async () => {
+test('production deploy refuses reruns before checkout', async () => {
   const first = productionWorkflow().jobs.deploy.steps[0];
   assert.deepEqual(first, deploy.steps[0]);
   for (const ATTEMPT of ['1', '2', '11', '', '01']) {
@@ -125,12 +125,12 @@ test('production creation refuses reruns before checkout', async () => {
   }
 });
 
-test('production creation uses the same pinned checkouts, Node and isolated install', () => {
+test('production deploy uses the same pinned checkouts, Node and isolated install', () => {
   const { steps } = productionWorkflow().jobs.deploy;
   assert.deepEqual(steps.slice(1, -1), deploy.steps.slice(1, -1));
 });
 
-test('production creation passes all five identity fields and secrets only to the final step', () => {
+test('production workflow has only the checked deploy path with all five identity fields and final-step secrets', () => {
   const production = productionWorkflow();
   const step = production.jobs.deploy.steps.at(-1);
   const withoutPublish = JSON.stringify(production, (_, value) => value === step ? undefined : value);

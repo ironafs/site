@@ -286,12 +286,15 @@ promoting a verified version or deploying a reviewed correction from `main`.
 
 ## The permanent production workflow
 
-After the replacement PR lands, `.github/workflows/deploy-production.yml`
+The `deploy production` workflow in `.github/workflows/deploy-production.yml`
 uses the staging workflow's two jobs, action pins, single required `sha`
 dispatch input, read-only permissions and 5- and 15-minute job limits. The
 deploy job uses `production` and the `deploy-production` concurrency
 group with `cancel-in-progress: false`. Its first step refuses reruns.
 Retry through a fresh dispatch of the current `main` head.
+
+A temporary workflow created the production Worker once. The permanent
+workflow replaces it. The creation evidence is in the tracking record.
 
 The job calls `deploy.mjs --production` with the same five identity
 arguments and retains both checked-out trees, disabled credential
@@ -318,17 +321,16 @@ after five minutes against the same verified artifact and recover if it
 still fails. A signal or unfinished check fails the job and requires
 inspection of the active version.
 
-**S2 exception before switching `www`.** Initial creation and a pre-switch
-corrective deploy check the existing public site. Its neutral privacy
-paragraph differs from the Cloudflare candidate, so exact browser-shaped
+**S2 exception for pre-switch corrective deploys.** Before switching
+`www`, a corrective deploy checks the existing public site. Its neutral
+privacy paragraph differs from the Cloudflare candidate, so exact browser-shaped
 privacy page readiness is expected to time out with checker exit 4. The
 job stays red. Proceed to rehearsal only after preparation, identity
 and activation checks passed, the summary records the version UUID and all
 five CI identity fields, the dashboard shows that UUID active at 100%,
 and direct public checks confirm the existing site's neutral privacy page.
-Rehearsal must pass against that exact version and CI artifact. Keep
-one-time creation evidence in the tracking record. After switching `www`,
-the sole exception is a corrective deployment under the
+Rehearsal must pass against that exact version and CI artifact. After
+switching `www`, the sole exception is a corrective deployment under the
 [emergency policy block](#emergency-policy-block).
 
 ## Analytics on staging
@@ -505,12 +507,10 @@ switching, use [production recovery](#production-recovery).
    normally disabled emergency block. Use disjoint copies of Z1, Z2 and
    Z4 for the temporary rehearsal hostname and place them before the
    managed blocks. Verify both managed targets and delete the rules token.
-3. **Verify the initial version.** Hold merges during the initial dispatch.
-   The owner disables `create production once` immediately after the
-   attempt, including if it fails. Record the approved initial
-   deployment's evidence in the tracking record and apply the pre-switch
-   S2 conditions. Confirm the version UUID active at 100%, disabled
-   previews and observability, and absence of a production binding.
+3. **Verify the version for rehearsal.** Use the initial version recorded
+   in the tracking record or the corrected version verified under the
+   pre-switch S2 conditions. Confirm the version UUID active at 100%,
+   disabled previews and observability, and absence of a production binding.
    Download its asset and inventory artifacts by ID and verify the
    candidate.
 4. **Rehearse on `preflight.ironafs.org`.** Confirm the name is unused.
@@ -543,19 +543,20 @@ switching, use [production recovery](#production-recovery).
    independent recursive resolvers. Run the bare redirect checks
    through confirmed proxied Cloudflare addresses. Then
    [retire the origin immediately](#retire-the-origin-immediately).
-7. **Prove the permanent workflow.** Merge the reviewed replacement
-   that removes creation, wait for green push CI on the resulting
-   head, and re-enable the permanent workflow. Approve and dispatch
-   a fresh deploy. Require an active new version, checker exit 0 and
-   intact routing and redirects. Confirm that the preceding verified
-   version has a **Promote version** control and record the new CI and
-   version identity.
+7. **Prove the permanent workflow.** Wait for green push CI on the
+   current `main` head and re-enable `deploy production` if it is still
+   disabled. The owner approves the SHA in chat, dispatches it and clears
+   the production environment gate. Require the new version active at
+   100%, checker exit 0 and intact routing and redirects. Confirm that
+   the preceding verified version has a **Promote version** control and
+   record the new CI and version identity. Repeat the manual checks when
+   required under [Regional and cache checks](#regional-and-cache-checks).
 
-If rehearsal or activation fails after the initial version exists, merge
-the replacement before any corrective production deployment. After the
-last required merge, wait for green push CI and re-enable the permanent
-workflow before dispatching. Rehearse the corrected version before
-switching or use production recovery once switched.
+If rehearsal or activation fails, merge the reviewed correction and
+wait for green push CI on the final `main` head. Re-enable the production
+workflow if disabled before dispatching. Before switching, apply the
+pre-switch S2 exception and rehearse the corrected version. After
+switching, use production recovery.
 
 ### Regional and cache checks
 
@@ -621,9 +622,8 @@ answer promptly. Otherwise enable the block and confirm policy requests
 return 403 while pages and assets remain healthy. Existing explicit
 grants still apply. This control contains incorrect defaults only.
 
-Keep the block enabled through the corrective deploy. If creation code
-is still present, merge its replacement, then wait for green push CI on
-the final corrected head. Re-enable the permanent workflow before
+Keep the block enabled through the corrective deploy. Wait for green
+push CI on the final corrected head. Re-enable the production workflow before
 dispatch if needed. A checker exit 1 permits unblocking only when all
 of the following are verified.
 
@@ -711,9 +711,9 @@ The failure each guards against is reproduced in a test first.
   not finish)` to the summary and fails the run; exit 3 warns;
   `--dry-run` needs no credential; neither the token nor the account id
   appears in any output. Production cases cover strict target selection,
-  the generated configuration, the exact public checker command and
-  credential-free dry runs for both targets. Creation cases cover the
-  Wrangler command, version parsing and summary before the identity recheck.
+  the generated configuration, the exact version upload and activation
+  commands, the post-upload identity check, the public checker command and
+  the deploy summary. Both targets have credential-free dry-run tests.
 - **The deploy workflow files** (parsed): only `workflow_dispatch` with
   a required SHA; `permissions: {}` at the top; no `${{ }}` inside any
   `run:` line; each deploy job uses its own protected environment and
@@ -721,8 +721,8 @@ The failure each guards against is reproduced in a test first.
   refuses `run_attempt` other than 1; both Cloudflare values come from
   `secrets.` and appear only in `deploy.mjs`'s step; every checkout has
   `persist-credentials: false`; the candidate checkout's `ref` is
-  `identify`'s `sha` output. The production workflow passes `--production`
-  with the same five identity arguments.
+  `identify`'s `sha` output. The production workflow has one deploy path,
+  which passes `--production` with the same five identity arguments.
 - **Analytics:** a unit test of the host allowlist (`www.ironafs.org`,
   `127.0.0.1` and `localhost` are eligible). It checks staging, the bare
   name, a lookalike hostname and an empty hostname as exclusions. In
