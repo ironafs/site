@@ -26,7 +26,7 @@ const types = {
   '.json': 'application/json; charset=utf-8',
 };
 
-// Caddy encodes text responses in production. The network budgets should see comparable transfer sizes.
+// The browser network budgets use the former origin's Caddy baseline for compressed text responses.
 const compressible = new Set(['.html', '.js', '.css', '.svg', '.xml', '.txt', '.json']);
 
 function acceptsGzip(header = '') {

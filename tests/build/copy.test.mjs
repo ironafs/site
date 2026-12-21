@@ -250,6 +250,14 @@ test('the privacy policy includes the regional check, choices and rights', () =>
   assert.ok(visibleText(page).includes('Each cookie is set to expire within 30 days. Starting a new analytics session can set a fresh session cookie.'));
 });
 
+test('the privacy policy publishes the approved Cloudflare disclosure and review date', () => {
+  const page = read('privacy/index.html');
+  const hosting = /<h2 id="hosting">[^<]*<\/h2>\s*<p>([\s\S]*?)<\/p>/.exec(page);
+  assert.ok(hosting);
+  assert.equal(visibleText(hosting[1]), 'Cloudflare serves this site and receives your IP address. If you have no saved analytics choice and Global Privacy Control is off, the page makes one extra request. Cloudflare estimates your country from your IP address. Our Worker returns only whether analytics is on by default, never your country. The page keeps that answer only for the current page. The Worker sets no cookies and keeps no routine access log.');
+  assert.match(page, /<time datetime="2026-12-21">2026-12-21<\/time>/);
+});
+
 test('the protocol explainer has its own section, with the name explanation in Rust', () => {
   const what = section('what');
   assert.ok(what.includes("AFS (the Andrew File System) is a distributed file system that has been used by universities, research labs and companies, including large financial firms. A cell is a group of AFS servers managed together; clients reach a cell's files under /afs/<cell-name> and cache the files they fetch."));

@@ -3,14 +3,10 @@
 
 # Deploying the site
 
-Class S. This is how the site reaches `staging.ironafs.org`, and the
-checks that must pass before production (Part B, class R) is designed. The
-code, the policy Worker, the response contract and the checker's
-assertions are in `docs/hosting.md`.
-
-One section is one-time: "Checks before production". Once the checks
-have run, it moves to #12 with their results, and this document keeps only
-what stays true.
+This document covers deployment to `staging.ironafs.org` and
+`www.ironafs.org`, production activation and Cloudflare-side recovery.
+[Hosting on Cloudflare](hosting.md) defines the response contract,
+policy Worker and checker.
 
 ## Principles
 
@@ -20,13 +16,12 @@ what stays true.
 - **Ship what CI tested.** The assets are the files of that commit's CI
   run, checked byte for byte against its inventory. The Worker is that
   commit's source, bundled by the same pinned `wrangler` that bundles it
-  in CI (`deploy.mjs --dry-run`). Nothing from the candidate is executed
+  in both CI dry runs. Nothing from the candidate is executed
   in the deploy job.
-- **Going back is a rollback, not a redeploy.** Cloudflare keeps earlier
-  versions. The owner rolls back to one in the dashboard, never to a
-  version uploaded before this design's first deploy (S2 below, whose
-  version id is recorded in #12): older staging versions load the
-  analytics tag.
+- **Recovery uses verified versions.** The owner can promote a previously
+  verified version in the Cloudflare dashboard. Only the current head of
+  `main` can be deployed through GitHub. Staging versions predating the
+  verified regional policy and host allowlist are ineligible for recovery.
 - **Staging is public, unlinked and `noindex`**, and never sends anything
   to Google Analytics.
 
@@ -35,21 +30,24 @@ Two risks shape the checks below:
   by default. A valid but wrong answer (`opt-out` for a non-US visitor)
   starts tracking without permission, and data sent cannot be recalled.
   The browser rejects malformed answers, not wrong ones.
-- **The deploy token's reach.** It can replace or delete any Worker on
-  the account, production's included once B exists. Only the approved
-  deploy job holds it, and only for a commit CI built.
+- **Deployment token reach.** Either token can replace or delete any
+  Worker on the account. Separate credentials allow independent revocation.
+  Only the final step of the approved job receives its environment's secrets.
 
 ## Names
 
-| Thing | Value |
-|---|---|
-| Staging Worker | `ironafs-site-staging`. It exists already: the deploy job updates it and never creates it |
-| Staging hostname | `staging.ironafs.org`, a Workers Custom Domain on that Worker |
-| CI workflow | `.github/workflows/ci.yml`, workflow name `ci` |
-| Deploy workflow | `.github/workflows/deploy.yml` |
-| GitHub environment | `staging`: deployment branch `main` only; the owner as required reviewer, with self-review allowed; administrator bypass off |
-| Deploy credential | environment secret `CLOUDFLARE_API_TOKEN`: account-owned, *Workers Scripts › Edit* only |
-| Account id | environment secret `CLOUDFLARE_ACCOUNT_ID`. It is not sensitive, but as a secret GitHub masks it in the step's logged environment |
+| Target | Worker and hostname | Workflow and environment |
+|---|---|---|
+| Staging | `ironafs-site-staging`, Workers Custom Domain `staging.ironafs.org` | `.github/workflows/deploy.yml`, `staging` |
+| Production | `ironafs-site-production`, fail-closed Workers Route `www.ironafs.org/*` | `.github/workflows/deploy-production.yml`, `production` |
+
+Both protected environments allow deployment from `main` only and
+require the owner as reviewer. Self-review is allowed and administrator
+bypass is disabled. Each environment has separate
+`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets. Each
+account-owned token has only *Workers Scripts › Edit*. The owner verifies
+the protections and token scope before dispatch, approves every dispatch
+in chat and clears the environment gate personally.
 
 ## CI publishes the candidate
 
@@ -63,10 +61,11 @@ On a push to `main` only, the `test` job uploads two artifacts with
 The job holds no secret, and pull requests upload nothing. On a push to
 `main` only, its milestone fetch step holds the job's read-only
 `GITHUB_TOKEN`; no other step does. A build test
-fails if `dist-cloudflare/` holds a dot-file. The same job runs
-`node tools/deploy/deploy.mjs --dry-run`, which lays out a candidate from
-the checkout and bundles the Worker with the pinned `wrangler`, so a
-Worker that does not bundle fails CI.
+fails if `dist-cloudflare/` holds a dot-file. Before uploading, the job
+runs `node tools/deploy/deploy.mjs --dry-run` and then
+`node tools/deploy/deploy.mjs --dry-run --production`. Both use the same
+built candidate and pinned Wrangler installation. A bundling failure
+blocks both uploads.
 
 The milestone counts on `/` come from the live API on that push, or the
 job fails. The fetch step runs `node tools/milestones.mjs --out` before
@@ -81,7 +80,7 @@ fails rather than falling back to the committed snapshot. A failed fetch
 or read fails the job before the upload steps. Pull request and local
 builds read the API and keep the fallback, labelled "(snapshot)".
 
-## The deploy workflow
+## The staging deploy workflow
 
 ```
 on:
@@ -107,7 +106,7 @@ of these hold:
   characters;
 - `GITHUB_SHA`, the workflow's own commit, equals `SHA`. So `trusted/` and
   `candidate-src/` are the same commit, and the deploy job's `wrangler`
-  pin and lock file are the ones CI's dry run used;
+  pin and lock file are the ones CI's dry runs used;
 - `SHA` is the current head of `main`, read from the API;
 - that commit has a completed run of `.github/workflows/ci.yml` with
   conclusion `success`, event `push`, branch `main`, this repository and
@@ -282,8 +281,54 @@ a commit that passed CI and that the owner approved, and the next deploy
 replaces it. Holding `main` still during a deploy would need branch
 locking that this site does not use.
 
-A failed check leaves the new version active and the job red. Recovery is
-a rollback in the dashboard, or a fix pushed to `main` and deployed.
+A failed check leaves the new version active and the job red. Recover by
+promoting a verified version or deploying a reviewed correction from `main`.
+
+## The permanent production workflow
+
+After the replacement PR lands, `.github/workflows/deploy-production.yml`
+uses the staging workflow's two jobs, action pins, single required `sha`
+dispatch input, read-only permissions and 5- and 15-minute job limits. The
+deploy job uses `production` and the `deploy-production` concurrency
+group with `cancel-in-progress: false`. Its first step refuses reruns.
+Retry through a fresh dispatch of the current `main` head.
+
+The job calls `deploy.mjs --production` with the same five identity
+arguments and retains both checked-out trees, disabled credential
+persistence, the isolated pinned Wrangler install and final-step-only
+secrets. It generates configuration for `ironafs-site-production` with
+compatibility date `2026-01-01`, disables observability, previews and
+`workers_dev`, and uses the same asset and Worker input checks as staging.
+Dashboard routes, redirects and DNS are managed separately. Upload tags
+and annotates the version with the SHA. The third identity check precedes
+activation at 100%, which also uses the SHA message.
+
+Production uses the same 600-second checker budget, summary and log
+filtering as staging.
+
+```sh
+node tools/check-live.mjs https://www.ironafs.org --candidate <candidate>/assets --wait 300
+```
+
+The runner checks the public URL without a country expectation. Exit 0
+passes. Exit 1 requires investigation and recovery. Exit 3 warns of rate
+limiting and cannot pass activation. On exit 4, repeat the check manually
+after five minutes against the same verified artifact and recover if it
+still fails. A signal or unfinished check fails the job and requires
+inspection of the active version.
+
+**S2 exception before switching `www`.** Initial creation and a pre-switch
+corrective deploy check the existing public site. Its neutral privacy
+paragraph differs from the Cloudflare candidate, so exact browser-shaped
+privacy page readiness is expected to time out with checker exit 4. The
+job stays red. Proceed to rehearsal only after preparation, identity
+and activation checks passed, the summary records the version UUID and all
+five CI identity fields, the dashboard shows that UUID active at 100%,
+and direct public checks confirm the existing site's neutral privacy page.
+Rehearsal must pass against that exact version and CI artifact. Keep
+one-time creation evidence in the tracking record. After switching `www`,
+the sole exception is a corrective deployment under the
+[emergency policy block](#emergency-policy-block).
 
 ## Analytics on staging
 
@@ -300,24 +345,30 @@ policy Worker, and sends nothing to Google.
 
 ## Zone rules
 
-Z1 to Z4 (`docs/hosting.md`) are installed for `staging.ironafs.org` by
-`tools/zone-rules.mjs`. Z1 to Z3 are part of the response contract, and
-`check-live` checks their effect on every deploy. Z4, the policy path's
-cache bypass, is defence in depth: Cloudflare documents that zone cache
-rules do not cache Worker-generated responses. What matters, that no
-policy answer is served from a cache, is checked in S5 below, not the
-rule's precedence. `verify` keeps its existing checks of the managed
-rules' order and of overlapping foreign rules.
+`tools/zone-rules.mjs` manages Z1 through Z4 for the exact staging
+hostname. Add `--www` for production Z1, Z2 and Z4. Production requires
+a clean trailing staging block and places its own rules immediately
+before it. Unrelated rules precede both managed blocks. Keep production
+free of Z3 and `noindex`. Z4 bypasses policy caching as defence in depth.
+Deploy checks exercise the effective contract and S5 verifies caching.
 
-Changing the rules uses a short-lived token the owner creates, with the
-zone's *Transform Rules › Edit*, *Cache Rules › Edit* and *Zone WAF ›
-Edit* (the last for the custom firewall phase that `zone-rules.mjs` reads),
-expiring in one day. The owner runs `apply` and `verify` with it, and
-deletes it the same day.
+The owner creates a one-day rules token with *Transform Rules › Edit*,
+*Cache Rules › Edit* and *Zone WAF › Edit*, the latter for reading the
+custom firewall phase. Review the plan before applying. Verify both
+targets and require exit 0 with no planned changes.
+
+```sh
+node tools/zone-rules.mjs plan --zone <zone-id> --www
+node tools/zone-rules.mjs apply --zone <zone-id> --www
+node tools/zone-rules.mjs verify --zone <zone-id> --www
+node tools/zone-rules.mjs verify --zone <zone-id>
+```
+
+Delete the token after verification, including on failure.
 
 After a change to Z1, and before the next deploy, a missing page fetched
 from a US exit with `Accept: text/html` must carry `Cache-Control:
-no-store, no-transform` and no `static.cloudflareinsights.com` beacon, and
+no-store, no-transform` and no Cloudflare Insights beacon, and
 `/` and `/404` fetched with `Accept: */*` must equal the active version's
 artifact files. If the beacon is still there, the rule's `no-transform` is
 not honoured, and the next deploy waits for a new design.
@@ -332,43 +383,30 @@ creates its DNS record and certificate. The deploy configuration has no
 
 ## Checks before production (one-time)
 
-Run in order, after the code has landed and a push CI run on `main` is
-green. Each step records the date, the SHA, the deploy run id and the
-active version id (from the dashboard) in #12. A step passes only on the
-results it names. Any other result stops the sequence; if the hostname
-exists, the owner removes the custom domain.
+Use the staging S0–S8 record as the prerequisite for production. Record
+the UTC date, SHA, deploy run ID, active version UUID and outcome. The
+checks below define the staging evidence to retain or repeat when stale.
 
-- **S0. Retire the old pipeline.** Confirm that no `deploy-staging` run is
-  queued, waiting or running. Delete `STAGING_GATE_KEY` from both
-  environments, the `staging-manual` environment, the `STAGING_DEPLOY`
-  and `STAGING_BOOTSTRAP` variables, and the read token "IronAFS staging
-  reads". Move `CLOUDFLARE_ACCOUNT_ID` to a `staging` environment secret,
-  and set the `staging` environment as in "Names". Check that staging
-  has no way in yet: the dashboard lists no route, custom domain or
-  `workers.dev` URL for `ironafs-site-staging`, and `staging.ironafs.org`
-  has no DNS record. Pass: the settings pages list only the deploy token
-  and the account id, both in `staging`, and staging has no way in.
+- **S0. Protected staging access.** The staging credential and account
+  identifier are confined to the protected `staging` environment. The
+  initial staging evidence records that the Worker had no public binding
+  before the approved version was active.
 - **S1. Zone rules.** With a rules token (above), `zone-rules.mjs apply`,
-  then `verify`. Pass: `verify` exits 0 and prints no planned change. It prints
-  nothing when the zone matches the managed rules (Z1 to Z4 present), and
-  a Z5 still present would show as `ironafs-staging-z5 retire`. Delete the token.
-- **S2. Deploy before the hostname.** The owner deploys the head of
-  `main`. Its only purpose is to make this design's code the active
-  version before anyone can reach it. The hostname does not exist yet (S0
-  confirmed there is no DNS record), so the job's check cannot reach it
-  and the job ends red; that result is disregarded. S4 and S5 run the full
-  check against this same version once the hostname exists. Pass: the
-  summary names the SHA, the run, both artifact ids and a version id, and
-  the dashboard shows that version active. A run that ends before
-  activation (no version id in the summary) stops the sequence.
+  then `verify`. Pass: `verify` exits 0 with no planned changes to Z1
+  through Z4. A remaining Z5 would show as `ironafs-staging-z5 retire`.
+  Delete the token.
+- **S2. Initial staging version.** The recorded SHA, CI identity and
+  version UUID match the version shown active before the Custom Domain
+  was opened. The initial check could not reach the hostname. S4 and S5
+  provide the full check against that version once the hostname is live.
 - **S3. Open the hostname.** The owner adds the custom domain. Pass: the
   dashboard shows the domain and its certificate active.
 - **S4. The regional answer from real exits.** From the owner's machine,
   for a **US** exit and then a **non-US** exit whose country the owner
   chooses and records first (for example `DE`):
-  - before and after the check, `https://www.cloudflare.com/cdn-cgi/trace`
-    on the same connection path reports `loc=US`, or `loc=` exactly the
-    recorded country;
+  - before and after the check, Cloudflare's own `/cdn-cgi/trace`
+    endpoint on the same connection path reports `loc=US` or `loc=` with
+    the exact recorded country;
   - `check-live https://staging.ironafs.org --staging --candidate <the
     active version's dist-cloudflare> --expect-country US` (or `non-US`)
     exits 0, with the spoof probes.
@@ -377,9 +415,8 @@ exists, the owner removes the custom domain.
     kept across navigations (Preserve log), load
     `https://staging.ironafs.org/privacy/`, allow analytics, reload, then
     decline. The policy request answers that exit's mode, the notice and
-    status follow each step, and no request is attempted to
-    `www.googletagmanager.com`, either `google-analytics.com` host or
-    `static.cloudflareinsights.com`.
+    status follow each step, and the browser attempts no Google Analytics
+    or Cloudflare Insights request.
 
   Record with the result the active version id, its CI identity and
   artifact ids, and the `verify` output of the run it relies on (S1's,
@@ -422,33 +459,225 @@ exists, the owner removes the custom domain.
     the version that has the file, its body's SHA-256 equals its
     inventory entry; under the other, it answers the contract's 404. If
     no such pair exists yet, this runs at the first deploy that changes a
-    hashed file, and B stays blocked until it has.
+    hashed file. Production activation waits for that result.
   - **Keeping the artifacts.** GitHub keeps CI artifacts for 7 days. For
     each version used in S7, the owner downloads both its artifacts by
     their recorded ids before they expire, checks the assets against the
     inventory, and keeps the copies until the assets-across-versions check
     has passed. The checks use those copies.
-- **S8. Quota.** Read the staging Worker's request count in the dashboard
-  for the window from S3 to the end of S7, and record it with the number
-  of `check-live` runs in that window. This is a measurement, not a pass
-  or fail. B uses it to decide how shared-quota exhaustion is handled.
+- **S8. Invocation accounting.** Compare the staging Worker's request
+  count with the number of checker runs. On 2026-12-21, twenty
+  missing-path requests and one policy POST produced exactly one Worker
+  invocation. The owner approved Workers Paid and its costs. Repeat
+  the measurement on the production rehearsal route under
+  [Invocation accounting](hosting.md#invocation-accounting).
 
-If the Worker inputs or the zone rules change after S4 and before B
-starts, S4 and S5 are repeated against the active version, using that
-version's own recorded artifacts and a fresh `verify`. S4's browser steps
-are also repeated whenever the consent script's bundle, or the page
-markup that loads and starts it, changes, even if the Worker and the
-rules have not. Passing them
-unblocks B's design, not production.
+Repeat staging S4 and S5 against the active version if its Worker inputs
+or zone rules change, using its recorded artifacts and fresh rule
+verification. Repeat S4's browser steps whenever the consent bundle or
+its starting markup changes.
+
+## Production activation
+
+Record the UTC date, SHA, deploy run ID, version UUID and outcome for each
+step. Record the CI run, attempt and both artifact IDs once per candidate.
+Keep backing addresses, credentials, account and zone identifiers and raw
+traces private. Stop at any failed check. Before switching, keep public
+traffic on the existing site and remove unsafe temporary bindings. After
+switching, use [production recovery](#production-recovery).
+
+1. **Check prerequisites.** Confirm staging S0–S8, including the
+   differing-hashed-asset promotion exercise and any required S4/S5
+   repeats. Confirm account capacity and provider privacy settings.
+   Inspect relevant routing, redirects, transforms, cache, WAF, TLS and
+   HTML modification settings for conflicts, including wildcard matches.
+   Record the disposition of each and keep Web Analytics auto-install off.
+   Verify the existing DNS-only A records and their 300-second TTL,
+   edge certificate coverage, Full TLS mode and the production environment
+   protections. Keep zone-wide Always Use HTTPS and HSTS off and use the
+   hostname-specific rules below. The owner approves changes to matching
+   zone configuration.
+2. **Prepare the candidate and rules.** Await green push CI with both dry
+   runs, and deploy that head to staging with a passing checker. Apply
+   and verify the [zone rules](#zone-rules). Prepare the [bare redirect
+   and HTTP redirect](hosting.md#production-routing), HSTS transform and
+   normally disabled emergency block. Use disjoint copies of Z1, Z2 and
+   Z4 for the temporary rehearsal hostname and place them before the
+   managed blocks. Verify both managed targets and delete the rules token.
+3. **Verify the initial version.** Record the approved initial
+   deployment's evidence in the tracking record and apply the pre-switch
+   S2 conditions. Confirm the version UUID active at 100%, disabled
+   previews and observability, and absence of a production binding.
+   Download its asset and inventory artifacts by ID and verify the
+   candidate. Hold merges during the initial dispatch.
+4. **Rehearse on `preflight.ironafs.org`.** Confirm the name is unused.
+   Attach a fail-closed route for that hostname to the production Worker
+   and create a temporary proxied A record with `192.0.2.1`. Confirm
+   routing, the certificate and the active version. Public `www` and
+   bare must still serve the existing site. Run the
+   [regional and cache checks](#regional-and-cache-checks) and
+   [invocation measurement](hosting.md#invocation-accounting). Then
+   remove the temporary route, record and rule copies. Use a fresh
+   one-day rules token to verify both managed targets without changes,
+   then delete it immediately, including on failure.
+5. **Switch `www`.** Confirm the approved SHA is still head and the
+   rehearsed version is active. Obtain explicit owner approval. Attach
+   the dormant fail-closed `www.ironafs.org/*` route before enabling
+   proxying on the existing A record. Stop if the binding cannot be
+   established. After enabling proxying, confirm verified HTTPS reaches
+   the expected version. If the first HTTPS probe fails, enter recovery.
+   Repeat the regional and cache checks via ordinary DNS. Verify the
+   Cloudflare privacy wording, HSTS, absence of `noindex`, and IPv4 and
+   advertised IPv6 from both exits. After the previous 300-second TTL
+   expires, confirm proxied DNS through two independent recursive
+   resolvers. Send a credential-free HTTP GET to `www.ironafs.org/`
+   without a client-side HSTS upgrade or redirect following. It must
+   reach a proxied Cloudflare address and return exactly 308 with one
+   `Location` equal to `https://www.ironafs.org/`.
+6. **Switch the bare name.** Enable proxying on the existing A record
+   for `ironafs.org`. Confirm authoritative proxied DNS, wait at least
+   the previous 300-second TTL, and confirm convergence on two
+   independent recursive resolvers. Run the bare redirect checks
+   through confirmed proxied Cloudflare addresses. Then
+   [retire the origin immediately](#retire-the-origin-immediately).
+7. **Prove the permanent workflow.** Merge the reviewed replacement
+   that removes creation, wait for green push CI on the resulting
+   head, and re-enable the permanent workflow. Approve and dispatch
+   a fresh deploy. Require an active new version, checker exit 0 and
+   intact routing and redirects. Confirm that the preceding verified
+   version has a **Promote version** control and record the new CI and
+   version identity.
+
+If rehearsal or activation fails after the initial version exists, merge
+the replacement before any corrective production deployment. After the
+last required merge, wait for green push CI and re-enable the permanent
+workflow before dispatching. Rehearse the corrected version before
+switching or use production recovery once switched.
+
+### Regional and cache checks
+
+Use the same Worker UUID and verified CI asset tree on the rehearsal host
+and public `www`. From verified US and DE exits, read the country from
+Cloudflare's own `/cdn-cgi/trace` endpoint immediately before and after
+the checks on the same connection path. Run `check-live` with
+`--candidate <verified-assets>` and respectively `--expect-country US`
+and `--expect-country non-US`. Require exit 0, the exact `opt-out` and
+`opt-in` bodies, and passing spoof probes. Use public HTTPS and normal
+DNS for the hostname under test.
+
+From each exit use a fresh browser profile. Check the policy response,
+notice, grant, saved grant after reload, withdrawal, cookie clearing and
+GPC. On the rehearsal host require zero Google attempts throughout. On
+`www` the tag may load after the US default or explicit permission.
+Require zero attempts before eligibility, after withdrawal or with GPC.
+Check for the absence of a Cloudflare Insights beacon on both hostnames.
+
+Repeat staging S5's cache probes on both hostnames. Check the three policy
+requests for their exact bodies, `private, no-store`, no `Age` and no
+hit or revalidation status. Request a missing hashed file and missing
+page twice each with the required 404 and `no-store, no-transform`. Use
+S5's fresh first-request controls, including a unique query, for any
+missing-path `HIT`. An existing hashed asset must return 200 with the
+immutable value and a cache hit.
+
+Obtain fresh rule verification and repeat public S4/S5 after changes to
+Worker inputs, Wrangler behavior, production routing or zone rules.
+Repeat the browser checks when the consent bundle or its starting markup
+changes. After a Z1 change, retain the US browser-shaped missing-page
+beacon check and the `/` and `/404` artifact comparisons.
+
+## Production recovery
+
+Keep production names proxied once switched. Recover in Cloudflare by
+promoting a verified version, applying the emergency policy block when
+it contains the incident, deploying a reviewed correction from the head
+of `main`, or repairing the affected Cloudflare configuration. For a
+broken release or persistent contract failure, promote a safe version
+or deploy a reviewed correction. For policy-only 429s with healthy
+assets, investigate rate limiting and account usage. A provider outage
+may continue until the provider restores service.
+
+With owner approval, select **Promote version** on the known-good
+version and confirm its UUID active at 100%. Run the production checker
+with `--wait 300` and that version's verified CI artifacts. Keep copies
+of both cutover versions' artifact pairs through the permanent deploy
+check. GitHub retains artifacts for seven days. If the original artifact
+has expired, verify the active UUID, HTTPS contract, policy,
+representative assets, privacy wording and browser behavior directly.
+Record that exact artifact comparison was unavailable and restore it
+with the next reviewed deploy. Check available versions and promotion
+eligibility at each deploy.
+
+### Emergency policy block
+
+Use a normally disabled dashboard WAF Custom Rule with action **Block**
+and precedence over applicable exceptions. Match exactly
+`www.ironafs.org` and path `/privacy/analytics-policy`. For an unsafe
+regional default, try verified promotion first if it can correct the
+answer promptly. Otherwise enable the block and confirm policy requests
+return 403 while pages and assets remain healthy. Existing explicit
+grants still apply. This control contains incorrect defaults only.
+
+Keep the block enabled through the corrective deploy. If creation code
+is still present, merge its replacement, then wait for green push CI on
+the final corrected head. Re-enable the permanent workflow before
+dispatch if needed. A checker exit 1 permits unblocking only when all
+of the following are verified.
+
+- Preparation, all three identity checks, upload and activation passed.
+  The summary records the expected SHA, both artifact IDs, CI run and
+  attempt, and version UUID. The dashboard shows that UUID active at 100%.
+- Three complete readiness rounds passed and every non-policy probe passed.
+- The dashboard shows the intended block active. The only contract
+  failures are the expected policy-path 403 responses and the resulting
+  C11 and C12 mismatches. Confirm 403 for policy GET, HEAD, spoof probes,
+  POST and PUT. Keep the block enabled if there is a timeout, rate limit,
+  unfinished check, independent failure or ambiguous diagnostic.
+
+Record the red job and the evidence. Disable the block and immediately
+repeat the checker on the same candidate with `--wait 300`. Require
+exit 0 and complete the applicable public checks. Re-enable the block
+if the unsafe answer persists.
+
+### Cloudflare configuration repair
+
+Restore only the affected managed rules, Worker route, dashboard
+redirects, HSTS transform or proxied DNS records. For managed rules,
+use a fresh one-day token and repair any staging drift before the
+production rules. Review the plan, run both verifications and delete
+the token immediately. Restore the exact fail-closed route and confirm
+route precedence, certificate and active version. Check the HTTP
+redirect, bare redirect and first-position HSTS transform where
+applicable. If placeholder replacement has begun, restore the affected
+proxied record to `192.0.2.1`. Read back the configuration and repeat
+affected public checks before resuming. Follow the emergency block
+procedure if the block is active.
+
+## Retire the origin immediately
+
+Start after both hostnames pass public acceptance and their 300-second
+TTL and two-resolver convergence gates. With proxying enabled throughout,
+replace the content of the existing `www` A record with `192.0.2.1`.
+Check the active artifact's production contract and policy, and confirm
+the record, route and certificate. Then replace the proxied bare A record
+with the same placeholder and repeat the bare redirect checks through
+confirmed Cloudflare addresses. Check that both placeholders are proxied.
+
+After both replacements and their checks pass, obtain separate explicit
+owner approval to remove only the two site virtual hosts. The operator
+confirms their removal, and the owner verifies both hostnames' HTTPS
+responses and records retirement. On any placeholder failure, stop
+before virtual-host removal and repair Cloudflare configuration while
+keeping both records proxied.
 
 ## Risks and what covers each
 
 | Risk | Covered by |
 |---|---|
-| A wrong regional policy answer | The Worker's unit tests; spoof probes in every `check-live`; S4 from verified US and non-US exits; B repeats S4 on `www` before switching it, and after any change to the Worker or the zone rules |
+| A wrong regional policy answer | The Worker's unit tests; spoof probes in every `check-live`; S4 from verified US and DE exits on the rehearsal hostname and on public `www`, repeated as specified below |
 | Deploying something CI did not test | Head-of-`main` only, checked three times; artifacts by id from that commit's push run; the inventory check; the checkout's commit check; the CI dry run of the same bundling; owner approval of every run; no reruns; `--ignore-scripts`; the configuration allowlist |
 | The deploy token's reach | Only the approved deploy job holds it; it never reaches a build or test step; `SECURITY.md` states its reach |
-| The shared daily quota | A missing path invokes the Worker, so anyone can spend the account's daily allowance through the public staging hostname. Past the limit, the policy path fails and the browser treats that as no answer (analytics off by default). S8 measures the cost; B decides how exhaustion is handled before activation |
+| Shared monthly Workers usage | The owner monitors Workers Paid usage, measures production invocations before activation and investigates policy rate limiting |
 | Analytics from staging | The tag loads only on `www` and loopback; the browser tests below |
 | A stale or shared policy answer | `private, no-store`, Z4, S4 and S5 |
 
@@ -487,8 +716,8 @@ The failure each guards against is reproduced in a test first.
   `persist-credentials: false`; the candidate checkout's `ref` is
   `identify`'s `sha` output.
 - **Analytics:** a unit test of the host allowlist (`www.ironafs.org`,
-  `127.0.0.1` and `localhost` load the tag; `staging.ironafs.org`,
-  `ironafs.org`, `www.ironafs.org.example` and an empty host do not). In
+  `127.0.0.1` and `localhost` are eligible). It checks staging, the bare
+  name, a lookalike hostname and an empty hostname as exclusions. In
   the `chromium-hosts` browser project, on `staging.ironafs.org`:
   - the local server receives the policy request, and the notice shows
     the mode it answered;
@@ -496,27 +725,11 @@ The failure each guards against is reproduced in a test first.
     choice and the status text follow each step;
   - the policy request is answered by the server, not by the test, for
     both modes;
-  - across all of it, no request to `www.googletagmanager.com` or either
-    `google-analytics.com` host is even attempted (counted from the
+  - across all of it, no Google
+    Analytics request is attempted (counted from the
     page's request events, which fire before any interception), and no
     `ironafs_nonprod_*` cookie appears.
 
-  The same steps on `www.ironafs.org` load the mocked tag as today.
-
-## Carried to B
-
-- S4's two-exit regional check on `www`, before the switch and after any
-  change to the Worker or the zone rules. B defines how the check reaches
-  `www`'s Worker before the switch.
-- Zone rules first (the `www` copies of Z1, Z2 and Z4, never Z3), then
-  the production Worker, then the hostname. Production's first deploy
-  creates its Worker, so it uses `wrangler deploy` once; B specifies it.
-- `www` has an existing DNS record and origin, and a Custom Domain
-  conflicts with an existing record. B chooses between a route and a
-  custom domain, and keeps the origin available for failback.
-- Production's own environment and token, or a stated reason to share
-  staging's.
-- The privacy page's wording on activation and on failback.
-- How shared-quota exhaustion is handled, using S8.
-- Production rollback: the dashboard rollback of S7. A deploy still ships
-  only the head of `main`.
+  On `www.ironafs.org`, the same steps exercise the mocked tag. Separate
+  cases cover policy 403, 429, 503 and timeout, including explicit grant
+  and GPC overriding a saved grant.
