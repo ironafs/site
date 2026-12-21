@@ -7,6 +7,7 @@ import { command, root } from '../fixtures/deploy.mjs';
 
 const read = file => readFileSync(join(root, file), 'utf8');
 const workflow = parse(read('.github/workflows/deploy.yml'));
+const productionWorkflow = () => parse(read('.github/workflows/deploy-production.yml'));
 const ci = parse(read('.github/workflows/ci.yml'));
 const { identify, deploy } = workflow.jobs;
 const publish = deploy.steps.at(-1);
@@ -98,6 +99,51 @@ test('the isolated install runs no scripts and only the deploy command receives 
   assert.equal(JSON.stringify(publish).match(/secrets\./gi).length, 2);
 });
 
+// One-time production creation.
+test('production creation is visibly named and only accepts a required SHA dispatch', () => {
+  const production = productionWorkflow();
+  assert.equal(production.name, 'create production once');
+  assert.deepEqual(production.on, { workflow_dispatch: { inputs: { sha: { type: 'string', required: true } } } });
+  assert.deepEqual(production.permissions, {});
+  assert.deepEqual(Object.keys(production.jobs).sort(), ['deploy', 'identify']);
+  assert.deepEqual(production.jobs.identify, identify);
+});
+
+test('production creation is gated and serialized separately from staging', () => {
+  const job = productionWorkflow().jobs.deploy;
+  assert.equal(job.environment, 'production');
+  assert.deepEqual(job.concurrency, { group: 'deploy-production', 'cancel-in-progress': false });
+  for (const key of ['runs-on', 'timeout-minutes', 'permissions', 'needs']) assert.deepEqual(job[key], deploy[key]);
+});
+
+test('production creation refuses reruns before checkout', async () => {
+  const first = productionWorkflow().jobs.deploy.steps[0];
+  assert.deepEqual(first, deploy.steps[0]);
+  for (const ATTEMPT of ['1', '2', '11', '', '01']) {
+    const result = await command('bash', ['-e', '-c', first.run], { env: { ATTEMPT } });
+    assert.equal(result.code, ATTEMPT === '1' ? 0 : 1);
+  }
+});
+
+test('production creation uses the same pinned checkouts, Node and isolated install', () => {
+  const { steps } = productionWorkflow().jobs.deploy;
+  assert.deepEqual(steps.slice(1, -1), deploy.steps.slice(1, -1));
+});
+
+test('production creation passes all five identity fields and secrets only to the final step', () => {
+  const production = productionWorkflow();
+  const step = production.jobs.deploy.steps.at(-1);
+  const withoutPublish = JSON.stringify(production, (_, value) => value === step ? undefined : value);
+  assert.doesNotMatch(withoutPublish, /\bsecrets\b|CLOUDFLARE_/i);
+  assert.deepEqual(production.jobs.deploy, {
+    ...deploy, environment: 'production', concurrency: { group: 'deploy-production', 'cancel-in-progress': false },
+    steps: [...deploy.steps.slice(0, -1), {
+      ...publish,
+      run: publish.run.replace('tools/deploy/deploy.mjs ', 'tools/deploy/deploy.mjs --production '),
+    }],
+  });
+});
+
 test('CI dry runs with a separate exact Wrangler pin and publishes attempt-qualified artifacts only on main pushes', () => {
   const steps = ci.jobs.test.steps;
   const dry = steps.findIndex(step => step.run === 'node tools/deploy/deploy.mjs --dry-run');
@@ -122,4 +168,20 @@ test('CI dry runs with a separate exact Wrangler pin and publishes attempt-quali
   const rootPackage = JSON.parse(read('package.json'));
   assert.deepEqual(deployPackage.devDependencies, { wrangler: '4.173.1' });
   assert.equal(deployPackage.devDependencies.wrangler, rootPackage.devDependencies.wrangler);
+});
+
+test('CI runs the production dry run immediately after staging and before both uploads without secrets', () => {
+  const steps = ci.jobs.test.steps;
+  const staging = steps.findIndex(step => step.run === 'node tools/deploy/deploy.mjs --dry-run');
+  const production = steps.findIndex(step => step.run === 'node tools/deploy/deploy.mjs --dry-run --production');
+  assert.equal(production, staging + 1);
+  for (const step of [steps[staging], steps[production]]) {
+    assert.equal(step.env, undefined);
+    assert.equal(step.if, undefined);
+    assert.equal(step['continue-on-error'], undefined);
+  }
+  for (const [index, step] of steps.entries()) {
+    if (step.uses?.startsWith('actions/upload-artifact@')) assert.ok(index > production);
+  }
+  assert.doesNotMatch(JSON.stringify(ci), /\bsecrets\b|CLOUDFLARE_/i);
 });
