@@ -184,17 +184,7 @@ function checkSummary(summary, sha, code, policy, readiness) {
   }
 }
 
-test('the handoff scopes credentials and activates only the checked uploaded version', async t => {
-  const { run, candidate, checkedSha, path, source, trusted, state, downloadCalls, signed } = await fixture(t, { reverseInventory: true });
-  const result = await run();
-  assert.equal(result.code, 0, result.stderr);
-  const config = join(candidate, 'wrangler.json');
-  const common = ['--config', config, '--tag', checkedSha, '--message', checkedSha];
-  assert.equal(result.calls.length, 3);
-  const [upload, activate, check] = result.calls;
-  assert.deepEqual(upload.args, ['versions', 'upload', ...common]);
-  assert.deepEqual(activate.args, ['versions', 'deploy', version + '@100%', '--yes', '--config', config, '--message', checkedSha]);
-  assert.deepEqual(check.args, ['https://staging.ironafs.org', '--staging', '--candidate', join(candidate, 'assets'), '--wait', '300']);
+function checkChildEnvironments([upload, activate, check], { candidate, trusted, path }) {
   for (const call of [upload, activate]) {
     assert.equal(call.cwd, candidate);
     assert.equal(call.entry, join(trusted, childPaths.wrangler));
@@ -209,6 +199,20 @@ test('the handoff scopes credentials and activates only the checked uploaded ver
   assert.equal(check.cwd, candidate);
   assert.deepEqual(check.names, ['PATH']);
   assert.equal(check.path, path);
+}
+
+test('the handoff scopes credentials and activates only the checked uploaded version', async t => {
+  const { run, candidate, checkedSha, path, source, trusted, state, downloadCalls, signed } = await fixture(t, { reverseInventory: true });
+  const result = await run();
+  assert.equal(result.code, 0, result.stderr);
+  const config = join(candidate, 'wrangler.json');
+  const common = ['--config', config, '--tag', checkedSha, '--message', checkedSha];
+  assert.equal(result.calls.length, 3);
+  const [upload, activate, check] = result.calls;
+  assert.deepEqual(upload.args, ['versions', 'upload', ...common]);
+  assert.deepEqual(activate.args, ['versions', 'deploy', version + '@100%', '--yes', '--config', config, '--message', checkedSha]);
+  assert.deepEqual(check.args, ['https://staging.ironafs.org', '--staging', '--candidate', join(candidate, 'assets'), '--wait', '300']);
+  checkChildEnvironments(result.calls, { candidate, trusted, path });
   assert.deepEqual(result.gitCalls, Array(3).fill({
     names: ['PATH'], args: ['-C', source, 'rev-parse', '--verify', 'HEAD^{commit}'],
   }));
@@ -563,7 +567,7 @@ test('production selector still requires the full checked CI identity', async t 
 });
 
 test('production uploads and activates the checked version with the golden config and exact public checker arguments', async t => {
-  const { run, callArgs, candidate, checkedSha, trusted, source, state } = await fixture(t);
+  const { run, callArgs, candidate, checkedSha, path, trusted, source, state } = await fixture(t);
   const result = await run(['--production', ...callArgs]);
   const config = join(candidate, 'wrangler.json');
   assert.ok(existsSync(config), result.stderr);
@@ -573,11 +577,9 @@ test('production uploads and activates the checked version with the golden confi
     ['versions', 'upload', '--config', config, '--tag', checkedSha, '--message', checkedSha],
     ['versions', 'deploy', version + '@100%', '--yes', '--config', config, '--message', checkedSha],
   ]);
-  const [upload, activate, check] = result.calls;
-  for (const call of [upload, activate]) assert.equal(call.entry, join(trusted, childPaths.wrangler));
-  assert.equal(check.entry, join(trusted, childPaths.check));
+  const check = result.calls.at(-1);
   assert.deepEqual(check.args, ['https://www.ironafs.org', '--candidate', join(candidate, 'assets'), '--wait', '300']);
-  assert.deepEqual(check.names, ['PATH']);
+  checkChildEnvironments(result.calls, { candidate, trusted, path });
   assert.deepEqual(result.gitCalls, Array(3).fill({ names: ['PATH'], args: ['-C', source, 'rev-parse', '--verify', 'HEAD^{commit}'] }));
   const lookup = ['/git/ref/heads/main', '/actions/workflows/ci.yml/runs', '/actions/runs/91/artifacts', '/git/ref/heads/main'];
   assert.deepEqual(state.calls.map(call => call.path), [
