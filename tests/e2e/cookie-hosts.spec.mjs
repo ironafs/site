@@ -92,3 +92,56 @@ for (const [host, mode] of [
     await checkActivity(2);
   });
 }
+
+for (const [failure, status] of [['403', 403], ['429', 429], ['5xx', 503], ['timeout', undefined]]) {
+  test('www policy ' + failure + ' requires a grant and GPC overrides it', async ({ page, baseURL }) => {
+    const url = 'http://www.ironafs.org:' + new URL(baseURL).port;
+    const external = await watchRequests(page, url, mockTag, { serverPolicy: true });
+    const policy = url + policyPath;
+    let policyRequests = 0;
+    let started;
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    await page.route(policy, async route => {
+      policyRequests++;
+      if (status === undefined) {
+        started = performance.now();
+        await delayed;
+        await route.fulfill({ json: { mode: 'opt-out' } }).catch(() => {});
+      } else {
+        await route.fulfill({ status, json: { mode: 'opt-out' } });
+      }
+    });
+
+    try {
+      if (status === undefined) {
+        await page.goto(url + '/privacy/', { waitUntil: 'domcontentloaded' });
+        await expect(policyStatus(page)).toHaveText(consent.status.pending);
+      } else {
+        const [response] = await Promise.all([page.waitForResponse(policy), page.goto(url + '/privacy/')]);
+        expect(response.status()).toBe(status);
+      }
+      await expect(policyStatus(page)).toHaveText(consent.status.undecided);
+      if (status === undefined) expect(performance.now() - started).toBeGreaterThan(2000);
+      expect(await savedChoice(page)).toBeNull();
+      expect(external).toEqual([]);
+
+      await openNotice(page);
+      await choose(page, consent.allow);
+      await expect(policyStatus(page)).toHaveText(consent.status.granted);
+      expect(await savedChoice(page)).toMatchObject({ value: 'granted', expires: expect.any(Number) });
+      await expect.poll(() => external).toEqual([tagUrl]);
+
+      await page.addInitScript(() => Object.defineProperty(navigator, 'globalPrivacyControl', { value: true }));
+      await page.reload();
+      await expect(policyStatus(page)).toHaveText(consent.status.gpc);
+      await settings(page).click();
+      await expect(dialog(page).getByRole('button', { name: consent.allow, exact: true })).toBeDisabled();
+      expect(await savedChoice(page)).toEqual({ value: 'denied' });
+      expect(policyRequests).toBe(1);
+      expect(external).toEqual([tagUrl]);
+    } finally {
+      release();
+    }
+  });
+}

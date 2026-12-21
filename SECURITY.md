@@ -3,16 +3,18 @@
 
 # Security policy
 
-ironafs.org is a static website. It has no accounts and a strict Content
-Security Policy.
+Cloudflare Workers Static Assets serves the IronAFS website. The site has
+no accounts and a strict Content Security Policy. The bare name redirects
+to `www.ironafs.org` over HTTPS.
 
 On www.ironafs.org, Google Analytics follows a regional default.
 Staging uses the same policy and consent controls and never loads
 Google's tag.
 
-- If a visitor has no saved choice, the edge server uses their IP address to
-  estimate their country. It answers only whether analytics is on by default.
-  It sets no cookie and keeps no routine access log.
+- Cloudflare receives the visitor's IP address. When there is no saved choice
+  and Global Privacy Control is off, Cloudflare estimates the visitor's
+  country from that address. The Worker answers only whether analytics is on
+  by default. The Worker sets no cookies and keeps no routine access log.
 - For visits from the US, analytics is on by default, with a notice and a
   one-click opt-out.
 - Everywhere else, and whenever the check fails, analytics stays off until
@@ -25,8 +27,11 @@ Google's tag.
 A security flaw could let someone run their code in a visitor's browser, or
 send visitors to a site that is not IronAFS.
 
-The staging deploy credential can deploy, replace or delete any Worker on
-the Cloudflare account.
+Staging and production have separate Cloudflare deployment credentials
+in protected GitHub environments. Each token can deploy, replace or delete
+any Worker on the Cloudflare account. Only the approved deploy step gets
+its environment's credentials. The owner dispatches and personally approves
+each deploy of the head of `main`.
 
 ## Reporting a vulnerability
 

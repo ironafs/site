@@ -36,6 +36,7 @@ path = [
   "brand/src/*.json",
   "docs/hosting.md",
   "docs/deployment.md",
+  "docs/design/**",
   "docs/provenance.md",
   "docs/sources/**",
   "public/intro-gate.js",

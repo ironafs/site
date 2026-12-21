@@ -60,7 +60,7 @@ export const privacy = {
   summary: ['Google Analytics measures visits and some interactions when enabled.', "In the US, analytics is on by default, with a one-click opt-out. Everywhere else, and whenever the region can't be checked, it stays off until you allow it.", 'Use Cookie settings to change your choice at any time.'],
   description: 'What IronAFS.org stores on your device, what optional analytics sends, and how to change your choice.',
   reviewed: 'Last reviewed',
-  reviewDate: '2026-11-22',
+  reviewDate: '2026-12-21',
   choiceHeading: 'Your analytics choice',
   noScript: 'Analytics stays off without JavaScript.',
   who: {
@@ -89,7 +89,7 @@ export const privacy = {
   },
   hosting: {
     heading: 'Hosting',
-    text: 'The edge server uses your IP address to serve pages. If no analytics choice is saved, the page makes one extra request that uses it to estimate your country and answers only whether analytics is on by default, never the country itself. That answer is kept only for the current page. The edge sets no cookie, and routine access logging is off.',
+    text: 'Cloudflare serves this site and receives your IP address. If you have no saved analytics choice and Global Privacy Control is off, the page makes one extra request. Cloudflare estimates your country from your IP address. Our Worker returns only whether analytics is on by default, never your country. The page keeps that answer only for the current page. The Worker sets no cookies and keeps no routine access log.',
   },
   rights: {
     heading: 'Your choices and rights',

@@ -1,0 +1,91 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: create production once
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  identify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.identify.outputs.sha }}
+      run_id: ${{ steps.identify.outputs.run_id }}
+      run_attempt: ${{ steps.identify.outputs.run_attempt }}
+      assets_artifact_id: ${{ steps.identify.outputs.assets_artifact_id }}
+      inventory_artifact_id: ${{ steps.identify.outputs.inventory_artifact_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: trusted/.nvmrc
+          package-manager-cache: false
+      - id: identify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+        run: node trusted/tools/deploy/resolve.mjs
+
+  deploy:
+    needs: identify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Refuse a rerun
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+        run: test "$ATTEMPT" = 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: trusted/.nvmrc
+          package-manager-cache: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.identify.outputs.sha }}
+          path: candidate-src
+          persist-credentials: false
+      - name: Install pinned Wrangler
+        working-directory: trusted/tools/deploy
+        run: npm ci --ignore-scripts
+      - name: Deploy the checked candidate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SHA: ${{ needs.identify.outputs.sha }}
+          RUN_ID: ${{ needs.identify.outputs.run_id }}
+          RUN_ATTEMPT: ${{ needs.identify.outputs.run_attempt }}
+          ASSETS_ARTIFACT_ID: ${{ needs.identify.outputs.assets_artifact_id }}
+          INVENTORY_ARTIFACT_ID: ${{ needs.identify.outputs.inventory_artifact_id }}
+        shell: bash
+        run: |
+          node trusted/tools/deploy/deploy.mjs --production \
+            --sha "$SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --assets-artifact-id "$ASSETS_ARTIFACT_ID" --inventory-artifact-id "$INVENTORY_ARTIFACT_ID"

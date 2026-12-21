@@ -9,11 +9,16 @@ codex, Antigravity, or any other), and to the people directing them.
 This repository is the website of IronAFS, a modern AFS client in Rust
 ([ironafs/ironafs](https://github.com/ironafs/ironafs)): an Astro static site
 with a three.js hero, a scroll story told section by section, and the brand
-files. It holds a small edge Worker for the regional analytics check, awaiting deployment, and has no accounts. Google Analytics is on by default for US visits after an edge GeoIP check, with a one-click opt-out; elsewhere or if the check fails, it is off until allowed. Global Privacy Control forces it off; closing the notice is not consent.
+files. Cloudflare Workers Static Assets serves the site, with a small Worker
+for the regional analytics check. The site has no accounts. Google Analytics
+is on by default for US visits after an edge GeoIP check, with a one-click
+opt-out. Elsewhere or if the check fails, it is off until allowed. Global
+Privacy Control forces it off. Closing the notice gives no consent.
 
-The staging deploy workflow holds the repository's only credentials.
-The owner dispatches and approves each staging deploy of the head of
-`main`. See [Deploying the site](docs/deployment.md).
+Separate Cloudflare credentials are held in the protected `staging` and
+`production` environments. Each deployment token can replace or delete
+any Worker on the account. The owner dispatches and personally approves
+every deploy of the head of `main`. See [Deploying the site](docs/deployment.md).
 
 ## Start here
 

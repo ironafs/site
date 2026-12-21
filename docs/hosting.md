@@ -3,21 +3,45 @@
 
 # Hosting on Cloudflare
 
-The site runs on Cloudflare Workers static assets at `staging.ironafs.org`,
-with a small edge Worker for the regional analytics check. This document
-describes the response contract, the hosting modules, the Cloudflare build,
-the policy Worker, the browser's policy and cookie handling, the local
-harness, `check-live` and the test suite.
+Cloudflare Workers Static Assets serves `www.ironafs.org` and
+`staging.ironafs.org`, with a small Worker for the regional analytics
+check. [Deploying the site](deployment.md) covers the checked candidate,
+managed zone rules, cutover and recovery.
 
-[Deploying the site](deployment.md) covers staging deploys, zone-rule
-management and the checks before production. Production activation (Part B,
-class R) is not yet designed.
+## Production routing
+
+The production Worker is `ironafs-site-production`. The dashboard
+binds exactly `www.ironafs.org/*` in fail-closed mode. The temporary
+rehearsal route `preflight.ironafs.org/*` uses the same Worker and
+fail-closed setting. Staging keeps its Workers Custom Domain.
+Only the analytics policy path matches `run_worker_first`. Deployments
+carry the Worker and its static assets, with route and DNS management
+handled in the dashboard.
+
+Use a dashboard Single Redirect on exactly `ironafs.org` that returns
+308 with destination
+`concat("https://www.ironafs.org", raw.http.request.uri.path)`
+and query preservation enabled. The bare name has no Worker route.
+Set `Strict-Transport-Security` to
+`max-age=31536000; includeSubDomains; preload` on bare 308 responses
+with an exact-host response-header transform placed first in the phase.
+Keep zone-wide HSTS settings unchanged. A separate Single
+Redirect matches `http.host eq "www.ironafs.org" and not ssl` and
+returns 308 with the same destination expression and query preservation.
+
+Check the bare redirect with GET and HEAD without following redirects,
+using `/`, `/privacy/`, `/privacy?x=1&y=2`, `/a%2Fb/%7Ename?x=%2F`,
+a missing page and the policy path. Require one absolute HTTPS
+`Location` preserving the path, percent-encoding and query,
+exactly one HSTS field, no cookie or indexing restriction and empty
+HEAD bodies. Follow separately to verify the destination without a
+loop. The [activation runbook](deployment.md#production-activation)
+requires these checks through confirmed proxied addresses on the bare
+name and an exact HTTP 308 check on `www`.
 
 ## The effective contract on Cloudflare
 
-`check-live` enforces this contract on staging and production. It was
-measured on the live site on 2026-12-14, with the accepted departures
-below. Its literal values live in `tests/fixtures/hosting-contract.json`,
+`check-live` enforces this contract on staging and production. Its literal values live in `tests/fixtures/hosting-contract.json`,
 transcribed from the tables below and never imported from the code it
 checks.
 
@@ -56,7 +80,7 @@ The "Source" column says where each value comes from:
 | C10 | unhashed JS or CSS (`/intro-gate.js`) | 200 | `no-cache` | all seven | `_headers` |
 | C11 | `GET`/`HEAD /privacy/analytics-policy` | 200, `Content-Type: application/json`, body exactly `{"mode":"opt-out"}` for country `US`, else exactly `{"mode":"opt-in"}` | `private, no-store` | all seven | Worker |
 | C12 | another method on the policy path | 405, `Allow: GET, HEAD`, empty body | `private, no-store` | all seven | Worker |
-| C13 | the policy path past the free plan's daily limit | Cloudflare's 429 | exempt | exempt | platform |
+| C13 | the policy path with a qualifying platform 429 | rate limiting of unknown cause | exempt | exempt | platform |
 | C14 | every response on the staging hostname except C13 | | | | adds `X-Robots-Tag: noindex`, exactly once (zone, staging only; never on `www`) |
 
 **"Zone (set)"** means the rule replaces a header if the assets layer has
@@ -73,16 +97,9 @@ US exit. It also stops Cloudflare compressing those responses: on staging,
 `check-live`'s gzip probe of `/` observes no `Content-Encoding`. Redirects
 (C2, C3) have no body, and unhashed JS and CSS (C10) keep `no-cache`.
 
-**Departures from the current origin:**
-
-| | Current origin | On Cloudflare |
-|---|---|---|
-| Trailing-slash redirect | 308 | 307 |
-| `/404.html` | 200 | redirects to `/404` |
-| `Server` header | `Web Server` mask | `Server: cloudflare` |
-| Compression | `zstd gzip` | Cloudflare's choice; HTML is served uncompressed under `no-transform` |
-| Other methods on the policy path | answered | 405 |
-| Past the free plan's daily limit | answered | C13 |
+The policy-path exemption is limited to C13. A failed policy request
+leaves the browser off by default. A failure affecting ordinary pages
+requires [production recovery](deployment.md#production-recovery).
 
 ## The hosting module
 
@@ -104,9 +121,12 @@ media type (`application/json`), `Allow` value (`GET, HEAD`), exact policy
 bodies (`policyBodies`), and the browser's policy acceptance function
 (`acceptedPolicy`).
 
-**Zone rules for staging.** [Deployment](deployment.md#zone-rules) installs
-all four. `zoneRules` also holds `www` copies of Z1, Z2 and Z4 for Part B.
-Z3 has no `www` copy and is never installed for `www`.
+**Managed zone rules.** [Deployment](deployment.md#zone-rules) installs
+Z1 through Z4 for the exact staging hostname. The exact `www.ironafs.org`
+copies use refs `ironafs-www-z1`, `ironafs-www-z2`, and `ironafs-www-z4`
+and description prefix `IronAFS www `. They use the same actions and
+path or status conditions as staging. Z3 is staging-only. Each phase
+orders foreign rules first, then the production block, then staging.
 
 | | Hostname | Path | Status | Action |
 |---|---|---|---|---|
@@ -125,8 +145,8 @@ Z3 has no `www` copy and is never installed for `www`.
    ordinary `dist/` output stays byte-for-byte untouched and holds no
    `_headers` file.
 2. **`worker/index.mjs`.** Uses `policyHeaders` and `src/hosting/policy.mjs`.
-3. **`tools/zone-rules.mjs`.** Renders the staging entries of `zoneRules`
-   for Cloudflare's Rulesets API ([Deployment](deployment.md#zone-rules)).
+3. **`tools/zone-rules.mjs`.** Renders the selected host's entries from
+   `zoneRules` for Cloudflare's Rulesets API ([Deployment](deployment.md#zone-rules)).
 4. **`src/scripts/analytics-consent.ts`.** Uses `policyPath` and
    `acceptedPolicy`.
 5. **`tests/e2e/serve.mjs`.** Uses `securityHeaders`, `policyHeaders` and
@@ -193,6 +213,53 @@ importing from `src/hosting/headers.mjs` and `src/hosting/policy.mjs`.
 - **What it reads.** Only `request.cf?.country`, never a request header. It
   never logs, stores or returns the country, and uses no Cache API.
 - **Every other path** goes to `env.ASSETS.fetch(request)` unchanged.
+
+## Invocation accounting
+
+On 2026-12-21, staging recorded exactly one Worker invocation for twenty
+missing-path requests and one policy POST. The static `404-page` handler
+answered the misses. Qualifying requests to the analytics policy path
+invoke the Worker. Successful static assets are free and unlimited.
+
+In the production rehearsal, take before-and-after counts for ten
+distinct missing hashed paths, ten distinct missing page paths, one
+policy POST and twenty GETs of existing assets. Expect 404, 405 and 200
+respectively. The policy POST is the invocation control. Record any
+difference in missing-path accounting and require zero Worker
+invocations attributable to the twenty successful asset requests.
+If successful assets invoke the Worker or unrelated traffic prevents
+attribution, stop before activation. Establish the cause, correct any
+configuration or routing defect and repeat the measurement.
+
+The owner approved keeping Workers Paid and its costs on 2026-12-21.
+The account includes 10 million requests and 30 million CPU milliseconds
+monthly. Additional requests cost $0.30 per million and there is no daily
+request limit. Staging and production share that allowance. The zone plan
+and the account's Workers allowance are separate. Where supported, set
+included-usage notifications at 70% and 90%. At 90%, suspend optional
+checks and inspect usage. Without alerts, inspect usage at deploys and
+during incidents.
+
+Keep routes fail closed. Investigate a policy-path 429 using the account
+meter and provider status. With healthy assets, a policy-only failure
+leaves analytics off by default and explicit choices still apply.
+
+## Hosting disclosure
+
+The [privacy policy](https://www.ironafs.org/privacy/) explains that
+Cloudflare serves the site and receives the visitor's IP address. When
+there is no saved analytics choice and Global Privacy Control is off,
+the page makes one extra request. Cloudflare estimates the visitor's
+country and the Worker returns only the default setting. The answer
+lasts for the current page. The Worker sets no cookies and keeps no
+routine access log. The published paragraph describes the site's Worker.
+Its approved review date is 2026-12-21.
+
+The Cloudflare artifact carries this paragraph from its first deploy.
+`dist-cloudflare/` contains the same bytes as `dist/` plus `_headers`.
+The existing public site retains its neutral wording until the switch.
+During DNS convergence, a page can request a hashed asset from the
+other release and need a reload.
 
 ## The browser's policy check
 
@@ -495,8 +562,8 @@ and `npm run test:e2e`.
   from the contract file with no `Set-Cookie`; other paths go to
   `ASSETS.fetch` unchanged.
 - **Tag host allowlist:** `www.ironafs.org`, `127.0.0.1` and `localhost`
-  allow the tag; `staging.ironafs.org`, `ironafs.org`,
-  `www.ironafs.org.example` and an empty hostname do not.
+  allow the tag. The test checks staging, the bare name, a lookalike
+  hostname and an empty hostname as exclusions.
 - **`cookiePlan`:** for `www.ironafs.org` it matches the production
   settings, names, legacy names, disabled predicate and all three ordered
   domains; for `staging.ironafs.org`, `127.0.0.1`, `localhost` and another
@@ -617,8 +684,10 @@ in `npm test`):
   path on both hosts.
 
 **Zone-rules tool tests** (`tests/build/zone-rules.test.mjs`, in `npm test`)
-verify `tools/zone-rules.mjs`'s rendered staging rules, foreign-rule
-preservation, precedence checks and Z5 retirement.
+verify the rendered staging and `--www` rules, staging Z5 retirement,
+production placement before staging, sibling preservation, foreign-rule
+notices and precedence checks. They also cover concurrent edits, retry
+after a partial write and a second apply with no writes.
 
 **Browser tests** (`npm run test:e2e`, using `tests/e2e/serve.mjs`):
 - **`tests/e2e/privacy.spec.mjs`** runs on `127.0.0.1` and covers the
@@ -647,13 +716,6 @@ preservation, precedence checks and Z5 retirement.
     mock writes `.ironafs.org` cookies, a saved grant keeps them across
     reload while clearing legacy cookies, and declining clears both
     exact-host and parent-domain cookies.
-
-## Requirements carried to later parts
-
-[Deployment](deployment.md) covers the staging pipeline, Z1 to Z4 and the
-checks before production. Its [requirements for Part B](deployment.md#carried-to-b)
-include the regional checks, deployment credentials, shared quota,
-rollback and failback. Part B also covers the `www` copies of Z1, Z2 and
-Z4 only, retiring the origin, and the privacy page's Cloudflare wording so
-that a build served by the current origin on failback never says
-Cloudflare.
+  - on `www.ironafs.org`, policy 403, 429, 503 and a timeout keep
+    analytics off until an explicit grant. GPC then overrides the saved
+    grant, disables permission controls and saves a denial.

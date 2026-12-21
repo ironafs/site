@@ -11,7 +11,8 @@ import { github, identityFields, loopbackURL, ResolutionError, resolveCandidate,
 const execute = promisify(execFile);
 const workerInputs = ['worker/index.mjs', 'src/hosting/headers.mjs', 'src/hosting/policy.mjs'];
 const wrangler = 'tools/deploy/node_modules/wrangler/bin/wrangler.js';
-const staging = 'https://staging.ironafs.org';
+const stagingURL = 'https://staging.ironafs.org';
+const productionURL = 'https://www.ironafs.org';
 const pathEnv = () => ({ PATH: process.env.PATH ?? '' });
 const waitSeconds = 300;
 // A wall-clock limit for the whole check, so a slow server cannot outlast the job.
@@ -69,7 +70,7 @@ function exactKeys(object, keys) {
     keys.every(key => Object.hasOwn(object, key));
 }
 
-function writeConfig(source, candidate) {
+function writeConfig(source, candidate, production = false) {
   const base = JSON.parse(readFileSync(ordinaryFile(source, 'wrangler.jsonc'), 'utf8').replace(/^\/\/.*\n/gm, ''));
   const { assets, compatibility_date } = base;
   if (!exactKeys(base, ['name', 'main', 'compatibility_date', 'workers_dev', 'preview_urls', 'observability', 'assets']) ||
@@ -83,7 +84,8 @@ function writeConfig(source, candidate) {
     throw new DeployError('Checked Wrangler configuration is outside the allowlist');
   }
   const config = {
-    name: 'ironafs-site-staging', main: workerInputs[0], compatibility_date,
+    name: production ? 'ironafs-site-production' : 'ironafs-site-staging',
+    main: workerInputs[0], compatibility_date,
     assets: {
       directory: './assets', binding: 'ASSETS', not_found_handling: assets.not_found_handling,
       html_handling: assets.html_handling, run_worker_first: assets.run_worker_first,
@@ -116,32 +118,50 @@ async function download(client, id, runner, destination) {
 const compareSnapshots = (roots, before) =>
   roots.every(([root, except], i) => snapshot(root, except) === before[i]);
 
-function versionFrom(stdout) {
-  const label = 'Worker Version ID:';
+function reportedVersion(stdout, label) {
   const lines = stdout.split(/\r?\n/).filter(line => line.trimStart().startsWith(label));
-  const version = lines.length === 1 && new RegExp('^' + label + ' (' + uuid + ')$').exec(lines[0].trim())?.[1];
+  if (lines.length === 1) return new RegExp('^' + label + ' (' + uuid + ')$').exec(lines[0].trim())?.[1];
+}
+
+function versionFrom(stdout) {
+  const version = reportedVersion(stdout, 'Worker Version ID:');
   if (!version) throw new DeployError('Wrangler did not report a valid version id');
   return version;
 }
 
-function argsIdentity(args) {
+function deploymentArgs(args) {
   const identity = {};
+  const modes = new Set();
   const flags = new Map(identityFields.map(field => ['--' + field.replaceAll('_', '-'), field]));
-  while (args.length) {
-    const field = flags.get(args.shift());
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--dry-run' || arg === '--production') {
+      if (modes.has(arg)) throw new DeployError('Invalid deployment argument');
+      modes.add(arg);
+      continue;
+    }
+    const field = flags.get(arg);
     if (!field || Object.hasOwn(identity, field)) throw new DeployError('Invalid deployment argument');
-    identity[field] = args.shift();
+    identity[field] = args[++i];
   }
-  validateIdentity(identity);
-  return identity;
+  const dry = modes.has('--dry-run');
+  if (dry && Object.keys(identity).length) throw new DeployError('Invalid deployment argument');
+  if (!dry) validateIdentity(identity);
+  return { identity, dry, production: modes.has('--production') };
 }
 
 async function deploy(args) {
-  const identity = argsIdentity(args);
+  const { identity, dry, production } = deploymentArgs(args);
+  const target = production ? 'production' : 'staging';
+  const title = production ? 'Production' : 'Staging';
+  if (dry) {
+    await dryRun(production);
+    return 0;
+  }
   const { GITHUB_WORKSPACE: workspace, RUNNER_TEMP: runner, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID } = process.env;
   if (!isAbsolute(workspace ?? '') || !isAbsolute(runner ?? '') ||
     !CLOUDFLARE_API_TOKEN || !CLOUDFLARE_ACCOUNT_ID) {
-    throw new DeployError('Required staging deploy inputs are missing or invalid');
+    throw new DeployError('Required ' + target + ' deploy inputs are missing or invalid');
   }
   const client = github();
   const trusted = join(workspace, 'trusted');
@@ -167,7 +187,7 @@ async function deploy(args) {
   const inventoryFiles = readdirSync(inventory);
   if (inventoryFiles.length !== 1 || inventoryFiles[0] !== 'inventory.json') throw new DeployError('Expected only inventory.json');
   verifyInventory(assets, ordinaryFile(inventory, 'inventory.json'));
-  const config = writeConfig(source, candidate);
+  const config = writeConfig(source, candidate, production);
   const workerCli = join(trusted, wrangler);
   const packageFile = ordinaryFile(trusted, 'tools/deploy/package.json');
   const pin = JSON.parse(readFileSync(packageFile, 'utf8')).devDependencies.wrangler;
@@ -175,31 +195,47 @@ async function deploy(args) {
   const wranglerEnv = { CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, WRANGLER_SEND_METRICS: 'false', HOME: home };
   const runWrangler = (...parameters) => child(process.execPath, [workerCli, ...parameters], candidate, wranglerEnv);
 
-  await checkIdentity();
-  const upload = await runWrangler('versions', 'upload', '--config', config, '--tag', identity.sha, '--message', identity.sha);
-  if (upload.code !== 0) throw new DeployError('Wrangler upload failed');
-  const version = versionFrom(upload.stdout);
-
-  await checkIdentity();
-  const activation = await runWrangler('versions', 'deploy', version + '@100%', '--yes',
-    '--config', config, '--message', identity.sha);
   const summaryLines = [
-    'Staging deploy', '',
+    title + ' deploy', '',
     '- SHA: ' + identity.sha,
     '- CI run: ' + identity.run_id,
     '- CI attempt: ' + identity.run_attempt,
     '- Assets artifact: ' + identity.assets_artifact_id,
     '- Inventory artifact: ' + identity.inventory_artifact_id,
     '- Wrangler: ' + pin,
-    '- Worker version: ' + version,
   ];
-  if (activation.code !== 0) {
-    summary([...summaryLines, '- Activation result is unknown. Check the active version in the Cloudflare dashboard.'].join('\n'));
-    throw new DeployError('Wrangler activation failed');
+
+  await checkIdentity();
+  // One-time production creation.
+  if (production) {
+    const creation = await runWrangler('deploy', '--config', config, '--message', identity.sha);
+    const version = reportedVersion(creation.stdout, 'Current Version ID:');
+    if (version) summaryLines.push('- Worker version: ' + version);
+    if (creation.code !== 0 || !version) {
+      const message = 'Production creation is uncertain. Reconcile the result in the Cloudflare dashboard.';
+      summary([...summaryLines, '- ' + message].join('\n'));
+      throw new DeployError(message);
+    }
+    summary(summaryLines.join('\n'));
+    await checkIdentity();
+  } else {
+    const upload = await runWrangler('versions', 'upload', '--config', config, '--tag', identity.sha, '--message', identity.sha);
+    if (upload.code !== 0) throw new DeployError('Wrangler upload failed');
+    const version = versionFrom(upload.stdout);
+
+    await checkIdentity();
+    const activation = await runWrangler('versions', 'deploy', version + '@100%', '--yes',
+      '--config', config, '--message', identity.sha);
+    summaryLines.push('- Worker version: ' + version);
+    if (activation.code !== 0) {
+      summary([...summaryLines, '- Activation result is unknown. Check the active version in the Cloudflare dashboard.'].join('\n'));
+      throw new DeployError('Wrangler activation failed');
+    }
   }
 
+  const checkTarget = production ? [productionURL] : [stagingURL, '--staging'];
   const check = await child(process.execPath, [join(trusted, 'tools/check-live.mjs'),
-    staging, '--staging', '--candidate', assets, '--wait', String(waitSeconds)], candidate, {}, checkSeconds * 1000);
+    ...checkTarget, '--candidate', assets, '--wait', String(waitSeconds)], candidate, {}, checkSeconds * 1000);
   const finished = typeof check.code === 'number';
   const lines = check.stdout ? check.stdout.replace(/\n$/, '').split('\n') : [];
   let shown = 0;
@@ -217,27 +253,28 @@ async function deploy(args) {
   const last = check.stdout.trimEnd().split('\n').at(-1);
   const policy = /^policy mode: (opt-in|opt-out|none succeeded)$/.exec(last)?.[1] ?? 'unavailable';
   summary([
-    ...summaryLines,
+    // One-time production creation already recorded the version and identity.
+    ...(production ? [] : summaryLines),
     '- check-live exit: ' + (finished ? check.code : 'none (did not finish)'),
     '- Readiness: ' + waited,
     '- Policy mode: ' + policy,
   ].join('\n'));
   if (!finished) throw new DeployError('check-live did not finish (wall-clock limit ' + checkSeconds + ' s)');
   if (check.code === 3) {
-    console.log('::warning::Staging policy requests were rate limited.');
-    summary('Warning: staging policy requests were rate limited.');
+    console.log('::warning::' + title + ' policy requests were rate limited.');
+    summary('Warning: ' + target + ' policy requests were rate limited.');
   } else if (check.code === 4) {
-    throw new DeployError('Timed out after ' + waitSeconds + ' s waiting for staging to pass the readiness checks; ' +
+    throw new DeployError('Timed out after ' + waitSeconds + ' s waiting for ' + target + ' to pass the readiness checks; ' +
       'the last round\'s failures are in the log above');
-  } else if (check.code !== 0) throw new DeployError('Staging hosting check failed');
+  } else if (check.code !== 0) throw new DeployError(title + ' hosting check failed');
   return 0;
 }
 
-async function dryRun() {
+async function dryRun(production) {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const runner = process.env.RUNNER_TEMP;
   if (!isAbsolute(runner ?? '')) throw new DeployError('RUNNER_TEMP must be an absolute directory');
-  const temp = mkdtempSync(join(runner, 'staging-dry-run-'));
+  const temp = mkdtempSync(join(runner, production ? 'production-dry-run-' : 'staging-dry-run-'));
   const candidate = join(temp, 'candidate');
   const assets = join(candidate, 'assets');
   copyWorker(root, candidate);
@@ -245,7 +282,7 @@ async function dryRun() {
   verifyInventory(join(root, 'dist-cloudflare'), join(root, 'inventory.json'));
   cpSync(join(root, 'dist-cloudflare'), assets, { recursive: true });
   verifyInventory(assets, join(root, 'inventory.json'));
-  const config = writeConfig(root, candidate);
+  const config = writeConfig(root, candidate, production);
   const home = join(temp, 'wrangler-home');
   mkdirSync(home);
   const guard = join(root, 'tests/fixtures/loopback-only.mjs');
@@ -259,14 +296,13 @@ async function dryRun() {
 export { child, copyWorker, deploy, ordinaryFile, versionFrom, workerInputs, wrangler, writeConfig };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = process.argv.slice(2);
   try {
-    const args = process.argv.slice(2);
-    if (args.length === 1 && args[0] === '--dry-run') await dryRun();
-    else process.exitCode = await deploy(args);
+    process.exitCode = await deploy(args);
   } catch (error) {
     // Child and API errors can include credentials, signed URLs or request content.
     console.error(error instanceof DeployError || error instanceof ResolutionError
-      ? error.message : 'Staging deploy could not complete the candidate checks');
+      ? error.message : (args.includes('--production') ? 'Production' : 'Staging') + ' deploy could not complete the candidate checks');
     process.exitCode = 1;
   }
 }

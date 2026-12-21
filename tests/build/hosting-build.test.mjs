@@ -8,7 +8,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allFiles, dist } from './lib.mjs';
+import { allFiles, dist, visibleText } from './lib.mjs';
+import { privacy } from '../../src/content/privacy.ts';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
 import { workerInputs } from '../../tools/deploy/deploy.mjs';
 import { assetInventory } from '../../tools/deploy/files.mjs';
@@ -36,6 +37,15 @@ test('the ordinary build is Astro alone and Cloudflare contains exactly its byte
   assert.equal(existsSync(join(dist, '_headers')), false);
   assert.deepEqual(candidate, hashes(dist));
   assert.ok(!Object.keys(candidate).some(file => /^(?:privacy\/analytics-policy(?:[/.]|$)|worker\/|src\/hosting\/|wrangler\.jsonc$)/.test(file)));
+});
+
+test('the Cloudflare candidate ships the hosting disclosure in its privacy page', () => {
+  const page = readFileSync(join(cloudflare, 'privacy/index.html'), 'utf8');
+  const hosting = /<h2 id="hosting">[^<]*<\/h2>\s*<p>([\s\S]*?)<\/p>/.exec(page);
+  assert.ok(hosting);
+  const text = visibleText(hosting[1]);
+  assert.match(text, /^Cloudflare serves this site and receives your IP address\./);
+  assert.equal(text, privacy.hosting.text);
 });
 
 test('a second Astro and Cloudflare build drops a deleted public asset and leaves dist byte-for-byte untouched', t => {

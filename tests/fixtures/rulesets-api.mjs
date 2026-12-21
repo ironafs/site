@@ -60,11 +60,12 @@ export async function rulesetsFixture(t, initial = {}) {
         return ok(ruleset);
       }
       const { position, ...payload } = body ?? {};
-      if (req.method === 'POST' && !target && position?.index >= 1) {
+      const within = last => Number.isInteger(position?.index) && position.index >= 1 && position.index <= last;
+      if (req.method === 'POST' && !target && within(rules.length + 1)) {
         rules.splice(position.index - 1, 0, stored(payload));
         return ok(ruleset);
       }
-      if (req.method === 'PATCH' && index >= 0) {
+      if (req.method === 'PATCH' && index >= 0 && (position === undefined || within(rules.length))) {
         const old = rules.splice(index, 1)[0];
         const same = Object.entries(payload).every(([key, value]) => JSON.stringify(value) === JSON.stringify(old[key]));
         rules.splice(position ? position.index - 1 : index, 0, {
