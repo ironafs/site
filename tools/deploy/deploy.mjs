@@ -85,7 +85,7 @@ function writeConfig(source, candidate, production = false) {
   }
   const config = {
     name: production ? 'ironafs-site-production' : 'ironafs-site-staging',
-    main: workerInputs[0], compatibility_date: production ? '2026-01-01' : compatibility_date,
+    main: workerInputs[0], compatibility_date,
     assets: {
       directory: './assets', binding: 'ASSETS', not_found_handling: assets.not_found_handling,
       html_handling: assets.html_handling, run_worker_first: assets.run_worker_first,

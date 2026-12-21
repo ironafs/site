@@ -297,8 +297,9 @@ The job calls `deploy.mjs --production` with the same five identity
 arguments and retains both checked-out trees, disabled credential
 persistence, the isolated pinned Wrangler install and final-step-only
 secrets. It generates configuration for `ironafs-site-production` with
-compatibility date `2026-01-01`, disables observability, previews and
-`workers_dev`, and uses the same asset and Worker input checks as staging.
+the validated `compatibility_date` from the checked `wrangler.jsonc`
+(currently `2026-01-01`). It disables observability, previews and
+`workers_dev` and uses the same asset and Worker input checks as staging.
 Dashboard routes, redirects and DNS are managed separately. Upload tags
 and annotates the version with the SHA. The third identity check precedes
 activation at 100%, which also uses the SHA message.
@@ -504,12 +505,14 @@ switching, use [production recovery](#production-recovery).
    normally disabled emergency block. Use disjoint copies of Z1, Z2 and
    Z4 for the temporary rehearsal hostname and place them before the
    managed blocks. Verify both managed targets and delete the rules token.
-3. **Verify the initial version.** Record the approved initial
+3. **Verify the initial version.** Hold merges during the initial dispatch.
+   The owner disables `create production once` immediately after the
+   attempt, including if it fails. Record the approved initial
    deployment's evidence in the tracking record and apply the pre-switch
    S2 conditions. Confirm the version UUID active at 100%, disabled
    previews and observability, and absence of a production binding.
    Download its asset and inventory artifacts by ID and verify the
-   candidate. Hold merges during the initial dispatch.
+   candidate.
 4. **Rehearse on `preflight.ironafs.org`.** Confirm the name is unused.
    Attach a fail-closed route for that hostname to the production Worker
    and create a temporary proxied A record with `192.0.2.1`. Confirm
@@ -674,7 +677,7 @@ keeping both records proxied.
 
 | Risk | Covered by |
 |---|---|
-| A wrong regional policy answer | The Worker's unit tests; spoof probes in every `check-live`; S4 from verified US and DE exits on the rehearsal hostname and on public `www`, repeated as specified below |
+| A wrong regional policy answer | The Worker's unit tests, spoof probes in every `check-live`, and S4 from verified US and DE exits on the rehearsal hostname and on public `www`. See [Regional and cache checks](#regional-and-cache-checks) for when to repeat S4 and S5. |
 | Deploying something CI did not test | Head-of-`main` only, checked three times; artifacts by id from that commit's push run; the inventory check; the checkout's commit check; the CI dry run of the same bundling; owner approval of every run; no reruns; `--ignore-scripts`; the configuration allowlist |
 | The deploy token's reach | Only the approved deploy job holds it; it never reaches a build or test step; `SECURITY.md` states its reach |
 | Shared monthly Workers usage | The owner monitors Workers Paid usage, measures production invocations before activation and investigates policy rate limiting |
@@ -707,14 +710,19 @@ The failure each guards against is reproduced in a test first.
   does not finish within its limit, or ends on a signal, writes `none (did
   not finish)` to the summary and fails the run; exit 3 warns;
   `--dry-run` needs no credential; neither the token nor the account id
-  appears in any output.
-- **The workflow file** (parsed): only `workflow_dispatch`; `permissions:
-  {}` at the top; no `${{ }}` inside any `run:` line; `deploy` uses the
-  `staging` environment and the concurrency group, and its first step
+  appears in any output. Production cases cover strict target selection,
+  the generated configuration, the exact public checker command and
+  credential-free dry runs for both targets. Creation cases cover the
+  Wrangler command, version parsing and summary before the identity recheck.
+- **The deploy workflow files** (parsed): only `workflow_dispatch` with
+  a required SHA; `permissions: {}` at the top; no `${{ }}` inside any
+  `run:` line; each deploy job uses its own protected environment and
+  concurrency group, and its first step
   refuses `run_attempt` other than 1; both Cloudflare values come from
   `secrets.` and appear only in `deploy.mjs`'s step; every checkout has
   `persist-credentials: false`; the candidate checkout's `ref` is
-  `identify`'s `sha` output.
+  `identify`'s `sha` output. The production workflow passes `--production`
+  with the same five identity arguments.
 - **Analytics:** a unit test of the host allowlist (`www.ironafs.org`,
   `127.0.0.1` and `localhost` are eligible). It checks staging, the bare
   name, a lookalike hostname and an empty hostname as exclusions. In

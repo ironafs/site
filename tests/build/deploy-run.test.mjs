@@ -572,9 +572,7 @@ test('production selector still requires the full checked CI identity', async t 
 });
 
 test('production uses the independent golden config and exact public checker arguments', async t => {
-  const { run, callArgs, candidate, checkedSha, trusted, source, state } = await fixture(t, {
-    config: config => { config.compatibility_date = '2026-02-01'; },
-  });
+  const { run, callArgs, candidate, checkedSha, trusted, source, state } = await fixture(t);
   const result = await run(['--production', ...callArgs]);
   const config = join(candidate, 'wrangler.json');
   assert.ok(existsSync(config), result.stderr);
@@ -592,6 +590,14 @@ test('production uses the independent golden config and exact public checker arg
   for (const line of expectedSummary(checkedSha, 0, 'opt-in', 'served after 12 s').replace('Staging deploy', 'Production deploy').trimEnd().split('\n')) {
     assert.ok(result.summary.split('\n').includes(line), line);
   }
+});
+
+test('production copies the checked compatibility date into its generated config', async t => {
+  const date = '2026-02-01';
+  const { run, callArgs, candidate } = await fixture(t, { config: config => { config.compatibility_date = date; } });
+  const result = await run(['--production', ...callArgs]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(JSON.parse(readFileSync(join(candidate, 'wrangler.json'), 'utf8')).compatibility_date, date);
 });
 
 test('production rejects cross-target config, changed CI identity and unsafe ZIPs before Wrangler', async t => {

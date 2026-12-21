@@ -183,7 +183,9 @@ function inspect(phase, state, desired, log, notice = false, scope = stagingScop
         if (!ref) throw new RulesError(phase + ' ' + safeId(rule) + ' missing managed ref', 2);
         if (scope === wwwScope) throw new RulesError(phase + ' ' + safeId(rule) + ' invalid managed ref', 2);
       }
-      if (notice) log(phase + ' foreign rule ' + safeId(rule));
+      if (notice && (scope !== wwwScope || !stagingScope.managed.has(ref))) {
+        log(phase + ' foreign rule ' + safeId(rule));
+      }
       assertPrecedenceIsResolvable(phase, rule, desired, scope);
     }
   }

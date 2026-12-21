@@ -50,6 +50,21 @@ const bareHsts = {
 const both = () => Object.fromEntries([cache, response].map(phase => [phase, [...wwwGolden[phase], ...golden[phase]]]));
 const phaseRules = (rulesets, phase) => rulesets.get(phase).rules;
 
+test('production plan and verify print notices only for foreign rules', async t => {
+  const initial = both();
+  initial[firewall] = [foreignFirewall];
+  initial[cache].unshift(foreignCache);
+  initial[response].unshift(bareHsts);
+  const { run, rulesets, writes } = await fixture(t, initial);
+  const notices = [firewall, cache, response].map(phase => phase + ' foreign rule ' + phaseRules(rulesets, phase)[0].id);
+  for (const command of ['plan', 'verify']) {
+    const result = await run(command, '--www');
+    assert.equal(result.code, 0, result.stdout);
+    assert.deepEqual(result.stdout.trimEnd().split('\n'), notices, command);
+  }
+  assert.deepEqual(writes(), []);
+});
+
 test('production plan and apply add only the exact www rules before staging and a second apply writes nothing', async t => {
   const { run, rulesets, writes } = await fixture(t, {
     [firewall]: [foreignFirewall], [cache]: [foreignCache, ...golden[cache]], [response]: [bareHsts, ...golden[response]],

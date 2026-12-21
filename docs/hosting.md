@@ -684,8 +684,10 @@ in `npm test`):
   path on both hosts.
 
 **Zone-rules tool tests** (`tests/build/zone-rules.test.mjs`, in `npm test`)
-verify `tools/zone-rules.mjs`'s rendered staging rules, foreign-rule
-preservation, precedence checks and Z5 retirement.
+verify the rendered staging and `--www` rules, staging Z5 retirement,
+production placement before staging, sibling preservation, foreign-rule
+notices and precedence checks. They also cover concurrent edits, retry
+after a partial write and a second apply with no writes.
 
 **Browser tests** (`npm run test:e2e`, using `tests/e2e/serve.mjs`):
 - **`tests/e2e/privacy.spec.mjs`** runs on `127.0.0.1` and covers the
