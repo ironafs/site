@@ -1,16 +1,21 @@
 // A software renderer can also name a hardware GPU.
 export const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|software|basic render/i;
 
+export type Graphics = 'accelerated' | 'software-or-none' | 'unknown';
+
 /** Browsers cap live contexts. Release the probe before the scene can ask for its own. */
+function check(gl: WebGL2RenderingContext, accept: (gl: WebGL2RenderingContext) => boolean): boolean {
+  try {
+    return accept(gl);
+  } finally {
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+  }
+}
+
 function probe(accept: (gl: WebGL2RenderingContext) => boolean): boolean {
   try {
     const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return false;
-    try {
-      return accept(gl);
-    } finally {
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
-    }
+    return gl !== null && check(gl, accept);
   } catch {
     return false;
   }
@@ -35,4 +40,18 @@ function phoneContextAllowed(gl: WebGL2RenderingContext): boolean {
 
 export function hasPhoneWebGL2(): boolean {
   return probe(phoneContextAllowed);
+}
+
+/** A worker can lack WebGL even when the window has it. */
+export function probePhoneGraphics(): Graphics {
+  try {
+    if (typeof OffscreenCanvas === 'undefined' || typeof WebGL2RenderingContext === 'undefined') return 'unknown';
+    const canvas = new OffscreenCanvas(1, 1);
+    if (typeof canvas.getContext !== 'function') return 'unknown';
+    const gl = canvas.getContext('webgl2');
+    if (!gl) return 'unknown';
+    return check(gl, phoneContextAllowed) ? 'accelerated' : 'software-or-none';
+  } catch {
+    return 'unknown';
+  }
 }

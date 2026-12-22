@@ -202,12 +202,112 @@ export async function pinnedAt(page, f) {
 
 export const settle = page => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50)))));
 
+const probePath = /^\/_astro\/probe-worker-[\w-]+\.js$/;
+
+/** Only the emitted module worker is under test. Native jobs still run the actual script. */
+export async function graphicsWorker(page, mode = 'accelerated') {
+  if (process.env.BUDGET_HW) return;
+  const requests = [], responses = [];
+  page.context().on('request', r => {
+    if (probePath.test(new URL(r.url()).pathname)) requests.push(r.url());
+  });
+  page.context().on('response', r => {
+    if (probePath.test(new URL(r.url()).pathname)) responses.push({ url: r.url(), status: r.status(), type: r.headers()['content-type'] });
+  });
+  await page.addInitScript(({ mode, pattern }) => {
+    const path = new RegExp(pattern);
+    const jobs = [], send = [];
+    const Native = window.Worker;
+    const violations = [];
+    document.addEventListener('securitypolicyviolation', e => violations.push(e.violatedDirective));
+    const Worker = new Proxy(Native, {
+      construct(target, args, receiver) {
+        const url = new URL(args[0], document.baseURI);
+        if (args[1]?.type !== 'module' || url.origin !== location.origin || !path.test(url.pathname) || url.search || url.hash) {
+          return Reflect.construct(target, args, receiver);
+        }
+        const job = { at: document.readyState, built: false, answers: [], prevented: 0, terminated: 0, late: 0 };
+        const index = jobs.push(job) - 1;
+        const action = mode;
+        if (action === 'throw') throw new Error('worker unavailable');
+        if (action === 'native') {
+          const worker = Reflect.construct(target, args, receiver);
+          job.built = true;
+          worker.addEventListener('message', event => job.answers.push(event.data));
+          const terminate = worker.terminate;
+          worker.terminate = function () { job.terminated++; return terminate.call(this); };
+          return worker;
+        }
+
+        const worker = new EventTarget();
+        let saved;
+        const add = worker.addEventListener;
+        worker.addEventListener = function (name, listener, ...rest) {
+          if (name === 'message') saved = listener;
+          return add.call(this, name, listener, ...rest);
+        };
+        for (const name of ['message', 'error', 'messageerror']) {
+          let current;
+          Object.defineProperty(worker, 'on' + name, {
+            get: () => current,
+            set(listener) {
+              if (current) worker.removeEventListener(name, current);
+              if (listener) worker.addEventListener(name, listener);
+              current = listener;
+            },
+          });
+        }
+        job.built = true;
+        worker.terminate = () => { job.terminated++; };
+        send[index] = answer => {
+          const event = answer === 'error' ? new ErrorEvent('error', { cancelable: true, message: 'private test detail' })
+            : new MessageEvent(answer === 'messageerror' ? 'messageerror' : 'message', { data: answer });
+          if (job.terminated) {
+            // Exercise the callback even after the listener has been removed.
+            saved.call(worker, event);
+            job.late++;
+          } else {
+            job.answers.push(answer);
+            worker.dispatchEvent(event);
+            if (event.defaultPrevented) job.prevented++;
+          }
+        };
+        if (action !== 'hold') setTimeout(() => send[index](action), 0);
+        return worker;
+      },
+    });
+    window.Worker = Worker;
+    window.__graphics = {
+      jobs, violations,
+      next(value) {
+        mode = value;
+        if (value === 'missing') delete window.Worker;
+        else window.Worker = Worker;
+      },
+      reply(answer, index = send.length - 1) { send[index](answer); },
+    };
+  }, { mode, pattern: probePath.source });
+  const read = () => page.evaluate(() => window.__graphics.jobs);
+  return {
+    requests, responses, read,
+    next: value => page.evaluate(value => window.__graphics.next(value), value),
+    reply: (answer, index) => page.evaluate(([answer, index]) => window.__graphics.reply(answer, index), [answer, index]),
+    async done(count) {
+      await expect.poll(async () => (await read()).map(job => job.terminated)).toEqual(Array(count).fill(1));
+      return read();
+    },
+  };
+}
+
+export const pauseHero = page => page.addInitScript(() => sessionStorage.setItem('ironafs-hero-paused', '1'));
+
 /**
  * Give a scene test a capable phone only at its target width or on touch. An explicit case can also supply
  * weak inputs on a desktop to prove the loader ignores them. Keep the renderer and the scene's own GL untouched.
  */
-export async function phoneInputs(page, options) {
+export async function phoneInputs(page, options, mode = 'accelerated') {
   if (process.env.BUDGET_HW || (!options && page.viewportSize().width > 899 && !test.info().project.use.hasTouch)) return;
+  const worker = await graphicsWorker(page, mode);
   await page.addInitScript(overrides => {
     const inputs = {
       connection: 'present', saveData: false, effectiveType: '4g', deviceMemory: 8, hardwareConcurrency: 8,
@@ -303,6 +403,7 @@ export async function phoneInputs(page, options) {
       return gl;
     };
   }, options);
+  return worker;
 }
 
 /** Watch the built hero from before navigation. A failed request and even a preload never used both count. */
@@ -339,7 +440,10 @@ export async function watchHero(page) {
               h.live++;
               h.phaseAtFrame = r.target.dataset.phase;
             }
-            if (r.attributeName === 'data-await-melt') h.waits++;
+            if (r.attributeName === 'data-await-melt') {
+              h.waits++;
+              h.waitStarted = performance.now();
+            }
           }
         }
         for (const node of r.addedNodes) {
@@ -418,12 +522,14 @@ export async function watchHero(page) {
       const resources = h.resources.slice();
       document.querySelectorAll(selector).forEach(el => record(el.src || el.href, resources));
       performance.getEntriesByType('resource').forEach(entry => record(entry.name, resources));
-      return { ...h, resources, phone: window.__phone, seen: localStorage.getItem('ironafs-intro-seen') };
+      return { ...h, resources, phone: window.__phone, jobs: window.__graphics?.jobs ?? [], seen: localStorage.getItem('ironafs-intro-seen') };
     };
   }, { files: [...paths], full: consoleLines.join('') });
 
+  let prior = 0;
   async function read() {
     const state = await page.evaluate(() => window.__readHero());
+    state.workers = state.jobs.length - prior;
     if (state.phone) {
       const { acquired, releases, unavailable, losses, lost, generic } = state.phone;
       expect(releases, 'one release attempt for each acquired probe').toBe(acquired);
@@ -435,8 +541,18 @@ export async function watchHero(page) {
     return { ...state, probes: state.phone?.probes ?? state.probes, attempts: [...requests, ...state.resources] };
   }
 
+  // An automatic start can join the logo's job. For isolated counts let that job finish first.
+  async function settled() {
+    await expect.poll(async () => (await read()).jobs.every(job => !job.built || job.terminated === 1)).toBe(true);
+    await settle(page);
+  }
+  async function isolate() {
+    await settled();
+    prior = (await read()).jobs.length;
+  }
+
   /** Hold only the loader's callback, after the browser has really delivered it. */
-  async function idle(url, before = async () => {}) {
+  async function releaseIdle(url, before = async () => {}, join = false) {
     await page.addInitScript(() => {
       const idle = window.requestIdleCallback;
       window.requestIdleCallback = function (callback, options) {
@@ -460,12 +576,17 @@ export async function watchHero(page) {
       expect(start.probes).toBe(0);
       expect(start.phone?.reads ?? []).toEqual([]);
       expect(start.canvases).toBe(0);
+      if (!join) await isolate();
       await before();
     } finally {
       await page.evaluate(() => window.__releaseIdle?.());
     }
     expect(await page.evaluate(() => window.__idleDone)).toBe(true);
-    await settle(page);
+  }
+
+  async function idle(url, before) {
+    await releaseIdle(url, before);
+    await settled();
   }
 
   async function live(phase, count = 1) {
@@ -485,7 +606,7 @@ export async function watchHero(page) {
     return state;
   }
 
-  async function poster({ events = [], seen = null, typed = false, instant = false, waits = 0, before } = {}) {
+  async function poster({ events = [], seen = null, typed = false, instant = false, expired = false, waits = 0, before } = {}) {
     const hero = page.locator('#hero');
     await expect(hero).toHaveAttribute('data-phase', 'cooled', { timeout: 20_000 });
     const image = hero.locator('img.hero-poster, .hero-poster img').first();
@@ -514,7 +635,7 @@ export async function watchHero(page) {
       expect(state.prefixes).toEqual(Array.from({ length: consoleLines.join('').length }, (_, i) => i + 1));
       expect(state.hidden).toBe(true);
       expect(state.early).toBe(false);
-    } else if (instant) {
+    } else if (instant || expired) {
       expect(state.prefixes).toEqual([consoleLines.join('').length]);
     } else {
       expect(state.writes).toBe(0);
@@ -523,7 +644,7 @@ export async function watchHero(page) {
     expect(errors).toEqual([]);
     return state;
   }
-  return { read, idle, live, poster };
+  return { read, idle, releaseIdle, isolate, settled, live, poster };
 }
 
 /** Every connector endpoint that is off its box's named edge by more than 2 px, for every scene, as strings. */
@@ -576,16 +697,9 @@ timed visit is not the browser's first paint.</p>
 <canvas width="64" height="64"></canvas>`;
 
 /**
- * Warms the browser's GPU process before a timed first visit, in a throwaway context: the site's /404 page until it
- * has painted (the header, the fonts and the base sheet; no hero and no WebGL), then the generic page above (and,
- * with `webgl`, a WebGL2 clear). A fresh headless browser has no GPU shader cache: its first page pays about 2 s
- * compiling the rasterizer's shaders before anything is painted (2026-11-22: first paint 3.3 s cold, 1.3 s warm, under
- * SwiftShader and on a Metal GPU alike), which a visitor's browser, with its shader cache on disk, never pays. Whether
- * a timed test was its worker's first page decided whether its LCP passed. : the warm-up used to be a
- * visit to `/` until the hero's scene drew, which compiled the hero's own shaders, so the "first visit" left out their
- * cold compilation; now nothing of the scene is loaded before the timed visit. (The generic page alone was measured
- * too: the phone LCP then rose from about 1.4 s to 3.15 s, the rasterizer's cold start for this site's first paint,
- * which /404 warms without the scene.) The timed visit keeps its own fresh context: no storage, no HTTP cache.
+ * Warm the rasterizer on the 404 page and generic content so cold shader compilation does not dominate LCP.
+ * Phone logos can check WebGL on the 404 page. No hero scene loads there. A separate context keeps the
+ * measured visit free of storage and cached requests.
  */
 export async function warmUp(browser, use, { webgl = false } = {}) {
   const context = await browser.newContext({ baseURL: use.baseURL, viewport: use.viewport, isMobile: use.isMobile, hasTouch: use.hasTouch });

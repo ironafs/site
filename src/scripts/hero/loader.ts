@@ -1,6 +1,7 @@
 // Automatic starts wait for load and idle. Check each new start before downloading the scene so a phone
 // that needs the poster can keep it without paying for three.js.
 import type { HeroScene, Phase, StartAt, Tier } from './scene';
+import { phoneGraphics } from '../phone-graphics';
 import { heroPaused, setHeroPaused } from './pause';
 import { MIN_FPS, phoneAllowsScene, tierFor } from './tier';
 import { hasPhoneWebGL2, hasWebGL2 } from './webgl';
@@ -8,6 +9,7 @@ import { hasPhoneWebGL2, hasWebGL2 } from './webgl';
 export { MIN_FPS, tierFor };
 
 type Live = { scene: HeroScene | null; canvas: HTMLCanvasElement; released: boolean };
+type Kind = 'first' | 'return' | 'replay' | 'resume';
 
 const IDLE_TIMEOUT_MS = 1500;
 /**
@@ -85,8 +87,8 @@ function whenIdle(callback: () => void): void {
 /**
  * While a scene is live it owns #hero[data-phase] and, from its first drawn frame, sets #hero[data-scene="live"]
  * (the poster gives way to the canvas). When an intro scene is on its way, #hero[data-await-melt] tells the
- * console to wait for hero:melt. A first visit refused at idle fires hero:no-scene so the console can type on
- * its own. A failed intro build fires hero:scene-end so the console completes at once.
+ * console to wait for hero:melt. Refusing an intro the console is waiting for fires hero:no-scene so it can type
+ * on its own. A failed intro build fires hero:scene-end so the console completes at once.
  *
  * Every start takes a token before it can wait. A later start or a fallback invalidates the token so a stale
  * callback cannot start or take over a newer scene.
@@ -97,6 +99,7 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
   const testHook = new URLSearchParams(window.location.search).has('test'); // the spec hook, never otherwise
   let current: Live | null = null;
   let pending: Live | null = null;
+  let checking: AbortController | null = null;
   let token = 0;
   let replaying = false;
   // the intro gave no frame in time: nothing still loading may start, and the visitor has not seen the intro
@@ -108,6 +111,9 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
   /** A build can be waiting for a frame or between parts. Detach its canvas now, even if the tab is hidden. */
   function nextToken(): number {
     const mine = ++token;
+    const previous = checking;
+    checking = null;
+    previous?.abort();
     if (pending) release(pending, false);
     return mine;
   }
@@ -279,20 +285,43 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
     return false;
   }
 
-  function attempt(kind: 'first' | 'return' | 'replay' | 'resume', mine: number): void {
-    if (!canStart(mine)) return;
-    const tier = tierFor(window);
-    const allowed = tier === 'desktop' ? hasWebGL2() : phoneAllowsScene(navigator) && hasPhoneWebGL2();
+  function decide(kind: Kind, mine: number, tier: Tier, allowed: boolean, waitedReplay: boolean): void {
     // A getter or the probe can run other code. Check again before changing the wait or starting the imports.
     if (!canStart(mine)) return;
     if (!allowed) {
       clearScene();
-      // Only the first visit needs waking. Replay's click starts typing when its event returns.
-      if (kind === 'first') hero.dispatchEvent(new CustomEvent('hero:no-scene'));
+      // A synchronous Replay refusal lets the click itself start typing.
+      if (kind === 'first' || waitedReplay) hero.dispatchEvent(new CustomEvent('hero:no-scene'));
       return;
     }
-    if (kind === 'replay') awaitIntro();
+    if (kind === 'replay' && !waitedReplay) awaitIntro();
     void run(kind === 'first' || kind === 'replay' ? 'intro' : 'finished', mine, tier);
+  }
+
+  function attempt(kind: Kind, mine: number): void {
+    if (!canStart(mine)) return;
+    const tier = tierFor(window);
+    if (tier === 'desktop') return decide(kind, mine, tier, hasWebGL2(), false);
+    if (!phoneAllowsScene(navigator)) return decide(kind, mine, tier, false, false);
+    if (!canStart(mine)) return;
+
+    // Replay's click checks for the wait as soon as its event returns.
+    const waitedReplay = kind === 'replay';
+    if (waitedReplay) awaitIntro();
+    const controller = new AbortController();
+    checking = controller;
+    void phoneGraphics(controller.signal).then(answer => {
+      if (checking === controller) checking = null;
+      if (!canStart(mine)) return;
+      // Both the viewport and the cheap hints can change while the worker runs.
+      const tier = tierFor(window);
+      if (tier === 'desktop') return decide(kind, mine, tier, hasWebGL2(), waitedReplay);
+      if (answer === 'software-or-none' || !phoneAllowsScene(navigator)) {
+        return decide(kind, mine, tier, false, waitedReplay);
+      }
+      if (!canStart(mine)) return;
+      decide(kind, mine, tier, answer === 'accelerated' || hasPhoneWebGL2(), waitedReplay);
+    });
   }
 
   // Read the head mark before the console rewrites it. Without the constructor the first visit can type

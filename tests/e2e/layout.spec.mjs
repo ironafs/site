@@ -7,7 +7,16 @@ const ratio = 3.886;
 
 async function expectReadyLogoRatio(page, message) {
   const logo = page.locator('#site-header [data-rust-logo]');
-  await expect(logo.locator('canvas.rl-canvas')).toBeAttached();
+  await page.evaluate(() => document.fonts.ready);
+  await expect.poll(() => logo.evaluate(host => host.dataset.rust !== 'waiting' &&
+    (host.dataset.rust === 'static-rust' || !!host.querySelector('canvas.rl-canvas')))).toBe(true);
+  if (await logo.getAttribute('data-rust') === 'static-rust') {
+    await expect(logo.locator('.rl-canvas')).toHaveCount(0);
+    await expect(logo.locator('.rl-afs')).toBeVisible();
+  } else await expect(logo.locator('canvas.rl-canvas')).toBeAttached();
+  if (await logo.evaluate(el => el.classList.contains('rl-text'))) {
+    await expect(logo.locator('.rl-afs')).toBeVisible();
+  }
   // The canvas can mount before ResizeObserver rebuilds it at the current font size.
   await expect(async () => {
     const r = await logo.evaluate(el => el.getBoundingClientRect().width / parseFloat(getComputedStyle(el).fontSize));

@@ -38,6 +38,19 @@
 @media (scripting: none) {
   .rl .rl-afs { background-image: linear-gradient(180deg, #c8571f, #7c2c0f); }
 }
+.rl[data-rust="static-rust"] .rl-afs { background-image: linear-gradient(180deg, #c8571f, #7c2c0f); }
+/* Reserve room for the painted letters before the script runs and through a deferred mount. */
+@media (pointer: coarse), (max-width: 899px) {
+  .rl:is(:not([data-rust]), [data-in-view][data-rust="waiting"]) .rl-afs {
+    position: relative;
+    padding-inline-end: 0.10em;
+  }
+  .rl:is(:not([data-rust]), [data-in-view][data-rust="waiting"]) .rl-steel { animation-play-state: paused; }
+}
+.rl-text .rl-afs { position: relative; padding-inline-end: 0.10em; }
+.rl-text:not(:has(.rl-canvas)) .rl-steel { animation-play-state: paused; }
+.rl-text .rl-afs:has(> .rl-canvas) { background-image: none; }
+.rl-text .rl-canvas { position: absolute; left: 0; }
 .rl-cell {
   width: 0.78em;
   height: 0.78em;
@@ -51,5 +64,6 @@
 .rl-core { filter: drop-shadow(0 0 4.2px #ff7a20) drop-shadow(0 0 11px #ff4a08); }
 .rl-canvas { display: inline-block; }
 @media (prefers-reduced-motion: reduce) {
-  .rl:not([data-settle]) .rl-steel { animation: none; }
+  .rl:not([data-settle]) .rl-steel { animation-play-state: paused; }
+  .rl:not([data-settle]):has(.rl-canvas) .rl-steel { animation: none; }
 }

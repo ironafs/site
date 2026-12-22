@@ -1,6 +1,6 @@
 import { consoleLines } from '../content/expected.mjs';
 import { test, expect } from '@playwright/test';
-import { phoneInputs, watchHero, settle } from './util.mjs';
+import { graphicsWorker, pauseHero, phoneInputs, watchHero, settle } from './util.mjs';
 
 const LINES = consoleLines;
 const TRAY_TOP = 1.22;
@@ -361,19 +361,24 @@ test('[no-webgl] without WebGL the poster stays, no page errors', async ({ page 
 
 test('[no-webgl] a 390px first visit types once and keeps the poster', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  const worker = await graphicsWorker(page, 'native');
   await noWebglVisit(page);
+  await expect(page.locator('#site-header .rl')).toHaveAttribute('data-rust', 'static-rust');
+  await expect(page.locator('#site-header canvas')).toHaveCount(0);
+  expect((await worker.read()).every(job => job.terminated === 1)).toBe(true);
 });
 
 const decisions = state => state.phone.reads.filter(key => key === 'deviceMemory').length;
 
 async function pausedPoster(page, capable) {
-  await page.addInitScript(() => sessionStorage.setItem('ironafs-hero-paused', '1'));
+  await pauseHero(page);
   await phoneInputs(page, { deviceMemory: capable ? 8 : 2 });
   const watch = await watchHero(page);
   await page.goto('/?test');
   await expect(page.locator('html')).toHaveAttribute('data-hero-paused', '');
   await expect(page.locator('html')).not.toHaveAttribute('data-intro', /.*/);
   await page.waitForTimeout(1800); // beyond the automatic start's idle timeout
+  await watch.isolate();
   const start = await watch.poster();
   expect(start.probes).toBe(0);
   expect(start.phone.reads).toEqual([]);
@@ -429,7 +434,9 @@ async function pausedScene(page) {
   });
   const before = await watch.read();
   expect(before.events).toEqual(['pause:true']);
-  expect(before.probes).toBe(1);
+  expect(before.probes).toBe(0);
+  expect(before.workers).toBe(1);
+  expect(decisions(before)).toBe(2);
   expect(before.seen).toBe('1');
   return { watch, before };
 }
@@ -446,6 +453,7 @@ test.describe('phone starts', () => {
     await settle(page);
     const state = await watch.read();
     expect(state.probes).toBe(0);
+    expect(state.workers).toBe(0);
     expect(decisions(state)).toBe(1);
     await watch.poster({ events: ['pause:false'] });
   });
@@ -454,10 +462,11 @@ test.describe('phone starts', () => {
     test(capable ? 'paused Replay probes once and starts only the intro' : 'paused Replay on a weak phone types once without starting a scene', async ({ page }) => {
       const watch = await pausedPoster(page, capable);
       await page.locator('#replay').click();
-      await settle(page);
+      await watch.settled();
       const state = await watch.read();
-      expect(state.probes).toBe(capable ? 1 : 0);
-      expect(decisions(state)).toBe(1);
+      expect(state.probes).toBe(0);
+      expect(state.workers).toBe(capable ? 1 : 0);
+      expect(decisions(state)).toBe(capable ? 2 : 1);
       const events = ['replay', 'pause:false'];
       expect(state.events).toEqual(events);
       expect(state.nested).toBe(1);
@@ -484,6 +493,7 @@ test.describe('phone starts', () => {
     });
     const state = await watch.read();
     expect(state.probes).toBe(0);
+    expect(state.workers).toBe(0);
     expect(decisions(state)).toBe(1);
     await watch.poster({ waits: 1, events: ['replay'], typed: true });
   });
@@ -510,9 +520,10 @@ test.describe('phone starts', () => {
     await watch.idle('/?test');
     await expect.poll(() => page.evaluate(() => window.__abandoned?.()), { timeout: 30_000 }).toBe(true);
     const state = await watch.read();
-    expect(state.probes).toBe(1);
+    expect(state.probes).toBe(0);
+    expect(state.workers).toBe(1);
     expect(await page.evaluate(() => window.__detached)).toBe(true);
-    expect(decisions(state)).toBe(2);
+    expect(decisions(state)).toBe(3);
     expect(state.canvases).toBe(1);
     expect(state.live).toBe(0);
     await watch.poster({ before: state, typed: true, events: ['replay'] });
@@ -530,8 +541,9 @@ test.describe('phone starts', () => {
       const state = capable ? await watch.live('chip', 2) : await watch.poster({ before, events, typed: true });
       expect(state.events).toEqual(events);
       expect(state.nested).toBe(1);
-      expect(decisions(state) - decisions(before)).toBe(1);
-      expect(state.probes - before.probes).toBe(capable ? 1 : 0);
+      expect(decisions(state) - decisions(before)).toBe(capable ? 2 : 1);
+      expect(state.workers - before.workers).toBe(capable ? 1 : 0);
+      expect(state.probes - before.probes).toBe(0);
       if (capable) await expect(hero(page)).toHaveAttribute('data-await-melt', '');
       expect(await page.evaluate(() => window.__oldScene())).toMatchObject({ requests: 0, ticks: 0, same: false });
     });
@@ -547,6 +559,7 @@ test.describe('phone starts', () => {
     expect(old.frames).toBeGreaterThan(1);
     const state = await watch.live('cooled');
     expect(state.events).toEqual(['pause:true', 'pause:false']);
+    expect(state.jobs).toEqual(before.jobs);
     expect(state.phone).toEqual(before.phone);
     expect(state.attempts).toEqual(before.attempts);
     expect(state.writes).toBe(0);
@@ -554,4 +567,160 @@ test.describe('phone starts', () => {
     expect(state.waits).toBe(0);
     expect(await page.locator('#console-typed .line').evaluateAll(els => els.map(el => el.textContent))).toEqual(LINES);
   });
+  async function hold(page, first) {
+    if (!first) await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+    const worker = await phoneInputs(page, {}, 'software-or-none');
+    const watch = await watchHero(page);
+    await watch.releaseIdle('/?test', () => worker.next('hold'));
+    await settle(page);
+    const state = await watch.read();
+    expect(state.probes).toBe(0);
+    expect(state.jobs.map(j => j.terminated)).toEqual([1, 0]);
+    expect(state.attempts).toEqual([]);
+    expect(state.canvases).toBe(0);
+    expect(state.events).toEqual([]);
+    expect(decisions(state)).toBe(1);
+    expect(state.waits).toBe(Number(first));
+    return { watch, worker };
+  }
+
+  for (const visit of ['first', 'return']) for (const action of ['Replay', 'pause', 'reduce']) {
+    test(action + ' cancels a pending ' + visit + ' check', async ({ page }) => {
+      const first = visit === 'first';
+      const { watch, worker } = await hold(page, first);
+      const events = [];
+      if (action === 'Replay') {
+        await page.locator('#replay').click();
+        expect((await worker.read()).map(job => job.terminated)).toEqual([1, 1, 0]);
+        await worker.reply('accelerated', 1);
+        await settle(page);
+        await expect(hero(page)).toHaveAttribute('data-await-melt', '');
+        await expect(page.locator('#console-typed .caret')).toHaveCount(1);
+        await expect(page.locator('#console-typed')).toHaveText('');
+        const held = await watch.read();
+        expect(held.events).toEqual(['replay']);
+        expect(held.attempts).toEqual([]);
+        expect(held.seenWrites).toBe(0);
+        await worker.reply('software-or-none');
+        await worker.done(3);
+        await worker.reply('accelerated', 1);
+        events.push('replay', 'no-scene');
+      } else {
+        if (action === 'pause') {
+          await page.locator('#hero-pause').click();
+          events.push('pause:true');
+        } else await page.emulateMedia({ reducedMotion: 'reduce' });
+        await worker.done(2);
+        if (first) events.push('scene-end:true');
+        if (action === 'reduce') await page.emulateMedia({ reducedMotion: 'no-preference' });
+        await worker.reply('accelerated', 1);
+      }
+      const replay = action === 'Replay';
+      const state = await watch.poster({
+        events, waits: Number(first || replay), seen: first ? null : '1', instant: first && !replay, typed: replay,
+      });
+      expect(state.jobs[1].late).toBe(replay ? 2 : 1);
+      expect(state.jobs).toHaveLength(replay ? 3 : 2);
+      expect(state.probes).toBe(0);
+      expect(decisions(state)).toBe(replay ? 2 : 1);
+    });
+  }
+
+  for (const answer of ['accelerated', 'unknown']) {
+    test('saveData changing during a check vetoes ' + answer, async ({ page }) => {
+      const { watch, worker } = await hold(page, true);
+      await page.evaluate(() => { window.__changePhone({ saveData: true }); });
+      await worker.reply(answer);
+      await worker.done(2);
+      const state = await watch.poster({ waits: 1, typed: true, events: ['no-scene'] });
+      expect(state.probes).toBe(0);
+      expect(decisions(state)).toBe(2);
+      expect(state.phone.reads.filter(k => k === 'saveData')).toHaveLength(2);
+    });
+  }
+
+  test('fine 899 becomes desktop at 900 while software is pending', async ({ browser }) => {
+    const context = await browser.newContext({
+      baseURL: test.info().project.use.baseURL, viewport: { width: 899, height: 844 }, hasTouch: false, isMobile: false,
+    });
+    try {
+      const page = await context.newPage();
+      const { watch, worker } = await hold(page, false);
+      const tier = () => page.evaluate(() => [matchMedia('(max-width: 899px)').matches, matchMedia('(pointer: coarse)').matches]);
+      expect(await tier()).toEqual([true, false]);
+      await page.setViewportSize({ width: 900, height: 844 });
+      expect(await tier()).toEqual([false, false]);
+      await worker.reply('software-or-none');
+      await worker.done(2);
+      const state = await watch.live('cooled');
+      expect(decisions(state)).toBe(1);
+      expect(state.probes).toBe(1);
+      expect(state.phone.debug).toBe(0);
+      expect(state.events).toEqual([]);
+      expect(state.writes).toBe(0);
+      expect(state.seen).toBe('1');
+      await expect(hero(page)).toHaveAttribute('data-fps-floor', '24');
+      await expect(page.locator('#site-header .rl')).toHaveAttribute('data-rust', 'static-rust');
+    } finally { await context.close(); }
+  });
+
+  for (const admitted of [false, true]) {
+    test(admitted ? 'admission gives the held scene a fresh visible deadline' : 'the first visible deadline cancels a held phone check', async ({ page }) => {
+      await page.clock.install();
+      await page.addInitScript(() => {
+        let hidden = false;
+        Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => hidden });
+        Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => hidden ? 'hidden' : 'visible' });
+        window.__hide = value => { hidden = value; document.dispatchEvent(new Event('visibilitychange')); };
+      });
+      const worker = await phoneInputs(page, {}, 'software-or-none');
+      const watch = await watchHero(page);
+      const held = [];
+      if (admitted) await page.route(/\/_astro\/scene\.[^/]*\.js$/, route => { held.push(route); });
+      try {
+        await watch.releaseIdle('/?test', async () => {
+          await worker.next('hold');
+          await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 500)));
+          const elapsed = await page.evaluate(() => performance.now() - window.__readHero().waitStarted);
+          expect(elapsed).toBeLessThan(10_000);
+          await page.clock.fastForward(10_000 - Math.round(elapsed));
+        });
+        const check = await watch.read();
+        expect(check.probes).toBe(0);
+        expect(check.jobs.map(j => j.terminated)).toEqual([1, 0]);
+        expect(check.attempts).toEqual([]);
+        if (admitted) {
+          await worker.reply('accelerated');
+          await expect.poll(() => held.length).toBe(1);
+          await page.clock.fastForward(11_950);
+        } else {
+          await page.evaluate(() => window.__hide(true));
+          await page.clock.fastForward(3000);
+          await page.evaluate(() => window.__hide(false));
+          await page.clock.fastForward(1950);
+        }
+        expect((await watch.read()).events).toEqual([]);
+        await expect(hero(page)).toHaveAttribute('data-await-melt', '');
+        await page.clock.fastForward(100);
+        const end = await watch.read();
+        expect(end.events).toEqual(['scene-end:false']);
+        expect(end.seenWrites).toBe(0);
+        expect(end.seen).toBeNull();
+        expect(end.prefixes).toEqual([LINES.join('').length]);
+        expect(end.jobs.map(j => j.terminated)).toEqual([1, 1]);
+        if (!admitted) await worker.reply('accelerated');
+      } finally {
+        await page.clock.resume();
+        for (const route of held) await route.continue();
+      }
+      await page.waitForTimeout(1000);
+      const state = await watch.poster({
+        events: ['scene-end:false'], expired: true, waits: 1,
+        before: admitted ? { attempts: (await watch.read()).attempts, live: 0, canvases: 0 } : undefined,
+      });
+      expect(state.probes).toBe(0);
+      expect(decisions(state)).toBe(admitted ? 2 : 1);
+      if (!admitted) expect(state.jobs[1].late).toBe(1);
+    });
+  }
 });

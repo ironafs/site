@@ -1,5 +1,7 @@
 // The iron cell turns as rust spreads over AFS. Hover burns the rust off with a glowing edge.
-// The header comes to rest at either end. The separate 404 mark keeps turning.
+// On the animated path the header rests at either end and the separate 404 mark keeps turning.
+import { tierFor } from './hero/tier';
+import { phoneGraphics } from './phone-graphics';
 
 export type RustLogoOptions = { theme: 'dark' | 'light'; settle?: boolean };
 /** A palette change keeps the current pose and rust level. */
@@ -125,7 +127,7 @@ function buildCell(svg: SVGSVGElement, light: boolean): (yaw: number, pulse: num
 }
 
 // ---------- AFS on a canvas ----------
-type Afs = { canvas: HTMLCanvasElement; fs: number; light: boolean; draw(level: number, burning: boolean): void };
+type Afs = { canvas: HTMLCanvasElement; height: number; fs: number; light: boolean; draw(level: number, burning: boolean): void };
 
 function buildAfs(fs: number, light: boolean): Afs | null {
   const canvas = document.createElement('canvas');
@@ -142,7 +144,7 @@ function buildAfs(fs: number, light: boolean): Afs | null {
   canvas.height = Math.round(H * dpr);
   canvas.style.width = `${W}px`;
   canvas.style.height = `${H}px`;
-  // in the flex row the canvas's bottom edge sits on the baseline: drop it by the descent so the baselines meet
+  // The canvas bottom sits on the baseline. Drop it by the descent so the baselines meet.
   canvas.style.transform = `translateY(${desc}px)`;
   // the letter shape as a mask
   const shape = document.createElement('canvas');
@@ -181,7 +183,7 @@ function buildAfs(fs: number, light: boolean): Afs | null {
   const out = ctx.createImageData(w, h), O = out.data;
   let drawnLevel = NaN, drawnBurning = false;
   return {
-    canvas, fs, light,
+    canvas, height: H, fs, light,
     draw(level, burning) {
       // Reversing can change the glowing edge without moving the rust front.
       if (level === drawnLevel && burning === drawnBurning) return;
@@ -204,12 +206,26 @@ function buildAfs(fs: number, light: boolean): Afs | null {
   };
 }
 
-/** Keep the server wordmark until the font and a painted canvas are both ready. */
+/** The phone keeps the text in flow. Align the painted letters to its baseline at each size. */
+function alignCanvas(text: HTMLElement, afs: Afs): void {
+  const marker = document.createElement('span');
+  Object.assign(marker.style, { display: 'inline-block', width: '0', height: '0', verticalAlign: 'baseline' });
+  text.append(marker);
+  try {
+    const baseline = marker.getBoundingClientRect().bottom - text.getBoundingClientRect().top;
+    afs.canvas.style.top = `${baseline - afs.height}px`;
+  } finally {
+    marker.remove();
+  }
+}
+
+/** Keep the same text or canvas path across resizes, even while waiting for the font. */
 export function mountRustLogo(host: HTMLElement, opts: RustLogoOptions): RustLogoHandle {
   const win = window;
+  const phone = tierFor(win) === 'phone';
   const { settle = false } = opts;
   let light = opts.theme === 'light';
-  let recolour: (() => void) | null = null; // before mount the first paint reads the latest theme
+  let recolour: (() => void) | null = null;
   const handle: RustLogoHandle = {
     setTheme(theme) {
       if ((theme === 'light') === light) return;
@@ -220,11 +236,26 @@ export function mountRustLogo(host: HTMLElement, opts: RustLogoOptions): RustLog
   const cellSvg = host.querySelector<SVGSVGElement>('svg.rl-cell');
   const text = host.querySelector<HTMLElement>('.rl-afs');
   if (!cellSvg || !text) return handle;
-  const testHook = new URLSearchParams(win.location.search).has('test');
-  const motion = win.matchMedia('(prefers-reduced-motion: reduce)');
+  if (phone) {
+    host.classList.add('rl-text');
+    recolour = () => {
+      cellSvg.replaceChildren();
+      buildCell(cellSvg, light)(STILL_YAW, 0.3);
+    };
+    if (cellSvg.querySelector('line[stroke-width="4"]')?.getAttribute('stroke') !== edgeColour(light)) recolour();
+  }
   const fontSize = () => parseFloat(getComputedStyle(host).fontSize);
+  const font = document.fonts.load(`700 ${fontSize()}px ${FONT}`).catch(() => null);
 
-  document.fonts.load(`700 ${fontSize()}px ${FONT}`).then(() => {
+  const mount = async () => {
+    if (phone && await phoneGraphics() !== 'accelerated') {
+      host.dataset.rust = 'static-rust';
+      return;
+    }
+    // Without the font the canvas would use different letter shapes.
+    if (!(await font)) return;
+    const testHook = new URLSearchParams(win.location.search).has('test');
+    const motion = win.matchMedia('(prefers-reduced-motion: reduce)');
     const observe = settle && 'IntersectionObserver' in win;
     // A header whose visibility we cannot track stays still, but can still resize and change theme.
     let onScreen = !observe;
@@ -236,6 +267,7 @@ export function mountRustLogo(host: HTMLElement, opts: RustLogoOptions): RustLog
       try {
         const next = buildAfs(fs, light);
         next?.draw(level, level > target);
+        if (phone && next) alignCanvas(text, next);
         return next;
       } catch { return null; }
     };
@@ -251,7 +283,8 @@ export function mountRustLogo(host: HTMLElement, opts: RustLogoOptions): RustLog
       drawCell(lastYaw, lastPulse);
     };
     pose();
-    text.replaceWith(afs.canvas);
+    if (phone) text.append(afs.canvas);
+    else text.replaceWith(afs.canvas);
     host.dataset.rust = fromStill ? 'still' : 'mounted';
 
     const paintRust = () => {
@@ -355,8 +388,9 @@ export function mountRustLogo(host: HTMLElement, opts: RustLogoOptions): RustLog
       visibility();
     }).observe(host);
     sync();
-  }, () => {
-    // Without the font the canvas would use different letter shapes.
-  });
+  };
+  // Give the initial images and fonts priority over the worker request.
+  if (phone && document.readyState !== 'complete') win.addEventListener('load', mount, { once: true });
+  else void mount();
   return handle;
 }
