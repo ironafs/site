@@ -510,5 +510,10 @@ export async function runBudget(overrides = {}) {
   }
 }
 
-// A timed-out audit may still hold a debugging connection. Exit only after teardown.
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exit(await runBudget());
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  // A broken pipe must not interrupt cleanup or change the budget result.
+  process.stdout.on('error', () => {});
+  const code = await runBudget();
+  // A timed-out audit may still hold a debugging connection. Force exit after the queued logs.
+  process.stdout.write('', () => process.exit(code));
+}

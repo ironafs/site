@@ -3,11 +3,13 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { judge, lighthouseVersion, readRun, runBudget } from '../../tools/mobile-budget.mjs';
 
@@ -468,4 +470,25 @@ test('signals unwind before failure', async t => {
     for (const call of ['abort', 'SIGTERM', 'unwind', 'done']) assert.equal(f.calls.filter(c => c === call).length, 1);
     assert.deepEqual(f.events.eventNames(), []);
   });
+});
+
+test('the CLI waits for piped output and keeps the failure code on a broken pipe', () => {
+  const cli = fileURLToPath(new URL('../../tools/mobile-budget.mjs', import.meta.url));
+  for (const pipe of ['open', 'broken']) {
+    // A file as the temp directory fails setup before Chromium. The interval keeps the child alive until forced exit.
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { pathToFileURL } from 'node:url';
+      const out = process.stdout;
+      out.cork();
+      setInterval(() => {
+        if (!out.writableLength) return;
+        if (process.argv[2] === 'broken') out.destroy(new Error('private detail'));
+        else out.uncork();
+      }, 10);
+      await import(pathToFileURL(process.argv[1]));
+    `, cli, pipe], { env: { TMPDIR: process.execPath, TEMP: process.execPath }, timeout: 5000, encoding: 'utf8' });
+    assert.equal(child.status, 1);
+    assert.equal(child.stderr, '');
+    assert.equal(child.stdout, pipe === 'open' ? 'mobile budget FAILED setup failed\n' : '');
+  }
 });
