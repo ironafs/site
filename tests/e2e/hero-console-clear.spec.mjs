@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { phoneInputs } from './util.mjs';
 
 // The console panel must not hide any letter, even during the melt.
 // cooled: no landed letter's screen box may intersect the console's box. (A letter still falling comes from
@@ -26,6 +27,7 @@ for (const [width, height, touch] of sizes) {
     test.setTimeout(480_000);
     const context = await browser.newContext({ baseURL: test.info().project.use.baseURL, viewport: { width, height }, hasTouch: !!touch, isMobile: !!touch && test.info().project.name !== 'webkit-desktop' });
     const page = await context.newPage();
+    if (width <= 899 || touch) await phoneInputs(page, {});
     const errors = [];
     page.on('pageerror', e => errors.push(String(e)));
     await page.addInitScript(() => {

@@ -1,5 +1,6 @@
 import { consoleLines } from '../content/expected.mjs';
 import { test, expect } from '@playwright/test';
+import { phoneInputs, watchHero, settle } from './util.mjs';
 
 const LINES = consoleLines;
 const TRAY_TOP = 1.22;
@@ -19,6 +20,7 @@ test('the canvas appears only after load, owns data-phase and sets data-scene', 
   });
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
+  await phoneInputs(page);
   await page.goto('/?test'); // ?test: no frame-rate floor (software GL is far below it), so the scene lives to its drop
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 });
   expect(await page.evaluate(() => window.__canvasAtLoad)).toBe(0);
@@ -32,13 +34,18 @@ test('the canvas appears only after load, owns data-phase and sets data-scene', 
 test('a first visit shows the cold plate while awaiting the first scene frame', async ({ page }) => {
   let releaseScene;
   const waiting = new Promise(resolve => { releaseScene = resolve; });
+  let held = 0, released = 0;
   await page.route('**/_astro/scene.*.js', async route => {
+    held++;
     await waiting;
     await route.continue();
+    released++;
   });
-  await page.goto('/?test', { waitUntil: 'domcontentloaded' });
+  await phoneInputs(page);
   const opening = hero(page).locator('.hero-opening');
   try {
+    await page.goto('/?test', { waitUntil: 'domcontentloaded' });
+    await expect.poll(() => held).toBeGreaterThan(0);
     await expect(opening).toBeVisible();
     const width = await opening.evaluate(async el => {
       const image = new Image();
@@ -51,11 +58,13 @@ test('a first visit shows the cold plate while awaiting the first scene frame', 
   } finally {
     releaseScene();
   }
+  await expect.poll(() => released).toBe(held);
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 20_000 });
 });
 
 test('replay on a return visit plays the intro: a new scene from the chip, the poster hidden', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+  await phoneInputs(page);
   await page.goto('/?test'); // no frame-rate floor: the scene must outlive its first 2 s on software GL
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 }); // the finished state
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled');
@@ -70,6 +79,7 @@ test('replay on a return visit plays the intro: a new scene from the chip, the p
 test('replay while a scene is live disposes the old scene: one canvas, the old context released', async ({ page }) => {
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
+  await phoneInputs(page);
   await page.goto('/?test'); // no frame-rate floor: the scene must outlive its first 2 s on software GL
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 });
   await page.evaluate(() => { window.__old = document.querySelector('#hero canvas.hero-canvas'); });
@@ -87,11 +97,21 @@ test('replay while a scene is live disposes the old scene: one canvas, the old c
 test('a failure while building the scene falls back to the poster and a complete console, no page error', async ({ page }) => {
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
+  const watch = await watchHero(page);
   await page.addInitScript(() => {
-    WebGL2RenderingContext.prototype.createFramebuffer = () => { throw new Error('boom'); };
+    window.__framebufferThrows = 0;
+    const create = WebGL2RenderingContext.prototype.createFramebuffer;
+    WebGL2RenderingContext.prototype.createFramebuffer = function (...args) {
+      if (!this.canvas.matches('#hero canvas.hero-canvas')) return create.apply(this, args);
+      window.__framebufferThrows++;
+      throw new Error('boom');
+    };
   });
+  await phoneInputs(page);
   await page.goto('/');
+  await expect.poll(() => page.evaluate(() => window.__framebufferThrows), { timeout: 15_000 }).toBeGreaterThan(0);
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled', { timeout: 15_000 });
+  expect((await watch.read()).events).toEqual(['scene-end:true']);
   await page.waitForTimeout(500);
   await expect(page.locator('#hero canvas')).toHaveCount(0);
   await expect(hero(page)).not.toHaveAttribute('data-scene', /.*/);
@@ -103,9 +123,17 @@ test('a failure while building the scene falls back to the poster and a complete
 test('a first visit whose scene chunk fails to load: the poster, a complete console, cooled, no page error', async ({ page }) => {
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
-  await page.route(/\/_astro\/scene\.[^/]*\.js$/, route => route.abort());
+  const watch = await watchHero(page);
+  let aborted = 0;
+  await page.route(/\/_astro\/scene\.[^/]*\.js$/, async route => {
+    await route.abort();
+    aborted++;
+  });
+  await phoneInputs(page);
   await page.goto('/');
+  await expect.poll(() => aborted, { timeout: 15_000 }).toBeGreaterThan(0);
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled', { timeout: 15_000 });
+  expect((await watch.read()).events).toEqual(['scene-end:true']);
   await expect(page.locator('#hero canvas')).toHaveCount(0);
   await expect(hero(page)).not.toHaveAttribute('data-scene', /.*/);
   await expect(hero(page)).not.toHaveAttribute('data-await-melt', /.*/);
@@ -119,18 +147,26 @@ test('a first visit whose scene never arrives: after the watchdog the poster and
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   const held = [];
+  const watch = await watchHero(page);
   await page.route(/\/_astro\/scene\.[^/]*\.js$/, route => { held.push(route); }); // never answered (until the end)
-  await page.goto('/');
-  await expect(hero(page)).toHaveAttribute('data-await-melt', '');
-  await expect.poll(() => held.length, { timeout: 15_000 }).toBeGreaterThan(0);
-  await expect(hero(page)).toHaveAttribute('data-phase', 'cooled', { timeout: 30_000 }); // the 12 s watchdog
-  await expect.poll(() => posterOpacity(page)).toBe(1);
-  expect(await page.locator('#console-typed .line').evaluateAll(els => els.map(el => el.textContent))).toEqual(LINES);
-  for (const route of held) await route.continue(); // the chunk arrives late
+  await phoneInputs(page);
+  try {
+    await page.goto('/');
+    await expect(hero(page)).toHaveAttribute('data-await-melt', '');
+    await expect.poll(() => held.length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await expect(hero(page)).toHaveAttribute('data-phase', 'cooled', { timeout: 30_000 }); // the 12 s watchdog
+    await expect.poll(() => posterOpacity(page)).toBe(1);
+    expect(await page.locator('#console-typed .line').evaluateAll(els => els.map(el => el.textContent))).toEqual(LINES);
+    expect((await watch.read()).events).toEqual(['scene-end:false']);
+  } finally {
+    for (const route of held) await route.continue(); // the chunk arrives late
+  }
   await page.waitForTimeout(4000);
   await expect(page.locator('#hero canvas')).toHaveCount(0);
   await expect(hero(page)).not.toHaveAttribute('data-scene', /.*/);
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled');
+  expect((await watch.read()).events).toEqual(['scene-end:false']);
+  expect((await watch.read()).seen).toBeNull();
   expect(errors).toEqual([]);
 });
 
@@ -155,6 +191,7 @@ test('a return visit starts the scene at the finished state: cooled at once, emb
       new MutationObserver(() => { window.__typed++; }).observe(document.getElementById('console-typed'), { subtree: true, childList: true, characterData: true });
     });
   });
+  await phoneInputs(page);
   await page.goto('/?test');
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 });
   // the poster stayed in place until the canvas had drawn a frame
@@ -180,6 +217,7 @@ test('a return visit starts the scene at the finished state: cooled at once, emb
 test('the word at rest spans at least 60% of a 1440x900 window, between the console and the status pill', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+  await phoneInputs(page);
   await page.goto('/?test');
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 });
   await expect.poll(async () => JSON.parse((await hero(page).getAttribute('data-letters')) ?? '[]').length).toBe(7);
@@ -198,6 +236,7 @@ test('the word at rest spans at least 60% of a 1440x900 window, between the cons
 });
 
 test('reduced motion on a return visit keeps the poster: no canvas, no scene', async ({ page }) => {
+  const watch = await watchHero(page);
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
   await page.goto('/');
@@ -206,10 +245,12 @@ test('reduced motion on a return visit keeps the poster: no canvas, no scene', a
   await expect(hero(page)).not.toHaveAttribute('data-scene', /.*/);
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled');
   expect(await posterOpacity(page)).toBe(1);
+  expect((await watch.poster({ seen: '1' })).probes).toBe(0);
 });
 
 test('replay starts the scene on a return visit, but not under reduced motion', async ({ page, browser }) => {
   await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+  await phoneInputs(page);
   await page.goto('/?test'); // no frame-rate floor: the scene must outlive its first 2 s on software GL
   await page.locator('#replay').click();
   await expect(hero(page)).toHaveAttribute('data-phase', 'chip', { timeout: 15_000 });
@@ -218,21 +259,26 @@ test('replay starts the scene on a return visit, but not under reduced motion', 
 
   const context = await browser.newContext({ baseURL: test.info().project.use.baseURL, viewport: test.info().project.use.viewport, reducedMotion: 'reduce' });
   const reduced = await context.newPage();
+  const watch = await watchHero(reduced);
   await reduced.goto('/');
+  expect((await watch.poster()).probes).toBe(0);
   await reduced.locator('#replay').click();
   await reduced.waitForTimeout(3000);
   await expect(reduced.locator('#hero canvas')).toHaveCount(0);
   await expect(reduced.locator('#hero')).not.toHaveAttribute('data-scene', /.*/);
+  expect((await watch.poster({ events: ['replay'], instant: true })).probes).toBe(0);
   await context.close();
 });
 
 test('the test hook shows the scene clock and phase times only with ?test', async ({ page }) => {
+  await phoneInputs(page);
   await page.goto('/?test');
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 });
   await expect.poll(async () => Number(await hero(page).getAttribute('data-t'))).toBeGreaterThan(0.3);
   expect(await hero(page).getAttribute('data-t-chip')).not.toBeNull();
   await page.close(); // one software-GL scene at a time
   const plain = await page.context().newPage();
+  await phoneInputs(plain);
   await plain.goto('/');
   await expect(plain.locator('#hero')).toHaveAttribute('data-scene', 'live', { timeout: 30_000 });
   expect(await plain.locator('#hero').evaluate(el => el.getAttributeNames().filter(n => n === 'data-t' || n.startsWith('data-t-')))).toEqual([]);
@@ -240,15 +286,19 @@ test('the test hook shows the scene clock and phase times only with ?test', asyn
 
 test('WEBGL_lose_context mid-intro: poster back, console complete, cooled', async ({ page }) => {
   const errors = [];
+  const watch = await watchHero(page);
   page.on('pageerror', e => errors.push(String(e)));
+  await phoneInputs(page);
   await page.goto('/?test'); // no frame-rate floor: the scene must outlive its first 2 s on software GL
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 });
   await page.waitForTimeout(500);
-  await page.evaluate(() => {
+  expect(await page.evaluate(() => {
     const gl = document.querySelector('#hero canvas.hero-canvas').getContext('webgl2');
     gl.getExtension('WEBGL_lose_context').loseContext();
-  });
+    return gl.isContextLost();
+  })).toBe(true);
   await expect(hero(page)).not.toHaveAttribute('data-scene', /.*/);
+  expect((await watch.read()).events).toEqual(['scene-end:true']);
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled');
   await expect(page.locator('#hero canvas')).toHaveCount(0);
   await expect.poll(() => posterOpacity(page)).toBe(1);
@@ -267,6 +317,7 @@ test('the render loop stops while the hero is scrolled out of view', async ({ pa
       new MutationObserver(() => { window.__raf++; }).observe(document.getElementById('hero'), { attributes: true, attributeFilter: ['data-t'] });
     });
   });
+  await phoneInputs(page);
   await page.goto('/?test'); // no frame-rate floor: the scene must outlive its first 2 s on software GL
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 });
   const count = async ms => {
@@ -286,15 +337,221 @@ test('the render loop stops while the hero is scrolled out of view', async ({ pa
   await expect.poll(() => count(1500), { timeout: 15_000 }).toBeGreaterThan(1);
 });
 
-test('[no-webgl] without WebGL the poster stays, no page errors', async ({ page }) => {
+async function noWebglVisit(page) {
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   expect(await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))).toBe(false);
-  await page.goto('/');
+  expect(await page.evaluate(() => document.createElement('canvas').getContext('webgl2'))).toBeNull();
+  const watch = await watchHero(page);
+  const constructor = await page.evaluate(() => 'WebGL2RenderingContext' in window);
+  if (constructor) await watch.idle('/');
+  else await page.goto('/');
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled', { timeout: 12_000 });
   await expect(page.locator('#hero canvas')).toHaveCount(0);
   await expect(hero(page)).not.toHaveAttribute('data-scene', /.*/);
   await expect.poll(() => posterOpacity(page)).toBe(1);
   expect(await page.locator('#console-typed .line').evaluateAll(els => els.map(el => el.textContent))).toEqual(LINES);
+  await watch.poster({ typed: true, waits: constructor ? 1 : 0, events: constructor ? ['no-scene'] : [] });
   expect(errors).toEqual([]);
+}
+
+test('[no-webgl] without WebGL the poster stays, no page errors', async ({ page }) => {
+  await noWebglVisit(page);
+});
+
+test('[no-webgl] a 390px first visit types once and keeps the poster', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await noWebglVisit(page);
+});
+
+const decisions = state => state.phone.reads.filter(key => key === 'deviceMemory').length;
+
+async function pausedPoster(page, capable) {
+  await page.addInitScript(() => sessionStorage.setItem('ironafs-hero-paused', '1'));
+  await phoneInputs(page, { deviceMemory: capable ? 8 : 2 });
+  const watch = await watchHero(page);
+  await page.goto('/?test');
+  await expect(page.locator('html')).toHaveAttribute('data-hero-paused', '');
+  await expect(page.locator('html')).not.toHaveAttribute('data-intro', /.*/);
+  await page.waitForTimeout(1800); // beyond the automatic start's idle timeout
+  const start = await watch.poster();
+  expect(start.probes).toBe(0);
+  expect(start.phone.reads).toEqual([]);
+  return watch;
+}
+
+// The scene queues its successor before drawing. Count the request even if dispose cancels it in the same task.
+async function pausedScene(page) {
+  await phoneInputs(page);
+  const watch = await watchHero(page);
+  await page.addInitScript(() => {
+    localStorage.setItem('ironafs-intro-seen', '1');
+    const request = window.requestAnimationFrame;
+    const calls = new WeakMap();
+    const frames = () => Number(document.getElementById('hero')?.dataset.frames || 0);
+    let tick;
+    window.requestAnimationFrame = function (callback) {
+      const count = calls.get(callback) ?? { requests: 0, ticks: 0 };
+      calls.set(callback, count);
+      count.requests++;
+      return request.call(this, function (now) {
+        const before = frames();
+        callback.call(this, now);
+        if (frames() > before && !tick) tick = callback;
+        if (callback === tick) count.ticks++;
+      });
+    };
+    window.__ticks = () => calls.get(tick)?.ticks ?? 0;
+    document.addEventListener('hero:pause', event => {
+      if (!event.detail.paused) return;
+      const count = calls.get(tick);
+      const { requests, ticks } = count;
+      const paused = frames();
+      const canvas = document.querySelector('#hero canvas.hero-canvas');
+      const gl = canvas.getContext('webgl2');
+      window.__oldScene = () => ({
+        requests: count.requests - requests, ticks: count.ticks - ticks, frames: frames() - paused,
+        same: canvas === document.querySelector('#hero canvas.hero-canvas'),
+        connected: canvas.isConnected, lost: gl.isContextLost(),
+      });
+    }, true);
+  });
+  await watch.idle('/?test');
+  await watch.live('cooled');
+  await expect(page.locator('#hero canvas')).toBeInViewport();
+  await expect.poll(() => page.evaluate(() => window.__ticks()), { timeout: 30_000 }).toBeGreaterThan(2);
+  await page.locator('#hero-pause').click();
+  await expect(page.locator('html')).toHaveAttribute('data-hero-paused', '');
+  await settle(page);
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => window.__oldScene())).toEqual({
+    requests: 0, ticks: 0, frames: 0, same: true, connected: true, lost: false,
+  });
+  const before = await watch.read();
+  expect(before.events).toEqual(['pause:true']);
+  expect(before.probes).toBe(1);
+  expect(before.seen).toBe('1');
+  return { watch, before };
+}
+
+test.describe('phone starts', () => {
+  test.beforeEach(() => {
+    test.skip(test.info().project.name !== 'chromium-phone', 'start ownership on the Chromium phone');
+    test.setTimeout(120_000);
+  });
+
+  test('Resume from a paused poster refuses a weak phone without typing', async ({ page }) => {
+    const watch = await pausedPoster(page, false);
+    await page.locator('#hero-pause').click();
+    await settle(page);
+    const state = await watch.read();
+    expect(state.probes).toBe(0);
+    expect(decisions(state)).toBe(1);
+    await watch.poster({ events: ['pause:false'] });
+  });
+
+  for (const capable of [false, true]) {
+    test(capable ? 'paused Replay probes once and starts only the intro' : 'paused Replay on a weak phone types once without starting a scene', async ({ page }) => {
+      const watch = await pausedPoster(page, capable);
+      await page.locator('#replay').click();
+      await settle(page);
+      const state = await watch.read();
+      expect(state.probes).toBe(capable ? 1 : 0);
+      expect(decisions(state)).toBe(1);
+      const events = ['replay', 'pause:false'];
+      expect(state.events).toEqual(events);
+      expect(state.nested).toBe(1);
+      await expect(page.locator('html')).not.toHaveAttribute('data-hero-paused', /.*/);
+      if (capable) {
+        const live = await watch.live('chip');
+        expect(live.events).toEqual(events);
+        expect(live.waits).toBe(1);
+        await expect(hero(page)).toHaveAttribute('data-await-melt', '');
+        await expect(page.locator('#console-typed')).toHaveText('');
+      } else {
+        await watch.poster({ events, typed: true });
+      }
+    });
+  }
+
+  test('a refused Replay cancels the held automatic start', async ({ page }) => {
+    await phoneInputs(page, { deviceMemory: 2 });
+    const watch = await watchHero(page);
+    await watch.idle('/?test', async () => {
+      await expect(hero(page)).toHaveAttribute('data-await-melt', '');
+      await page.locator('#replay').click();
+      await page.evaluate(() => { window.__changePhone({ deviceMemory: 8 }); });
+    });
+    const state = await watch.read();
+    expect(state.probes).toBe(0);
+    expect(decisions(state)).toBe(1);
+    await watch.poster({ waits: 1, events: ['replay'], typed: true });
+  });
+
+  test('a refused Replay at the first build yield releases the abandoned context', async ({ page }) => {
+    await phoneInputs(page);
+    const watch = await watchHero(page);
+    await page.addInitScript(() => {
+      localStorage.setItem('ironafs-intro-seen', '1');
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+        const gl = getContext.call(this, type, ...args);
+        if (!window.__abandoned && type === 'webgl2' && gl && this.matches('#hero canvas.hero-canvas')) {
+          window.__abandoned = () => !this.isConnected && gl.isContextLost();
+          queueMicrotask(() => {
+            window.__changePhone({ deviceMemory: 2 });
+            document.getElementById('replay').click();
+            window.__detached = !this.isConnected;
+          });
+        }
+        return gl;
+      };
+    });
+    await watch.idle('/?test');
+    await expect.poll(() => page.evaluate(() => window.__abandoned?.()), { timeout: 30_000 }).toBe(true);
+    const state = await watch.read();
+    expect(state.probes).toBe(1);
+    expect(await page.evaluate(() => window.__detached)).toBe(true);
+    expect(decisions(state)).toBe(2);
+    expect(state.canvases).toBe(1);
+    expect(state.live).toBe(0);
+    await watch.poster({ before: state, typed: true, events: ['replay'] });
+  });
+
+  for (const capable of [false, true]) {
+    test(capable ? 'Replay replaces a paused scene without requeuing its tick' : 'refused Replay retires a paused scene without requeuing its tick', async ({ page }) => {
+      const { watch, before } = await pausedScene(page);
+      if (!capable) await page.evaluate(() => { window.__changePhone({ deviceMemory: 2 }); });
+      await page.locator('#replay').click();
+      const old = await page.evaluate(() => window.__oldScene());
+      expect(old.requests).toBe(0);
+      expect(old).toMatchObject({ ticks: 0, same: false, connected: false, lost: true });
+      const events = ['pause:true', 'replay', 'pause:false'];
+      const state = capable ? await watch.live('chip', 2) : await watch.poster({ before, events, typed: true });
+      expect(state.events).toEqual(events);
+      expect(state.nested).toBe(1);
+      expect(decisions(state) - decisions(before)).toBe(1);
+      expect(state.probes - before.probes).toBe(capable ? 1 : 0);
+      if (capable) await expect(hero(page)).toHaveAttribute('data-await-melt', '');
+      expect(await page.evaluate(() => window.__oldScene())).toMatchObject({ requests: 0, ticks: 0, same: false });
+    });
+  }
+
+  test('Resume keeps a paused scene and its tick even after a weak hint', async ({ page }) => {
+    const { watch, before } = await pausedScene(page);
+    await page.evaluate(() => { window.__changePhone({ deviceMemory: 2 }); });
+    await page.locator('#hero-pause').click();
+    await expect.poll(() => page.evaluate(() => window.__oldScene().ticks), { timeout: 30_000 }).toBeGreaterThan(1);
+    const old = await page.evaluate(() => window.__oldScene());
+    expect(old).toMatchObject({ same: true, connected: true, lost: false });
+    expect(old.frames).toBeGreaterThan(1);
+    const state = await watch.live('cooled');
+    expect(state.events).toEqual(['pause:true', 'pause:false']);
+    expect(state.phone).toEqual(before.phone);
+    expect(state.attempts).toEqual(before.attempts);
+    expect(state.writes).toBe(0);
+    expect(state.seen).toBe(before.seen);
+    expect(state.waits).toBe(0);
+    expect(await page.locator('#console-typed .line').evaluateAll(els => els.map(el => el.textContent))).toEqual(LINES);
+  });
 });

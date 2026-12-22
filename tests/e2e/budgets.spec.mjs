@@ -1,5 +1,6 @@
 import { test, expect, chromium } from '@playwright/test';
-import { warmUp } from './util.mjs';
+import { SOFTWARE_GL } from '../../src/scripts/hero/webgl.ts';
+import { phoneInputs, warmUp } from './util.mjs';
 
 // The runtime budgets. The phone budgets run on chromium-phone, the
 // profile they are written for: CDP 4x CPU slowdown and Fast 4G, a first visit (no intro-seen flag), the 3D included.
@@ -54,7 +55,6 @@ const desktop = info => info.project.name === 'chromium-desktop';
 /** The story's pictures (the art masters' builds), not the hero's poster: their files are named after the masters. */
 const STORY_ART = /\/_astro\/(chip|forge|drops|rust|rust-only)\.[^/]*\.(avif|webp|png|jpe?g)$/;
 const STORY_PICTURES = ['chip', 'drops', 'forge'];
-const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|software|basic render/i;
 // The GPUs the hardware gate knows, as whole words: an Apple M-series chip, NVIDIA, AMD, Intel's integrated and Arc
 // graphics, and the phone GPUs. A masked value ("Apple GPU", "WebKit WebGL") names no device and matches none. A GPU
 // not listed fails with its renderer string printed: add it here deliberately.
@@ -120,7 +120,8 @@ async function tapMenuAtRest(page, info) {
   await expect(page.locator('#menu')).toHaveJSProperty('open', true);
   // Event Timing measures from the input to the next paint after its handlers, the frame that shows the open dialog.
   // The tap is the page's first input, so its `first-input` entry is reported even for a tap under 16 ms.
-  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 100)))));
+  await page.waitForFunction(() => window.__events.some(e => e.type === 'first-input'), null, { timeout: 10_000 });
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   const events = await page.evaluate(() => window.__events);
   const durations = events.map(e => `${e.name} (${e.type}) ${e.duration} ms`).join(', ');
   console.log(`menu tap: ${durations}`);
@@ -160,6 +161,7 @@ test.describe('phone profile (chromium-phone, 4x CPU, Fast 4G, first visit, 3D i
   test('LCP within 2000 ms for the hero, CLS within 0.05: a first visit with no input, through the whole intro', async ({ page, browser }, info) => {
     test.setTimeout(120_000);
     await warmUp(browser, info.project.use, { webgl: true });
+    if (!HW) await phoneInputs(page);
     await page.addInitScript(observe);
     await phoneProfile(page);
     await page.goto('/?test');

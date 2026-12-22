@@ -1,5 +1,6 @@
 import { consoleLines } from '../content/expected.mjs';
 import { test, expect } from '@playwright/test';
+import { phoneInputs } from './util.mjs';
 
 // The scene's lifecycle tests cover a first visit that is
 // not on screen, a page load that never completes, a replay racing a scheduled start or a lost context, an error
@@ -394,6 +395,7 @@ test('a first visit on a phone layout with the canvas scrolled away but the copy
   test.setTimeout(120_000);
   const errors = pageErrors(page);
   await page.setViewportSize({ width: 390, height: 844 });
+  await phoneInputs(page);
   await page.goto('/?test');
   await page.evaluate(() => {
     const track = document.querySelector('.hero-intro-track').getBoundingClientRect();

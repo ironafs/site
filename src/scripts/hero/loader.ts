@@ -1,10 +1,9 @@
-// Starts the 3D hero after the page has loaded and the browser is idle, so the text and the poster are
-// never waiting on three.js. The scene lives in its own chunk (a dynamic import). A first visit plays the
-// intro; a return visit starts the scene at its finished state; reduced motion keeps the poster.
-import type { HeroScene, Phase, StartAt } from './scene';
+// Automatic starts wait for load and idle. Check each new start before downloading the scene so a phone
+// that needs the poster can keep it without paying for three.js.
+import type { HeroScene, Phase, StartAt, Tier } from './scene';
 import { heroPaused, setHeroPaused } from './pause';
-import { MIN_FPS, tierFor } from './tier';
-import { hasWebGL2 } from './webgl';
+import { MIN_FPS, phoneAllowsScene, tierFor } from './tier';
+import { hasPhoneWebGL2, hasWebGL2 } from './webgl';
 
 export { MIN_FPS, tierFor };
 
@@ -48,7 +47,9 @@ function visibleTimer(target: Element, ms: number, onFire: () => void): { arm():
     }, Math.max(0, left));
   }
   const observer = new IntersectionObserver(entries => {
-    onScreen = entries[entries.length - 1].isIntersecting;
+    const last = entries[entries.length - 1];
+    if (last.target !== target) return; // a queued report for a canvas we have stopped watching
+    onScreen = last.isIntersecting;
     sync();
   });
   observer.observe(target);
@@ -71,61 +72,69 @@ function yieldToMain(): Promise<void> {
   return scheduler?.yield ? scheduler.yield() : new Promise(resolve => window.setTimeout(resolve));
 }
 
-function onLoad(run: () => void): void {
-  if (document.readyState === 'complete') run();
-  else window.addEventListener('load', run, { once: true });
+function onLoad(callback: () => void): void {
+  if (document.readyState === 'complete') callback();
+  else window.addEventListener('load', callback, { once: true });
 }
 
-function whenIdle(run: () => void): void {
-  if ('requestIdleCallback' in window) window.requestIdleCallback(run, { timeout: IDLE_TIMEOUT_MS });
-  else window.setTimeout(run, 200);
+function whenIdle(callback: () => void): void {
+  if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(callback, { timeout: IDLE_TIMEOUT_MS });
+  else window.setTimeout(callback, 200);
 }
 
 /**
  * While a scene is live it owns #hero[data-phase] and, from its first drawn frame, sets #hero[data-scene="live"]
  * (the poster gives way to the canvas). When an intro scene is on its way, #hero[data-await-melt] tells the
- * console to wait: it types when the melt starts (a hero:melt event). When a scene ends (stop, dispose, WebGL
- * context lost, an error in a frame, reduced motion turned on) or cannot start, the poster returns, data-phase is
- * "cooled" and #hero gets a hero:scene-end event, so the console completes at once. If no intro scene can run (no
- * WebGL2, found at idle), a hero:no-scene event lets the console type on its own.
+ * console to wait for hero:melt. A first visit refused at idle fires hero:no-scene so the console can type on
+ * its own. A failed intro build fires hero:scene-end so the console completes at once.
  *
- * Every start (a first visit's, a return visit's, a replay's) takes a run token when it is decided; a later start
- * or a fallback takes a new one, so a start still waiting (for load, idle, the chunk, the fonts) finds itself stale
- * and never builds a scene.
+ * Every start takes a token before it can wait. A later start or a fallback invalidates the token so a stale
+ * callback cannot start or take over a newer scene.
  */
 export function startHeroWhenIdle(hero: HTMLElement): void {
   const art = hero.querySelector<HTMLElement>('.hero-art') ?? hero;
   const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const testHook = new URLSearchParams(window.location.search).has('test'); // the spec hook, never otherwise
   let current: Live | null = null;
+  let pending: Live | null = null;
   let token = 0;
+  let replaying = false;
   // the intro gave no frame in time: nothing still loading may start, and the visitor has not seen the intro
   const watchdog = visibleTimer(hero, WATCHDOG_MS, () => {
     if (current) release(current, false);
     fallBack(false);
   });
 
-  /**
-   * The poster is back, the phase is cooled and the console completes at once (marking the intro seen unless
-   * `seen` is false). Final until the next replay: a start still under way finds itself stale.
-   */
-  function fallBack(seen = true): void {
-    token++;
+  /** A build can be waiting for a frame or between parts. Detach its canvas now, even if the tab is hidden. */
+  function nextToken(): number {
+    const mine = ++token;
+    if (pending) release(pending, false);
+    return mine;
+  }
+
+  function clearScene(): void {
     watchdog.disarm();
     watchdog.watch(hero);
     delete hero.dataset.scene;
     delete hero.dataset.awaitMelt;
+  }
+
+  /** Complete the console at once. A timeout must not mark the intro seen. */
+  function fallBack(seen = true): void {
+    nextToken();
+    clearScene();
     hero.dataset.phase = 'cooled';
     hero.dispatchEvent(new CustomEvent('hero:scene-end', { detail: { seen } }));
   }
 
-  /** Ends a scene for good: its canvas, listeners and GPU context go; the poster returns if it was the live one. */
+  /** An installed scene disposes now. An unfinished build frees its renderer at its next token check. */
   function release(live: Live, notify = true): void {
     if (live.released) return;
     live.released = true;
     live.canvas.remove();
-    watchdog.watch(hero); // a removed canvas is never on screen: until the next one, the hero is what counts
     const wasCurrent = current === live;
+    if (wasCurrent || pending === live) watchdog.watch(hero);
+    if (pending === live) pending = null;
     if (wasCurrent) {
       current = null;
       delete hero.dataset.scene; // no drawn scene is on the stage any more (a replay's comes with its first frame)
@@ -140,7 +149,7 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
     watchdog.arm();
   }
 
-  async function run(startAt: StartAt, mine: number): Promise<void> {
+  async function run(startAt: StartAt, mine: number, tier: Tier): Promise<void> {
     const awaited = startAt === 'intro'; // the console is waiting for this scene's melt
     // The page load had its own WATCHDOG_MS; the scene's chunks, build and first frame get theirs from here.
     if (awaited) watchdog.arm();
@@ -152,19 +161,22 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
     let recessed: typeof import('./recessed');
     try {
       [mod, recessed] = await Promise.all([import('./scene'), import('./recessed')]);
+      if (mine !== token) return;
       await recessed.preloadLabelFonts();
+      if (mine !== token) return;
       stamp('loaded');
     } catch {
       if (mine === token && awaited) fallBack(); // the chunk failed to load: the poster and a complete console
       return;
     }
-    if (mine !== token) return;
     // The chunk's evaluation and the scene's build are each long on a phone: never one task
     await yieldToMain();
     if (mine !== token) return;
     const canvas = document.createElement('canvas');
     canvas.className = 'hero-canvas';
     canvas.setAttribute('aria-hidden', 'true');
+    const live: Live = { scene: null, canvas, released: false };
+    pending = live;
     art.prepend(canvas);
     // Context creation is synchronous. Give pending input a frame to run and another to present its result.
     if (!document.hidden) {
@@ -172,10 +184,8 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
         window.requestAnimationFrame(() => window.requestAnimationFrame(() => window.setTimeout(resolve, 0)));
       });
     }
-    if (mine !== token) { canvas.remove(); return; }
+    if (mine !== token) return;
     watchdog.watch(canvas); // the first frame can come only while the canvas itself is on screen
-    const live: Live = { scene: null, canvas, released: false };
-    const tier = tierFor(window);
     // Software GL (the specs) is far below 30 fps: under ?test the watch is off unless ?test&fps=<n> asks for it.
     const fpsParam = new URLSearchParams(window.location.search).get('fps');
     const minFps = testHook ? Number(fpsParam) || 0 : MIN_FPS[tier];
@@ -187,22 +197,23 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
         minFps,
         startAt,
         onPhase: (phase: Phase, t: number) => {
+          if (current !== live || mine !== token) return;
           hero.dataset.phase = phase;
           if (testHook) hero.dataset[`t${phase[0].toUpperCase()}${phase.slice(1)}`] = t.toFixed(3);
-          if (phase === 'melt' && current === live && mine === token) {
+          if (phase === 'melt') {
             delete hero.dataset.awaitMelt;
             hero.dispatchEvent(new CustomEvent('hero:melt')); // the console types now
           }
         },
         modules: [recessed.createRecessedStage(testHook ? hero : undefined)],
         onEnd: () => {
-          const building = current !== live && mine === token && !live.released;
+          const building = pending === live && mine === token;
           release(live);
           // the scene ended before it was installed (its context lost during the build): abandon the build now
           // (the run token), and an awaited intro falls back at once instead of waiting for the watchdog
           if (building) {
             if (awaited) fallBack();
-            else token++;
+            else nextToken();
           }
         },
         onFirstFrame: () => {
@@ -213,7 +224,11 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
           if (testHook) hero.dataset.firstFrameMs = String(Math.round(performance.now() - started));
         },
         // ?test: the scene clock, and data-frames, a count of drawn frames (the Rust word's spec checks it holds)
-        onTick: testHook ? t => { hero.dataset.t = t.toFixed(3); hero.dataset.frames = String(Number(hero.dataset.frames || 0) + 1); } : undefined,
+        onTick: testHook ? t => {
+          if (current !== live || mine !== token) return;
+          hero.dataset.t = t.toFixed(3);
+          hero.dataset.frames = String(Number(hero.dataset.frames || 0) + 1);
+        } : undefined,
         // The build runs a task per part; between parts a replay, reduced motion or the watchdog may
         // have moved on (the token): the build is then abandoned and frees what it made.
         pause: async () => {
@@ -224,16 +239,16 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
     } catch {
       scene = null;
     }
-    if (mine !== token) { // a newer run (or a fallback) owns the hero now: leave its state alone
+    if (mine !== token || pending !== live) { // a newer run (or a fallback) owns the hero now
       scene?.dispose();
-      canvas.remove();
       return;
     }
     if (!scene) {
-      canvas.remove();
+      release(live, false);
       if (awaited) fallBack(); // a scene that cannot start leaves the poster and a complete console
       return;
     }
+    pending = null;
     live.scene = scene;
     current = live;
     stamp('built');
@@ -246,77 +261,77 @@ export function startHeroWhenIdle(hero: HTMLElement): void {
     }
   }
 
-  // The pre-paint gate decided whether this is a first visit. Read it now: the console rewrites data-intro
-  // when it starts and marks the intro seen when it ends, so recomputing wantsFullIntro later would be wrong.
-  // A first visit marks the wait at once (the console starts before the scene can), on a cheap check: the real
-  // WebGL2 probe makes a context, so it waits for idle, off the first paint. A return visit starts at the finished
-  // state, with the poster shown until the scene's first frame; without WebGL2 it never downloads the 3D chunk.
-  // The watchdog counts from the moment the console waits, so a load event that never comes is covered too.
-  // The head gate ran before this module: reduced motion (or the visitor's pause) may have been turned on since, so
-  // both are read again now. Either keeps the poster; the console leaves its finished text (console.ts).
+  // Pause keeps an installed frame unless the console is waiting for the melt. Reduced motion always ends the scene.
+  function interrupt(reduced: boolean): void {
+    const waiting = hero.dataset.awaitMelt !== undefined;
+    if (current) {
+      if (reduced || waiting) release(current);
+      else current.scene?.setPaused(true);
+    } else if (waiting) fallBack();
+    else nextToken();
+  }
+
   const still = () => motion.matches || heroPaused(window);
-  if (document.documentElement.dataset.intro === 'play' && !still()) {
-    if ('WebGL2RenderingContext' in window) {
-      awaitIntro();
-      const mine = ++token;
-      onLoad(() => whenIdle(() => {
-        if (mine !== token) return; // a replay or a fallback came first
-        if (hasWebGL2()) void run('intro', mine);
-        else {
-          watchdog.disarm();
-          delete hero.dataset.awaitMelt;
-          hero.dispatchEvent(new CustomEvent('hero:no-scene')); // the console types on its own
-        }
-      }));
+  function canStart(mine: number): boolean {
+    if (mine !== token) return false;
+    if (!still()) return true;
+    interrupt(motion.matches);
+    return false;
+  }
+
+  function attempt(kind: 'first' | 'return' | 'replay' | 'resume', mine: number): void {
+    if (!canStart(mine)) return;
+    const tier = tierFor(window);
+    const allowed = tier === 'desktop' ? hasWebGL2() : phoneAllowsScene(navigator) && hasPhoneWebGL2();
+    // A getter or the probe can run other code. Check again before changing the wait or starting the imports.
+    if (!canStart(mine)) return;
+    if (!allowed) {
+      clearScene();
+      // Only the first visit needs waking. Replay's click starts typing when its event returns.
+      if (kind === 'first') hero.dispatchEvent(new CustomEvent('hero:no-scene'));
+      return;
     }
-  } else if (!still()) {
-    const mine = ++token;
-    onLoad(() => whenIdle(() => { if (mine === token && hasWebGL2()) void run('finished', mine); }));
+    if (kind === 'replay') awaitIntro();
+    void run(kind === 'first' || kind === 'replay' ? 'intro' : 'finished', mine, tier);
+  }
+
+  // Read the head mark before the console rewrites it. Without the constructor the first visit can type
+  // immediately. Otherwise mark the wait now so the watchdog covers a page load that never completes.
+  const first = document.documentElement.dataset.intro === 'play';
+  if (!still() && (!first || 'WebGL2RenderingContext' in window)) {
+    const mine = nextToken();
+    if (first) awaitIntro();
+    onLoad(() => whenIdle(() => attempt(first ? 'first' : 'return', mine)));
   }
 
   hero.addEventListener('hero:replay', () => {
     if (motion.matches) return;
-    // the visitor asked for the intro: that ends a pause (its own start, below, is then overtaken by this one)
-    if (heroPaused(window)) setHeroPaused(document, false);
-    const mine = ++token; // a start still waiting (the return visit's, an earlier replay's) never runs
-    // One live context at a time, and none beside the probe: the old scene goes now, silently (the console is
-    // replaying), so it can neither melt nor end into the new run.
-    if (current) release(current, false);
-    if (hasWebGL2()) {
-      awaitIntro();
-      void run('intro', mine);
-    } else {
-      watchdog.disarm();
-      delete hero.dataset.awaitMelt; // the console types on its own
+    if (heroPaused(window)) {
+      // Unpausing dispatches hero:pause synchronously. Replay owns the start, even with a frame on screen.
+      replaying = true;
+      try {
+        setHeroPaused(document, false);
+      } finally {
+        replaying = false;
+      }
     }
+    const mine = nextToken();
+    if (current) release(current, false);
+    attempt('replay', mine);
   });
 
-  // The visitor's pause control (pause.ts). Paused: a scene at rest keeps its last frame and stops; an intro still
-  // on its way to its melt goes as under reduced motion (the poster and a complete console), and nothing still
-  // loading starts. Played again: the scene comes back at rest, as on a return visit.
   hero.addEventListener('hero:pause', event => {
     const paused = (event as CustomEvent<{ paused: boolean }>).detail.paused;
     if (paused) {
-      if (hero.dataset.awaitMelt !== undefined) {
-        if (current) release(current);
-        else fallBack();
-      } else if (current) current.scene?.setPaused(true);
-      else token++;
+      interrupt(false);
       return;
     }
+    if (replaying) return;
     if (current) current.scene?.setPaused(false);
-    else if (!motion.matches) {
-      const mine = ++token;
-      if (hasWebGL2()) void run('finished', mine);
-    }
+    else if (!motion.matches) attempt('resume', nextToken());
   });
 
-  // Reduced motion turned on mid-session: the scene goes,
-  // and nothing still loading starts.
   motion.addEventListener('change', () => {
-    if (!motion.matches) return;
-    if (current) release(current); // the poster and a complete console
-    else if (hero.dataset.awaitMelt !== undefined) fallBack();
-    else token++; // a return visit's start still waiting
+    if (motion.matches) interrupt(true);
   });
 }

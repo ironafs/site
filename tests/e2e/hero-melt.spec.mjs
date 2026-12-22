@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { phoneInputs } from './util.mjs';
 
 // The melt, the fused metal and the embers, asserted through the ?test hook on the
 // scene clock (data-t), never wall-clock: software GL runs a few frames a second.
@@ -17,6 +18,7 @@ test.beforeEach(() => {
 
 test('no embers and an empty console before the melt; after cooling no pool is drawn and each letter rests on the tray', async ({ page }) => {
   test.setTimeout(3 * SLOW);
+  await phoneInputs(page);
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.addInitScript(() => {

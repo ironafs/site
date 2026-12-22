@@ -1,5 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
+import { requireHeroFiles } from '../../tools/bundle-size.mjs';
+import { consoleLines } from '../content/expected.mjs';
 
 export const widths = [360, 390, 430, 768, 1024, 1280, 1440, 1920];
 
@@ -199,6 +201,330 @@ export async function pinnedAt(page, f) {
 }
 
 export const settle = page => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50)))));
+
+/**
+ * Give a scene test a capable phone only at its target width or on touch. An explicit case can also supply
+ * weak inputs on a desktop to prove the loader ignores them. Keep the renderer and the scene's own GL untouched.
+ */
+export async function phoneInputs(page, options) {
+  if (process.env.BUDGET_HW || (!options && page.viewportSize().width > 899 && !test.info().project.use.hasTouch)) return;
+  await page.addInitScript(overrides => {
+    const inputs = {
+      connection: 'present', saveData: false, effectiveType: '4g', deviceMemory: 8, hardwareConcurrency: 8,
+      renderer: 'Adreno 740', ...overrides,
+    };
+    window.__changePhone = changes => Object.assign(inputs, changes);
+    const counts = window.__phone = {
+      reads: [], faults: [], probes: 0, acquired: 0, releases: 0, unavailable: 0, losses: 0, lost: 0,
+      debug: 0, parameters: 0, generic: 0,
+    };
+    function fail(key) {
+      counts.faults.push(key);
+      throw new Error('unavailable ' + key);
+    }
+    // An own getter returning undefined shadows even a hint the browser supplies on the prototype.
+    const connection = {};
+    for (const key of ['connection', 'saveData', 'effectiveType', 'deviceMemory', 'hardwareConcurrency']) {
+      const target = key === 'saveData' || key === 'effectiveType' ? connection : navigator;
+      Object.defineProperty(target, key, {
+        configurable: true,
+        get() {
+          counts.reads.push(key);
+          const value = inputs[key];
+          if (value === 'throw') fail(key);
+          if (value === 'absent') return undefined;
+          return key === 'connection' && value === 'present' ? connection : value;
+        },
+      });
+    }
+
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+      if (type !== 'webgl2' || this.isConnected || this.classList.contains('hero-canvas')) {
+        return getContext.call(this, type, ...args);
+      }
+      counts.probes++;
+      if (inputs.context === 'throw') fail('context');
+      if (inputs.context === 'null') {
+        counts.returnedNull = true;
+        return null;
+      }
+      const gl = getContext.call(this, type, ...args);
+      if (!gl) return gl;
+      counts.acquired++;
+      const extension = gl.getExtension;
+      const parameter = gl.getParameter;
+      const debug = 'WEBGL_debug_renderer_info';
+      const token = 0x9246; // UNMASKED_RENDERER_WEBGL
+      if (inputs.context === 'lost') {
+        gl.getExtension('WEBGL_lose_context').loseContext();
+        counts.alreadyLost = gl.isContextLost();
+      }
+      if (inputs.renderer === 'native') {
+        const info = gl.getExtension(debug);
+        counts.swiftShader = !!info && /swiftshader/i.test(gl.getParameter(info.UNMASKED_RENDERER_WEBGL));
+      }
+      gl.getParameter = function (name, ...rest) {
+        counts.parameters++;
+        if (name === this.RENDERER) counts.generic++;
+        if (name === token) {
+          if (inputs.renderer === 'throw') fail('renderer');
+          if (inputs.renderer === 'absent') return undefined;
+          if (inputs.renderer !== 'native') return inputs.renderer;
+        }
+        return parameter.call(this, name, ...rest);
+      };
+      let wrapped = false;
+      gl.getExtension = function (name, ...rest) {
+        if (name === debug) {
+          counts.debug++;
+          if (inputs.debug === 'absent') return null;
+          if (inputs.debug === 'throw') fail('debug');
+          if (inputs.debug === 'invalid') return { UNMASKED_RENDERER_WEBGL: String(token) };
+          if (inputs.renderer !== 'native') return { UNMASKED_RENDERER_WEBGL: token };
+        }
+        const ext = extension.call(this, name, ...rest);
+        if (name === 'WEBGL_lose_context') {
+          counts.releases++;
+          if (!ext) counts.unavailable++;
+        }
+        if (name === 'WEBGL_lose_context' && ext && !wrapped) {
+          const lose = ext.loseContext;
+          wrapped = true;
+          ext.loseContext = function (...args) {
+            counts.losses++;
+            lose.apply(this, args);
+            if (gl.isContextLost()) counts.lost++;
+            if (inputs.loss === 'throw') fail('loss');
+          };
+        }
+        return ext;
+      };
+      return gl;
+    };
+  }, options);
+}
+
+/** Watch the built hero from before navigation. A failed request and even a preload never used both count. */
+export async function watchHero(page) {
+  const paths = new Set([...requireHeroFiles()].map(file => '/_astro/' + file));
+  const requests = [];
+  const errors = [];
+  page.on('pageerror', error => errors.push(String(error)));
+  page.on('request', request => {
+    const path = decodeURIComponent(new URL(request.url()).pathname);
+    if (paths.has(path)) requests.push(path);
+  });
+  await page.addInitScript(({ files, full }) => {
+    const h = {
+      resources: [], events: [], canvases: 0, live: 0, waits: 0, probes: 0, writes: 0, seenWrites: 0,
+      rows: 0, firstRows: 0, prefixes: [], early: false, hidden: false, earlySeen: false, nested: 0,
+    };
+    const record = (url, into = h.resources) => {
+      if (!url) return;
+      const path = decodeURIComponent(new URL(url, document.baseURI).pathname);
+      if (files.includes(path)) into.push(path);
+    };
+    const selector = 'script[src], link[rel~="modulepreload"], link[rel~="preload"]';
+    const inspect = el => {
+      if (el.matches(selector)) record(el.src || el.href);
+    };
+    new PerformanceObserver(list => list.getEntries().forEach(entry => record(entry.name))).observe({ entryTypes: ['resource'] });
+    new MutationObserver(records => {
+      for (const r of records) {
+        if (r.type === 'attributes') {
+          inspect(r.target);
+          if (r.target.id === 'hero' && r.oldValue === null) {
+            if (r.attributeName === 'data-scene') {
+              h.live++;
+              h.phaseAtFrame = r.target.dataset.phase;
+            }
+            if (r.attributeName === 'data-await-melt') h.waits++;
+          }
+        }
+        for (const node of r.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          inspect(node);
+          node.querySelectorAll(selector).forEach(inspect);
+          if (r.target.closest?.('#hero')) h.canvases += Number(node.matches('canvas')) + node.querySelectorAll('canvas').length;
+        }
+      }
+    }).observe(document, {
+      subtree: true, childList: true, attributeOldValue: true,
+      attributeFilter: ['href', 'src', 'rel', 'data-scene', 'data-await-melt'],
+    });
+    // These events do not bubble. Check the wait synchronously, before the console's listener can run.
+    let replay;
+    for (const name of ['replay', 'pause', 'no-scene', 'melt', 'scene-end']) {
+      document.addEventListener('hero:' + name, event => {
+        if (event.target.id !== 'hero') return;
+        if (name === 'replay') replay = event;
+        if (name === 'pause' && !event.detail.paused && replay?.eventPhase === Event.AT_TARGET) h.nested++;
+        const detail = event.detail?.seen ?? event.detail?.paused;
+        h.events.push(detail === undefined ? name : name + ':' + detail);
+        if (name === 'no-scene') h.waitAtRefusal = event.target.hasAttribute('data-await-melt');
+      }, true);
+    }
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+      if (type === 'webgl2' && !this.isConnected && !this.classList.contains('hero-canvas')) h.probes++;
+      return getContext.call(this, type, ...args);
+    };
+
+    // Parsing is complete at interactive, before the deferred scripts can clear or rewrite the transcript.
+    document.addEventListener('readystatechange', () => {
+      if (document.readyState !== 'interactive') return;
+      const hero = document.getElementById('hero');
+      const typed = document.getElementById('console-typed');
+      const poster = hero.querySelector('.hero-poster');
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, ...args) {
+        if (this === localStorage && key === 'ironafs-intro-seen') {
+          h.seenWrites++;
+          if (hero.dataset.phase !== 'cooled' || typed.textContent !== full) h.earlySeen = true;
+        }
+        return setItem.call(this, key, ...args);
+      };
+      new MutationObserver(records => {
+        h.writes += records.length;
+        for (const r of records) {
+          if (r.target !== typed) continue;
+          for (const row of r.addedNodes) {
+            if (!row.querySelector?.('.msg')) continue; // the waiting caret has no message
+            h.rows++;
+            if (!r.previousSibling) h.firstRows++;
+          }
+        }
+        const text = typed.textContent;
+        if (text && h.prefixes.at(-1) !== text.length) {
+          h.prefixes.push(full.startsWith(text) ? text.length : -1);
+          if (text.length < full.length && (hero.dataset.phase !== 'chip' || document.documentElement.dataset.intro !== 'typing')) h.early = true;
+        }
+      }).observe(typed, { childList: true, characterData: true, subtree: true });
+      // On Replay the return poster may still be fading out. It must not begin to reappear during typing.
+      let opacity = document.documentElement.dataset.intro === 'play' ? 0 : 1;
+      function frame() {
+        const next = Number(getComputedStyle(poster).opacity);
+        if (hero.dataset.phase === 'chip' || document.documentElement.dataset.intro === 'play') {
+          if (next > opacity) h.early = true;
+          if (next === 0 && typed.textContent.length) h.hidden = true;
+        }
+        opacity = next;
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    });
+    window.__readHero = () => {
+      const resources = h.resources.slice();
+      document.querySelectorAll(selector).forEach(el => record(el.src || el.href, resources));
+      performance.getEntriesByType('resource').forEach(entry => record(entry.name, resources));
+      return { ...h, resources, phone: window.__phone, seen: localStorage.getItem('ironafs-intro-seen') };
+    };
+  }, { files: [...paths], full: consoleLines.join('') });
+
+  async function read() {
+    const state = await page.evaluate(() => window.__readHero());
+    if (state.phone) {
+      const { acquired, releases, unavailable, losses, lost, generic } = state.phone;
+      expect(releases, 'one release attempt for each acquired probe').toBe(acquired);
+      expect(losses, 'each available loss extension was used').toBe(acquired - unavailable);
+      expect(lost, 'the probe contexts were lost').toBe(losses);
+      expect(generic, 'never fall back to the generic renderer').toBe(0);
+    }
+    // The synthetic null and throw can stop getContext before the passive observer sees it.
+    return { ...state, probes: state.phone?.probes ?? state.probes, attempts: [...requests, ...state.resources] };
+  }
+
+  /** Hold only the loader's callback, after the browser has really delivered it. */
+  async function idle(url, before = async () => {}) {
+    await page.addInitScript(() => {
+      const idle = window.requestIdleCallback;
+      window.requestIdleCallback = function (callback, options) {
+        if (options?.timeout !== 1500) return idle.apply(this, arguments);
+        window.__idleAt = document.readyState;
+        return idle.call(this, deadline => {
+          window.__releaseIdle = () => {
+            delete window.__releaseIdle;
+            callback(deadline);
+            window.__idleDone = true;
+          };
+        }, options);
+      };
+    });
+    try {
+      await page.goto(url);
+      await page.waitForFunction(() => !!window.__releaseIdle);
+      expect(await page.evaluate(() => window.__idleAt)).toBe('complete');
+      const start = await read();
+      expect(start.attempts).toEqual([]);
+      expect(start.probes).toBe(0);
+      expect(start.phone?.reads ?? []).toEqual([]);
+      expect(start.canvases).toBe(0);
+      await before();
+    } finally {
+      await page.evaluate(() => window.__releaseIdle?.());
+    }
+    expect(await page.evaluate(() => window.__idleDone)).toBe(true);
+    await settle(page);
+  }
+
+  async function live(phase, count = 1) {
+    const hero = page.locator('#hero');
+    await expect(hero).toHaveAttribute('data-scene', 'live', { timeout: 30_000 });
+    if (phase === 'cooled') await expect(hero).toHaveAttribute('data-phase', phase);
+    await expect(hero.locator('canvas')).toHaveCount(1);
+    await expect(hero.locator('canvas.hero-canvas')).toBeVisible();
+    for (const prefix of ['scene.', 'recessed.', 'three.core.']) {
+      expect(requests.some(path => path.startsWith('/_astro/' + prefix)), prefix + ' requested').toBe(true);
+    }
+    const state = await read();
+    expect(state.canvases).toBe(count);
+    expect(state.live).toBe(count);
+    expect(state.phaseAtFrame).toBe(phase);
+    expect(errors).toEqual([]);
+    return state;
+  }
+
+  async function poster({ events = [], seen = null, typed = false, instant = false, waits = 0, before } = {}) {
+    const hero = page.locator('#hero');
+    await expect(hero).toHaveAttribute('data-phase', 'cooled', { timeout: 20_000 });
+    const image = hero.locator('img.hero-poster, .hero-poster img').first();
+    await image.evaluate(img => img.decode());
+    await expect(image).toBeVisible();
+    await expect(image).toHaveCSS('opacity', '1');
+    await settle(page);
+    await expect(hero.locator('canvas')).toHaveCount(0);
+    await expect(hero).not.toHaveAttribute('data-scene', /.*/);
+    await expect(hero).not.toHaveAttribute('data-await-melt', /.*/);
+    expect(await page.locator('#console-typed .line').evaluateAll(lines => lines.map(line => line.textContent))).toEqual(consoleLines);
+    const state = await read();
+    expect(state.attempts).toEqual(before?.attempts ?? []);
+    expect(state.canvases).toBe(before?.canvases ?? 0);
+    expect(state.live).toBe(before?.live ?? 0);
+    expect(state.waits).toBe(waits);
+    expect(state.events).toEqual(events);
+    expect(state.nested).toBe(events.includes('replay') && events.includes('pause:false') ? 1 : 0);
+    if (events.includes('no-scene')) expect(state.waitAtRefusal).toBe(false);
+    expect(state.seen).toBe(typed || instant ? '1' : seen);
+    expect(state.earlySeen).toBe(false);
+    expect(state.seenWrites).toBe(typed || instant ? 1 : 0);
+    if (typed) {
+      expect(state.firstRows).toBe(1);
+      expect(state.rows).toBe(consoleLines.length);
+      expect(state.prefixes).toEqual(Array.from({ length: consoleLines.join('').length }, (_, i) => i + 1));
+      expect(state.hidden).toBe(true);
+      expect(state.early).toBe(false);
+    } else if (instant) {
+      expect(state.prefixes).toEqual([consoleLines.join('').length]);
+    } else {
+      expect(state.writes).toBe(0);
+      await expect(page.locator('html')).not.toHaveAttribute('data-intro', /.*/);
+    }
+    expect(errors).toEqual([]);
+    return state;
+  }
+  return { read, idle, live, poster };
+}
 
 /** Every connector endpoint that is off its box's named edge by more than 2 px, for every scene, as strings. */
 export const endpointProblems = page => page.evaluate(() => {
