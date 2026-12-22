@@ -88,8 +88,10 @@ export function readRun(result, root, chunks) {
     return audit.numericValue;
   };
   const tbt = metric('total-blocking-time', 'millisecond');
+  const fcpMs = metric('first-contentful-paint', 'millisecond');
   const lcp = metric('largest-contentful-paint', 'millisecond');
   const cls = metric('cumulative-layout-shift', 'unitless');
+  requireThat(fcpMs > 0, 'first-contentful-paint');
   requireThat(lcp > 0, 'largest-contentful-paint');
 
   const tasks = audits['long-tasks'];
@@ -104,7 +106,7 @@ export function readRun(result, root, chunks) {
   }
   const network = audits['network-requests'];
   requireThat(network?.scoreDisplayMode === 'informative', 'network-requests');
-  return { tbt, lcp, cls, longest, ...requests(network.details?.items, root, chunks) };
+  return { tbt, fcpMs, lcp, cls, longest, ...requests(network.details?.items, root, chunks) };
 }
 
 export function judge(runs) {
@@ -115,6 +117,7 @@ export function judge(runs) {
     for (const index of [1, 2, 3]) {
       const run = group.find(r => r.index === index);
       requireThat(run?.probed === true && valid(run.longest) && valid(run.tbt) && valid(run.lcp) && run.lcp > 0 &&
+        valid(run.fcpMs) && run.fcpMs > 0 &&
         valid(run.cls) && [run.requests, run.hero, run.external].every(n => Number.isInteger(n) && n >= 0) &&
         run.requests > 0, 'invalid-run');
       const name = mode + '-' + index;

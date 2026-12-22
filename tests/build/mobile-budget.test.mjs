@@ -14,6 +14,7 @@ import { judge, readRun, runBudget } from '../../tools/mobile-budget.mjs';
 const root = 'http://127.0.0.1:4811/';
 const chunks = new Set(['scene.a.js', 'recessed.b.js', 'three.core.c.js', 'stage.d.js']);
 const tbt = 'total-blocking-time', lcp = 'largest-contentful-paint', cls = 'cumulative-layout-shift';
+const fcp = 'first-contentful-paint';
 const tasks = 'long-tasks', network = 'network-requests';
 const metric = (id, numericValue, numericUnit) => ({ id, numericValue, numericUnit, scoreDisplayMode: 'numeric' });
 const table = (id, items) => ({ id, scoreDisplayMode: 'informative', details: { items } });
@@ -24,6 +25,7 @@ function result() {
     configSettings: { formFactor: 'mobile', throttlingMethod: 'simulate' }, runWarnings: [],
     audits: {
       [tbt]: metric(tbt, 600, 'millisecond'), [lcp]: metric(lcp, 2500, 'millisecond'), [cls]: metric(cls, 0.05, 'unitless'),
+      [fcp]: metric(fcp, 1250, 'millisecond'),
       [tasks]: table(tasks, [{ duration: 52 }, { duration: 500 }, { duration: 99 }]),
       [network]: table(network, [{ url: root, resourceType: 'Document', statusCode: 200 }, { url: root + 'site.css' }]),
     },
@@ -182,6 +184,7 @@ function fixture(t, options = {}) {
     if (options.pending && profiles.length === options.pending) return new Promise(() => {});
     await wait(options.auditTime);
     const r = result();
+    if (options.paint) r.lhr.audits[fcp].numericValue = options.paint[profiles.length - 1];
     if (options.breach) r.lhr.audits[tbt].numericValue++;
     if (options.invalid) r.lhr.runtimeError = {};
     return r;
@@ -299,6 +302,37 @@ function fixture(t, options = {}) {
   };
   return { deps, calls, messages, profiles, reports, events, settings: () => settings, buildEnv: () => buildEnv };
 }
+
+test('every run reports FCP without judging its magnitude', async t => {
+  const paint = [0.1, 234.75, 9000, 1234.567, 50_000, 40_000];
+  const f = fixture(t, { paint });
+  assert.equal(await runBudget(f.deps), 0);
+  const dir = join(f.reports, readdirSync(f.reports)[0]);
+  const runs = six();
+  const expected = judge(runs);
+  for (const [i, run] of runs.entries()) {
+    const file = join(dir, run.mode + '-' + run.index + '.json');
+    assert.equal(JSON.parse(readFileSync(file)).fcpMs, paint[i]);
+    run.fcpMs = paint[i];
+    assert.deepEqual(judge(runs), expected);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'aggregate.json'))), expected);
+  for (const value of [undefined, null, 0, -1, NaN, Infinity, '1000']) {
+    const r = result();
+    r.lhr.audits[fcp].numericValue = value;
+    assert.throws(() => readRun(r, root, chunks));
+    runs[0].fcpMs = value;
+    assert.throws(() => judge(runs));
+  }
+  for (const change of [
+    a => { delete a[fcp]; }, a => { a[fcp].numericUnit = 'second'; },
+    a => { a[fcp].scoreDisplayMode = 'notApplicable'; }, a => { a[fcp].errorMessage = 'failed'; },
+  ]) {
+    const r = result();
+    change(r.lhr.audits);
+    assert.throws(() => readRun(r, root, chunks));
+  }
+});
 
 test('every launch probes before audit', async t => {
   for (const breach of [false, true]) {
