@@ -44,6 +44,27 @@ test('the matrix reader reads every entry and its arguments', () => {
   assert.match(workflow, /npm run test:e2e -- --reporter=list \$\{\{ matrix\.args \}\}/, 'the e2e step passes the slice\'s arguments');
 });
 
+test('the phone slice runs the mobile budget after Playwright and both failures reach ci-ok', () => {
+  const e2e = workflow.split('\n  e2e:\n')[1].split('\n  reuse:\n')[0];
+  const name = 'chromium-phone and no-WebGL';
+  assert.deepEqual(slices(workflow).filter(s => s.name === name).map(s => s.browser), ['chromium']);
+  assert.match(e2e, /^    timeout-minutes: 75$/m);
+  assert.match(e2e, /- uses: actions\/checkout@[^\n]+\n        with:\n          persist-credentials: false\n/);
+  const install = '      - run: npx playwright install --with-deps ${{ matrix.browser }}\n        id: browsers\n';
+  const tests = '      - run: npm run test:e2e -- --reporter=list ${{ matrix.args }}\n        timeout-minutes: 40\n';
+  const budget = '      - run: npm run budget:mobile\n' +
+    "        if: ${{ !cancelled() && steps.browsers.outcome == 'success' && matrix.name == 'chromium-phone and no-WebGL' }}\n" +
+    '        timeout-minutes: 20\n';
+  assert.ok(e2e.includes(install + tests + budget), 'install, test and budget must run in order');
+  assert.equal(workflow.match(/npm run budget:mobile/g)?.length, 1);
+  assert.doesNotMatch(e2e, /continue-on-error|upload-artifact/);
+  const gate = workflow.split('\n  ci-ok:\n')[1];
+  assert.match(gate, /needs: \[test, e2e, reuse\]/);
+  assert.match(gate, /if: always\(\)/);
+  assert.ok(gate.includes('E2E_RESULT: ${{ needs.e2e.result }}'));
+  assert.match(gate, /&& "\$E2E_RESULT" == success &&/);
+});
+
 test('every test of every project runs in some CI slice, in a job that installs its browser', () => {
   const all = listed([]);
   assert.ok(all.length > 500, `${all.length} tests listed`);

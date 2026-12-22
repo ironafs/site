@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { phoneInputs, watchHero } from './util.mjs';
 
 // The intro sequence, asserted on the scene clock (data-t, the ?test hook), never wall-clock:
 // software GL is slow, the scene clock only runs as fast as the frames do.
@@ -26,6 +27,7 @@ test.beforeEach(() => {
 
 test('phases run chip, drop, heating, melt in order on the scene clock', async ({ page }) => {
   test.setTimeout(SLOW + 30_000);
+  await phoneInputs(page);
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.addInitScript(() => {
@@ -56,6 +58,7 @@ test('resize 390x844 -> 844x390 during the drop keeps every letter inside the ca
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   await page.setViewportSize({ width: 390, height: 844 });
+  await phoneInputs(page);
   await page.goto('/?test');
   await expect(hero(page)).toHaveAttribute('data-phase', 'drop', { timeout: SLOW });
   await page.setViewportSize({ width: 844, height: 390 });
@@ -107,19 +110,27 @@ test('the pointer light stays off over the empty floor and the chip, and warms o
 test('a module factory that throws (the chip label cannot be drawn) falls back to the poster and a complete console, no page error', async ({ page }) => {
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
+  await phoneInputs(page);
+  const watch = await watchHero(page);
   await page.addInitScript(() => {
+    window.__labelThrows = 0;
     const getContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
-      if (type === '2d' && this.width === 2048) throw new Error('boom'); // only the chip's label canvas
+      if (type === '2d' && this.width === 2048 && this.height === 520 && document.querySelector('#hero canvas.hero-canvas')) {
+        window.__labelThrows++;
+        throw new Error('boom');
+      }
       return getContext.call(this, type, ...rest);
     };
   });
   await page.goto('/?test');
+  await expect.poll(() => page.evaluate(() => window.__labelThrows), { timeout: 20_000 }).toBeGreaterThan(0);
   await expect(hero(page)).toHaveAttribute('data-phase', 'cooled', { timeout: 20_000 });
   await page.waitForTimeout(500);
   await expect(page.locator('#hero canvas')).toHaveCount(0);
   await expect(hero(page)).not.toHaveAttribute('data-scene', /.*/);
   expect(await page.locator('#console-typed .line').count()).toBe(4);
+  expect((await watch.read()).events).toEqual(['scene-end:true']);
   expect(errors).toEqual([]);
 });
 

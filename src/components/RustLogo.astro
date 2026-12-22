@@ -7,24 +7,26 @@ import '../styles/logo.css';
 import { stillCellMarkup } from '../scripts/logo-rust';
 
 interface Props {
-  /** dark: steel letters (the header, dark in both themes); light: gunmetal letters on a light page; auto: the
-   *  visitor's theme (the 404 page and #follow follow it), resolved when the script mounts */
+  /** The header stays dark in both themes. The separate 404 mark follows the visitor's theme. */
   theme?: 'dark' | 'light' | 'auto';
   /** unique on the page: the cell's gradient ids */
   id: string;
   class?: string;
   /** rust when the logo first comes into view rather than on load (for a logo far down the page) */
   inView?: boolean;
+  /** Stop the turn and sheen when the letters are fully rusted or bare. */
+  settle?: boolean;
 }
-const { theme = 'dark', id, class: extra, inView = false } = Astro.props;
+const { theme = 'dark', id, class: extra, inView = false, settle = false } = Astro.props;
 ---
-<span class:list={['rl', `rl-${theme}`, extra]} data-rust-logo data-theme={theme} data-in-view={inView ? '' : undefined} aria-hidden="true"><span class="rl-steel">{ui.wordStart}</span><svg class="rl-cell" viewBox="0 0 100 100" focusable="false" set:html={stillCellMarkup(theme === 'light', `rl-${id}-`)}></svg><span class="rl-steel">{ui.wordMiddle}</span><span class="rl-afs">{ui.wordEnd}</span></span>
+<span class:list={['rl', `rl-${theme}`, extra]} data-rust-logo data-theme={theme} data-in-view={inView ? '' : undefined} data-settle={settle ? '' : undefined} aria-hidden="true"><span class="rl-steel">{ui.wordStart}</span><svg class="rl-cell" viewBox="0 0 100 100" focusable="false" set:html={stillCellMarkup(theme === 'light', `rl-${id}-`)}></svg><span class="rl-steel">{ui.wordMiddle}</span><span class="rl-afs">{ui.wordEnd}</span></span>
 <script>
   import { mountRustLogo } from '../scripts/logo-rust';
   const lightScheme = matchMedia('(prefers-color-scheme: light)');
   const mount = (host: HTMLElement) => {
+    const settle = host.hasAttribute('data-settle');
     if (host.dataset.theme !== 'auto') {
-      mountRustLogo(host, { theme: host.dataset.theme === 'light' ? 'light' : 'dark' });
+      mountRustLogo(host, { theme: host.dataset.theme === 'light' ? 'light' : 'dark', settle });
       return;
     }
     // theme="auto" follows the visitor's theme, also when it changes while the page is open
@@ -34,7 +36,7 @@ const { theme = 'dark', id, class: extra, inView = false } = Astro.props;
       host.classList.add(`rl-${theme}`);
       return theme;
     };
-    const logo = mountRustLogo(host, { theme: resolve() });
+    const logo = mountRustLogo(host, { theme: resolve(), settle });
     lightScheme.addEventListener('change', () => logo.setTheme(resolve()));
   };
   const seen = 'IntersectionObserver' in window ? new IntersectionObserver(entries => {

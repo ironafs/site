@@ -8,6 +8,7 @@
     "dev": "astro dev",
     "build": "astro build",
     "build:cloudflare": "npm run build && node tools/build-cloudflare.mjs",
+    "budget:mobile": "node --import ./tests/fixtures/loopback-only.mjs tools/mobile-budget.mjs",
     "preview": "astro preview",
     "test": "npm run build:cloudflare && node --test tests/build/*.test.mjs",
     "test:e2e": "npm run build && playwright test"
@@ -22,6 +23,7 @@
   "devDependencies": {
     "@axe-core/playwright": "4.14.0",
     "@playwright/test": "1.58.2",
+    "lighthouse": "13.8.0",
     "typescript": "7.0.2",
     "wrangler": "4.173.1"
   }
