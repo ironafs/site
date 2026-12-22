@@ -118,13 +118,10 @@ async function download(client, id, runner, destination) {
 const compareSnapshots = (roots, before) =>
   roots.every(([root, except], i) => snapshot(root, except) === before[i]);
 
-function reportedVersion(stdout, label) {
-  const lines = stdout.split(/\r?\n/).filter(line => line.trimStart().startsWith(label));
-  if (lines.length === 1) return new RegExp('^' + label + ' (' + uuid + ')$').exec(lines[0].trim())?.[1];
-}
-
 function versionFrom(stdout) {
-  const version = reportedVersion(stdout, 'Worker Version ID:');
+  const label = 'Worker Version ID:';
+  const lines = stdout.split(/\r?\n/).filter(line => line.trimStart().startsWith(label));
+  const version = lines.length === 1 ? new RegExp('^' + label + ' (' + uuid + ')$').exec(lines[0].trim())?.[1] : undefined;
   if (!version) throw new DeployError('Wrangler did not report a valid version id');
   return version;
 }
@@ -195,6 +192,14 @@ async function deploy(args) {
   const wranglerEnv = { CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, WRANGLER_SEND_METRICS: 'false', HOME: home };
   const runWrangler = (...parameters) => child(process.execPath, [workerCli, ...parameters], candidate, wranglerEnv);
 
+  await checkIdentity();
+  const upload = await runWrangler('versions', 'upload', '--config', config, '--tag', identity.sha, '--message', identity.sha);
+  if (upload.code !== 0) throw new DeployError('Wrangler upload failed');
+  const version = versionFrom(upload.stdout);
+
+  await checkIdentity();
+  const activation = await runWrangler('versions', 'deploy', version + '@100%', '--yes',
+    '--config', config, '--message', identity.sha);
   const summaryLines = [
     title + ' deploy', '',
     '- SHA: ' + identity.sha,
@@ -203,34 +208,11 @@ async function deploy(args) {
     '- Assets artifact: ' + identity.assets_artifact_id,
     '- Inventory artifact: ' + identity.inventory_artifact_id,
     '- Wrangler: ' + pin,
+    '- Worker version: ' + version,
   ];
-
-  await checkIdentity();
-  // One-time production creation.
-  if (production) {
-    const creation = await runWrangler('deploy', '--config', config, '--message', identity.sha);
-    const version = reportedVersion(creation.stdout, 'Current Version ID:');
-    if (version) summaryLines.push('- Worker version: ' + version);
-    if (creation.code !== 0 || !version) {
-      const message = 'Production creation is uncertain. Reconcile the result in the Cloudflare dashboard.';
-      summary([...summaryLines, '- ' + message].join('\n'));
-      throw new DeployError(message);
-    }
-    summary(summaryLines.join('\n'));
-    await checkIdentity();
-  } else {
-    const upload = await runWrangler('versions', 'upload', '--config', config, '--tag', identity.sha, '--message', identity.sha);
-    if (upload.code !== 0) throw new DeployError('Wrangler upload failed');
-    const version = versionFrom(upload.stdout);
-
-    await checkIdentity();
-    const activation = await runWrangler('versions', 'deploy', version + '@100%', '--yes',
-      '--config', config, '--message', identity.sha);
-    summaryLines.push('- Worker version: ' + version);
-    if (activation.code !== 0) {
-      summary([...summaryLines, '- Activation result is unknown. Check the active version in the Cloudflare dashboard.'].join('\n'));
-      throw new DeployError('Wrangler activation failed');
-    }
+  if (activation.code !== 0) {
+    summary([...summaryLines, '- Activation result is unknown. Check the active version in the Cloudflare dashboard.'].join('\n'));
+    throw new DeployError('Wrangler activation failed');
   }
 
   const checkTarget = production ? [productionURL] : [stagingURL, '--staging'];
@@ -253,8 +235,7 @@ async function deploy(args) {
   const last = check.stdout.trimEnd().split('\n').at(-1);
   const policy = /^policy mode: (opt-in|opt-out|none succeeded)$/.exec(last)?.[1] ?? 'unavailable';
   summary([
-    // One-time production creation already recorded the version and identity.
-    ...(production ? [] : summaryLines),
+    ...summaryLines,
     '- check-live exit: ' + (finished ? check.code : 'none (did not finish)'),
     '- Readiness: ' + waited,
     '- Policy mode: ' + policy,
