@@ -63,7 +63,7 @@ test('checkout and Node use the trusted workflow commit and the candidate uses t
     assert.equal(trusted.uses, checkout);
     assert.deepEqual(trusted.with, { ref: '${{ github.sha }}', path: 'trusted', 'persist-credentials': false });
     const setup = job.steps[offset + 1];
-    assert.equal(setup.uses, 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1');
+    assert.equal(setup.uses, 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce');
     assert.deepEqual(setup.with, { 'node-version-file': 'trusted/.nvmrc', 'package-manager-cache': false });
   }
   assert.equal(deploy.steps[3].uses, checkout);
