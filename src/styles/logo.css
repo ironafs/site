@@ -16,6 +16,11 @@
   color: transparent;
 }
 .rl-steel { animation: rl-sheen 7s ease-in-out infinite; }
+/* Keep the same animation so the next turn picks up where the sheen stopped. */
+[data-settle] .rl-steel { animation-play-state: paused; }
+@media (prefers-reduced-motion: no-preference) {
+  [data-settle][data-turning] .rl-steel { animation-play-state: running; }
+}
 @keyframes rl-sheen {
   0%, 100% { background-position: 100% 0; }
   50% { background-position: 0% 0; }
@@ -23,7 +28,7 @@
 .rl-light :is(.rl-steel, .rl-afs) {
   background-image: linear-gradient(100deg, #2b2f35 0%, #6d737c 18%, #3a3f46 30%, #50565e 60%, #24272c 100%);
 }
-/* theme="auto" (the 404 page, #follow): the visitor's theme until the script resolves it to rl-light or rl-dark */
+/* The 404 mark follows the visitor's theme before the script runs too. */
 @media (prefers-color-scheme: light) {
   .rl-auto :is(.rl-steel, .rl-afs) {
     background-image: linear-gradient(100deg, #2b2f35 0%, #6d737c 18%, #3a3f46 30%, #50565e 60%, #24272c 100%);
@@ -42,9 +47,9 @@
   overflow: visible;
   flex: none;
 }
-/* the core breathes: logo-rust.ts writes --pulse (0..1) on the svg */
-.rl-core { filter: drop-shadow(0 0 calc(3px + var(--pulse, 0.3) * 4px) #ff7a20) drop-shadow(0 0 calc(8px + var(--pulse, 0.3) * 10px) #ff4a08); }
+/* The core breathes by changing its radius. The halo stays at its still brightness. */
+.rl-core { filter: drop-shadow(0 0 4.2px #ff7a20) drop-shadow(0 0 11px #ff4a08); }
 .rl-canvas { display: inline-block; }
 @media (prefers-reduced-motion: reduce) {
-  .rl-steel { animation: none; }
+  .rl:not([data-settle]) .rl-steel { animation: none; }
 }

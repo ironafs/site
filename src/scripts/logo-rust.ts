@@ -1,17 +1,16 @@
-// The animated wordmark: steel "Ir", the iron cell as the "o" (turning slowly, its core
-// breathing), steel "n", and "AFS" drawn on a canvas so rust can grow over it: about two seconds, once, on load.
-// Hovering the logo burns the rust off with a glowing edge; it creeps back after. Reduced motion: the finished,
-// rusted wordmark, still. Under the CSP nothing here sets a style attribute: sizes and the core's glow are CSSOM
-// writes (custom properties and element.style), the cell is built from SVG nodes once and only its attributes move.
+// The iron cell turns as rust spreads over AFS. Hover burns the rust off with a glowing edge.
+// The header comes to rest at either end. The separate 404 mark keeps turning.
 
-export type RustLogoOptions = { theme: 'dark' | 'light' };
-/** setTheme re-colours a mounted logo in place (its canvas and cell), in the same animation loop. */
+export type RustLogoOptions = { theme: 'dark' | 'light'; settle?: boolean };
+/** A palette change keeps the current pose and rust level. */
 export type RustLogoHandle = { setTheme(theme: 'dark' | 'light'): void };
 
 const SVG = 'http://www.w3.org/2000/svg';
 const RUST_PER_S = 0.5; // ~2 s to rust over
 const BURN_PER_S = 1.1; // under a second to burn off
 const MAX_DT = 0.5; // the rust keeps to the clock through long frames (the hero's 3D loads at the same time)
+const RUSTED = 1.03, BARE = -0.05; // beyond the soft edge of the rust in either direction
+const STILL_YAW = 0.62, STILL_PHASE = Math.asin(-0.4); // start the sine at the still pulse of 0.3
 const FONT = '"Space Grotesk"';
 
 // ---------- value noise for the rust (seeded) ----------
@@ -79,7 +78,7 @@ const edgeColour = (light: boolean) => (light ? '#4a5058' : '#9097a0');
 
 /** The still cell (the reduced-motion and no-JavaScript one) as SVG markup, for the server render. */
 export function stillCellMarkup(light: boolean, id: string): string {
-  const P = corners(0.62);
+  const P = corners(STILL_YAW);
   const stops = (list: [number, string][]) => list.map(([o, c]) => `<stop offset="${o}" stop-color="${c}"/>`).join('');
   let h = `<defs><radialGradient id="${id}a" cx="38%" cy="32%" r="70%">${stops(atomStops(light))}</radialGradient>`
     + `<radialGradient id="${id}c" cx="38%" cy="32%" r="70%">${stops(CORE_STOPS)}</radialGradient></defs>`;
@@ -122,14 +121,16 @@ function buildCell(svg: SVGSVGElement, light: boolean): (yaw: number, pulse: num
     // atoms and the core drawn far to near; the DOM order changes only when the depth order does
     const next = [...atoms.map((node, i) => ({ node, z: P[i][2] })), { node: core, z: 0 }].sort((m, n) => m.z - n.z).map(o => o.node);
     if (next.some((node, i) => node !== order[i])) { layer.replaceChildren(...next); order = next; }
-    svg.style.setProperty('--pulse', pulse.toFixed(3)); // the core's glow (logo.css)
   };
 }
 
 // ---------- AFS on a canvas ----------
-type Afs = { draw(level: number, burning: boolean): void };
+type Afs = { canvas: HTMLCanvasElement; fs: number; light: boolean; draw(level: number, burning: boolean): void };
 
-function buildAfs(canvas: HTMLCanvasElement, fs: number, light: boolean): Afs | null {
+function buildAfs(fs: number, light: boolean): Afs | null {
+  const canvas = document.createElement('canvas');
+  canvas.className = 'rl-canvas';
+  canvas.setAttribute('aria-hidden', 'true');
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const probe = document.createElement('canvas').getContext('2d');
   const ctx = canvas.getContext('2d');
@@ -178,8 +179,12 @@ function buildAfs(canvas: HTMLCanvasElement, fs: number, light: boolean): Afs | 
   let wMin = 9, wMax = -9;
   for (let i = 0; i < N; i++) if (when[i] < 9) { wMin = Math.min(wMin, when[i]); wMax = Math.max(wMax, when[i]); }
   const out = ctx.createImageData(w, h), O = out.data;
+  let drawnLevel = NaN, drawnBurning = false;
   return {
+    canvas, fs, light,
     draw(level, burning) {
+      // Reversing can change the glowing edge without moving the rust front.
+      if (level === drawnLevel && burning === drawnBurning) return;
       const front = wMin + (wMax - wMin) * level;
       for (let i = 0; i < N; i++) {
         const a = A[i * 4 + 3];
@@ -193,21 +198,18 @@ function buildAfs(canvas: HTMLCanvasElement, fs: number, light: boolean): Afs | 
         O[i * 4] = R; O[i * 4 + 1] = G; O[i * 4 + 2] = B; O[i * 4 + 3] = a;
       }
       ctx.putImageData(out, 0, 0);
+      drawnLevel = level;
+      drawnBurning = burning;
     },
   };
 }
 
-/**
- * Turns the server-rendered wordmark in `host` (RustLogo.astro: .rl-steel "Ir", svg.rl-cell, .rl-steel "n",
- * .rl-afs "AFS") into the animated one. Waits for Space Grotesk, since the canvas draws with it; if that font cannot
- * load, the server-rendered wordmark stays. The handle's setTheme re-colours it later (a live theme change): the
- * canvas and the cell are rebuilt in their new palette and the running loop draws them; no second loop starts. The
- * canvas follows the host's type size: when it changes (a breakpoint, the 404 mark's fluid size), AFS is rebuilt at it.
- */
+/** Keep the server wordmark until the font and a painted canvas are both ready. */
 export function mountRustLogo(host: HTMLElement, opts: RustLogoOptions): RustLogoHandle {
   const win = window;
+  const { settle = false } = opts;
   let light = opts.theme === 'light';
-  let recolour: (() => void) | null = null; // set once mounted; before that the mount reads `light` itself
+  let recolour: (() => void) | null = null; // before mount the first paint reads the latest theme
   const handle: RustLogoHandle = {
     setTheme(theme) {
       if ((theme === 'light') === light) return;
@@ -218,87 +220,143 @@ export function mountRustLogo(host: HTMLElement, opts: RustLogoOptions): RustLog
   const cellSvg = host.querySelector<SVGSVGElement>('svg.rl-cell');
   const text = host.querySelector<HTMLElement>('.rl-afs');
   if (!cellSvg || !text) return handle;
-  const testHook = new URLSearchParams(win.location.search).has('test'); // the spec hook (data-frames), never otherwise
+  const testHook = new URLSearchParams(win.location.search).has('test');
   const motion = win.matchMedia('(prefers-reduced-motion: reduce)');
   const fontSize = () => parseFloat(getComputedStyle(host).fontSize);
-  let fs = fontSize();
 
-  document.fonts.load(`700 ${fs}px ${FONT}`).then(() => {
-    const canvas = document.createElement('canvas');
-    canvas.className = 'rl-canvas';
-    canvas.setAttribute('aria-hidden', 'true');
-    fs = fontSize();
-    let afs: Afs | null = null;
-    try { afs = buildAfs(canvas, fs, light); } catch { afs = null; }
-    if (!afs) return; // no 2D canvas: the server-rendered wordmark stays
+  document.fonts.load(`700 ${fontSize()}px ${FONT}`).then(() => {
+    const observe = settle && 'IntersectionObserver' in win;
+    // A header whose visibility we cannot track stays still, but can still resize and change theme.
+    let onScreen = !observe;
+    const visible = () => onScreen && !document.hidden;
+    const still = () => motion.matches || (settle && !observe);
+    let fromStill = still(), elapsed = 0;
+    let level = fromStill ? RUSTED : 0, target = RUSTED;
+    const prepare = (fs: number) => {
+      try {
+        const next = buildAfs(fs, light);
+        next?.draw(level, level > target);
+        return next;
+      } catch { return null; }
+    };
+    const first = prepare(fontSize());
+    if (!first) return;
+    let afs = first, cellLight = light;
     cellSvg.replaceChildren();
     let drawCell = buildCell(cellSvg, light);
-    text.replaceWith(canvas);
-    host.dataset.rust = 'mounted';
+    let lastYaw = 0, lastPulse = 0.5;
+    const pose = () => {
+      lastYaw = (fromStill ? STILL_YAW : 0) + elapsed / 3200;
+      lastPulse = 0.5 + 0.5 * Math.sin((fromStill ? STILL_PHASE : 0) + elapsed / 700);
+      drawCell(lastYaw, lastPulse);
+    };
+    pose();
+    text.replaceWith(afs.canvas);
+    host.dataset.rust = fromStill ? 'still' : 'mounted';
 
-    const hoverTarget = host.closest('a') ?? host;
-    let level = 0, burning = false, raf = 0, last = 0, start = 0, drawnLevel = NaN, drawnBurning = false;
-    const still = () => {
-      cancelAnimationFrame(raf);
-      raf = 0;
-      level = 1.03;
-      afs!.draw(level, false);
-      drawCell(0.62, 0.3);
-      host.dataset.rust = 'still';
+    const paintRust = () => {
+      afs.draw(level, level > target);
+      let state;
+      if (still()) state = 'still';
+      else if (level === target) state = level === RUSTED ? 'rusted' : 'bare';
+      else state = level > target ? 'burning' : 'rusting';
+      if (host.dataset.rust !== state) host.dataset.rust = state;
+    };
+    let frame: number | null = null, last: number | null = null;
+    const turning = () => !still() && visible() && (!settle || level !== target);
+    const sync = () => {
+      const run = turning();
+      if (settle) host.toggleAttribute('data-turning', run);
+      if (run) {
+        if (frame === null) frame = requestAnimationFrame(tick);
+      } else {
+        if (frame !== null) cancelAnimationFrame(frame);
+        frame = last = null;
+      }
     };
     const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
-      const dt = Math.min((now - last) / 1000, MAX_DT);
+      frame = null;
+      if (!turning()) { sync(); return; }
+      // A pause costs no active time. The first frame back draws the pose we left.
+      const dt = last === null ? 0 : Math.max(0, Math.min((now - last) / 1000, MAX_DT));
       last = now;
-      const target = burning ? -0.05 : 1.03;
-      const speed = target < level ? BURN_PER_S : RUST_PER_S;
-      level += Math.sign(target - level) * Math.min(Math.abs(target - level), speed * dt);
-      const glowing = speed === BURN_PER_S;
-      if (level !== drawnLevel || glowing !== drawnBurning) { // the canvas only redraws while the rust moves
-        afs!.draw(level, glowing);
-        drawnLevel = level;
-        drawnBurning = glowing;
-      }
-      drawCell((now - start) / 3200, 0.5 + 0.5 * Math.sin((now - start) / 700));
+      elapsed += dt * 1000;
+      level = level > target ? Math.max(target, level - BURN_PER_S * dt) : Math.min(target, level + RUST_PER_S * dt);
+      paintRust();
+      pose();
       if (testHook) host.dataset.frames = String(Number(host.dataset.frames || 0) + 1);
-      host.dataset.rust = burning ? 'burning' : level >= 1.03 ? 'rusted' : 'rusting';
+      sync();
     };
-    const play = () => {
-      if (raf) return;
-      last = start = performance.now();
-      raf = requestAnimationFrame(tick);
+
+    const aim = (next: number) => {
+      if (still() || next === target) return;
+      target = next;
+      // A reversal before the first step can leave us at the target with no tick to clear the glow.
+      if (visible()) paintRust();
+      sync();
     };
-    hoverTarget.addEventListener('pointerenter', () => { if (!motion.matches) burning = true; });
-    hoverTarget.addEventListener('pointerleave', () => { burning = false; });
-    motion.addEventListener('change', () => { if (motion.matches) still(); else { burning = false; play(); } });
-    /** Rebuilds AFS at the host's type size now, in the current palette; the loop (or, still, this) redraws it. */
+    const hoverTarget = host.closest('a') ?? host;
+    hoverTarget.addEventListener('pointerenter', () => aim(BARE));
+    hoverTarget.addEventListener('pointerleave', () => aim(RUSTED));
+    motion.addEventListener('change', () => {
+      if (settle && !observe) return;
+      if (motion.matches) {
+        target = level = RUSTED;
+        elapsed = 0;
+        fromStill = true;
+        pose();
+      }
+      paintRust();
+      sync();
+    });
+
+    // Size and theme can change together. Paint the replacement before swapping so a failed
+    // canvas build leaves the previous letters and their measured size intact.
+    let dirty = false, timer: number | null = null;
+    const deferred = () => settle && !visible();
     const rebuild = () => {
-      fs = fontSize();
-      let next: Afs | null = null;
-      try { next = buildAfs(canvas, fs, light); } catch { next = null; }
-      if (next) afs = next;
-      drawnLevel = NaN; // the running loop redraws on its next frame
-      if (!raf) afs!.draw(level, false); // still: no loop, redraw now
+      timer = null;
+      if (!dirty || deferred()) return;
+      dirty = false;
+      if (cellLight !== light) {
+        cellSvg.replaceChildren();
+        drawCell = buildCell(cellSvg, light);
+        cellLight = light;
+        drawCell(lastYaw, lastPulse);
+      }
+      const fs = fontSize();
+      if (fs === afs.fs && light === afs.light) return;
+      const next = prepare(fs);
+      if (!next) return;
+      afs.canvas.replaceWith(next.canvas);
+      afs = next;
     };
-    recolour = () => {
-      cellSvg.replaceChildren();
-      drawCell = buildCell(cellSvg, light);
-      rebuild();
-      if (!raf) drawCell(0.62, 0.3);
+    const schedule = () => {
+      dirty = true;
+      // Changing the canvas can resize the host. Wait until ResizeObserver has finished delivery.
+      if (!deferred() && timer === null) timer = win.setTimeout(rebuild, 0);
     };
-    // the host's type size can change after mounting (a breakpoint, a fluid size): its box changes with it
-    let resizing = 0;
-    new ResizeObserver(() => {
-      if (resizing) return;
-      resizing = requestAnimationFrame(() => {
-        resizing = 0;
-        if (fontSize() !== fs) rebuild();
-      });
+    recolour = schedule;
+    new ResizeObserver(schedule).observe(host);
+
+    const visibility = () => {
+      if (settle) {
+        if (timer !== null) win.clearTimeout(timer);
+        timer = null;
+        if (deferred()) dirty = true;
+        else rebuild();
+      }
+      if (visible() && level === target) paintRust();
+      sync();
+    };
+    document.addEventListener('visibilitychange', visibility);
+    if (observe) new IntersectionObserver(entries => {
+      onScreen = entries[entries.length - 1].isIntersecting;
+      visibility();
     }).observe(host);
-    if (motion.matches) still();
-    else { afs.draw(0, false); drawCell(0, 0.5); play(); }
+    sync();
   }, () => {
-    // the font could not load: the server-rendered wordmark stays, as without a 2D canvas
+    // Without the font the canvas would use different letter shapes.
   });
   return handle;
 }
