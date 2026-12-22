@@ -1,6 +1,7 @@
 // Runs CI's browser suite locally, slice by slice as the e2e matrix in .github/workflows/ci.yml has it (each slice's
 // project, files, shard and worker count), one after another, with CI=1. Build first (npm run build); set PORT to a
 // free port. Prints each slice's counts and exits non-zero when any test failed, or when a name filter matches no slice.
+// An unfiltered run also requires the mobile budget to pass after the browser tests.
 //   PORT=4617 node tools/ci-local.mjs [--out <dir>] [name filter]
 //   PORT=4617 node tools/ci-local.mjs chromium-hosts
 // --hardware measures the phone's long tasks, both menu taps and LCP/CLS on the host GPU.
@@ -26,6 +27,7 @@ mkdirSync(out, { recursive: true });
 /** passed, failed, flaky, skipped and timed-out counts from a JSON report. */
 function counts(file) {
   const report = JSON.parse(readFileSync(file, 'utf8'));
+  if (!Array.isArray(report.suites)) throw new Error('missing suites');
   const c = { passed: 0, failed: 0, timedOut: 0, skipped: 0, interrupted: 0 };
   const failures = [];
   const walk = suite => {
@@ -123,15 +125,31 @@ if (!chosen.length) {
 }
 for (const { slice, i } of chosen) {
   const json = join(out, `${String(i + 1).padStart(2, '0')}.json`);
+  try { rmSync(json, { force: true }); } catch {
+    console.log(`${slice.name}: could not remove the previous Playwright report`);
+    bad++;
+    continue;
+  }
   const started = Date.now();
   const run = spawnSync(process.execPath, [cli, 'test', '--reporter=dot,json', ...slice.args], {
     cwd: root, stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CI: '1', PLAYWRIGHT_JSON_OUTPUT_NAME: json },
   });
-  const { c, failures } = counts(json);
+  let result;
+  try { result = counts(json); } catch {
+    console.log(`${slice.name}: missing or invalid Playwright report`);
+    bad++;
+    continue;
+  }
+  const { c, failures } = result;
   for (const k of Object.keys(total)) total[k] += c[k] ?? 0;
   if (run.status !== 0) bad++;
   console.log(`${slice.name}: ${c.passed} passed, ${c.failed + c.timedOut} failed, ${c.skipped} skipped (${Math.round((Date.now() - started) / 1000)} s)`);
   for (const f of failures) console.log(`  failed: ${f}`);
 }
 console.log(`total: ${total.passed} passed, ${total.failed + total.timedOut} failed, ${total.skipped} skipped`);
+// Playwright can empty test-results when it starts a slice.
+if (!filter) {
+  const budget = spawnSync('npm', ['run', 'budget:mobile'], { cwd: root, stdio: 'inherit' });
+  if (budget.error || budget.signal || budget.status !== 0) bad++;
+}
 process.exit(bad ? 1 : 0);

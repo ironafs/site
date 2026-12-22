@@ -42,7 +42,7 @@ test('the hardware gate builds first, and a failed build fails the gate before a
 
 // The CLI resolves Playwright beside itself. Give it a private checkout so neither a browser
 // nor the state of the developer's worktree can affect the participation checks.
-function hardwareFixture(t) {
+function localFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'ironafs-hardware-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'bin'), tools = join(dir, 'tools'), cli = join(dir, 'node_modules/@playwright/test');
@@ -69,10 +69,40 @@ case "$1" in
   *) exit 2 ;;
 esac
 `, { mode: 0o755 });
-  writeFileSync(join(bin, 'npm'), '#!/bin/sh\n[ "$*" = "run build" ] || exit 2\necho built > built\n', { mode: 0o755 });
+  const workflows = join(dir, '.github/workflows');
+  mkdirSync(workflows, { recursive: true });
+  writeFileSync(join(workflows, 'ci.yml'), `
+      matrix:
+        include:
+          - name: first
+            browser: chromium
+            args: --project=first
+          - name: second
+            browser: webkit
+            args: --project=second
+`);
+  writeFileSync(join(bin, 'npm'), `#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "run build") echo built > built ;;
+  "run budget:mobile")
+    echo "budget ran"
+    if [ "$BUDGET" = signal ]; then kill -TERM $$; fi
+    exit "$BUDGET" ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
   writeFileSync(join(cli, 'cli.js'), `
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
+if (!process.env.BUDGET_HW) {
+  const project = process.argv.find(a => a.startsWith('--project=')).split('=')[1];
+  fs.appendFileSync('calls', project + '\\n');
+  const result = project === 'first' ? process.env.BROWSER : '0';
+  if (result !== 'missing') fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_NAME, result === 'malformed' ? '{' : '{"suites":[]}');
+  if (result === 'signal') process.kill(process.pid, 'SIGTERM');
+  process.exit(result === '1' ? 1 : 0);
+}
 assert(fs.existsSync('built'));
 assert.equal(process.env.BUDGET_HW, '1');
 assert(process.argv.includes('--project=chromium-phone'));
@@ -81,9 +111,14 @@ fs.writeFileSync('measured', '');
 if (process.env.WRITE === 'yes') fs.copyFileSync('report.json', process.env.PLAYWRIGHT_JSON_OUTPUT_NAME);
 process.exitCode = Number(process.env.EXIT);
 `);
+  return { dir, bin, tools };
+}
 
+function hardwareFixture(t) {
+  const { dir, bin, tools } = localFixture(t);
   return (t, label, { specs = hardwareSpecs(), before = '', after = '', errors = [], malformed, stale, exit = 0 } = {}) => {
     for (const file of ['built', 'measured', 'hardware.json']) rmSync(join(dir, file), { force: true });
+    writeFileSync(join(dir, 'calls'), '');
     const report = JSON.stringify({ errors, suites: [{ title: 'budgets.spec.mjs', suites: [{ title: 'phone profile', specs }] }] });
     writeFileSync(join(dir, 'report.json'), malformed ? '{' : report);
     if (stale) writeFileSync(join(dir, 'hardware.json'), report);
@@ -92,11 +127,49 @@ process.exitCode = Number(process.env.EXIT);
       env: { PATH: `${bin}:${process.env.PATH}`, BEFORE: before, AFTER: after, WRITE: stale ? 'no' : 'yes', EXIT: String(exit) },
     });
     assert.ifError(run.error);
+    assert.doesNotMatch(readFileSync(join(dir, 'calls'), 'utf8'), /budget:mobile/);
     const outcome = run.stdout.split('\n').find(line => /^hardware gate: (PASSED|FAILED)/.test(line));
     t.diagnostic(`${label} — ${outcome ?? run.stderr.split('\n').find(line => line.startsWith('SyntaxError:'))}`);
     return run;
   };
 }
+
+function slicesFixture(t) {
+  const { dir, bin, tools } = localFixture(t);
+  return (browser, budget, args = []) => {
+    const calls = join(dir, 'calls');
+    writeFileSync(calls, '');
+    const run = spawnSync(process.execPath, [join(tools, 'ci-local.mjs'), ...args], {
+      cwd: dir, encoding: 'utf8', timeout: 20_000,
+      env: { PATH: `${bin}:${process.env.PATH}`, BROWSER: String(browser), BUDGET: String(budget), WRITE: 'no', EXIT: '0' },
+    });
+    assert.ifError(run.error);
+    return { status: run.status, calls: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean), output: run.stdout };
+  };
+}
+
+test('full runs budget once even after browser failure', { skip: process.platform === 'win32' }, async t => {
+  const run = slicesFixture(t);
+  for (const [browser, budget] of [[0, 0], [0, 1], [1, 0], [1, 1], ['missing', 0], ['malformed', 0], ['signal', 0], [0, 'signal']]) {
+    await t.test(`browser ${browser}, budget ${budget}`, () => {
+      const result = run(browser, budget, budget === 1 ? ['--out', 'reports'] : []);
+      assert.equal(result.status, browser || budget ? 1 : 0, result.output);
+      assert.deepEqual(result.calls, ['first', 'second', 'run budget:mobile']);
+      assert.match(result.output, /budget ran/);
+    });
+  }
+});
+
+test('filters and hardware omit budget', { skip: process.platform === 'win32' }, t => {
+  const run = slicesFixture(t);
+  const filtered = run(0, 1, ['first']);
+  assert.equal(filtered.status, 0);
+  assert.deepEqual(filtered.calls, ['first']);
+  const missing = run(0, 1, ['unmatched']);
+  assert.equal(missing.status, 1);
+  assert.deepEqual(missing.calls, []);
+  assert.deepEqual(run(0, 1, ['--hardware']).calls, ['run build']);
+});
 
 const titles = {
   lcp: 'LCP within 2000 ms for the hero, CLS within 0.05: a first visit with no input, through the whole intro',
