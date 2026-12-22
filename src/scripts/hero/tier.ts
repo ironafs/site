@@ -1,5 +1,5 @@
-// The 3D tier and its frame-rate floor. Shared by the hero's loader and the Rust word's (src/scripts/rustword), in
-// a module of their own so the Rust word's page script never carries the hero's loader.
+// Keeping tierFor here lets the Rust word and logo share the hero's tier without importing its loader.
+// Both 3D scenes use the frame-rate floors. Only the hero checks phoneAllowsScene.
 
 /**
  * Below this over the first two seconds the scene stops and the poster returns. Phones 30, as

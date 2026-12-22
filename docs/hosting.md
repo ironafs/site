@@ -159,6 +159,13 @@ orders foreign rules first, then the production block, then staging.
    candidate via `workerInputs`.
 8. **`tests/e2e/cookie-hosts.spec.mjs`.** Imports `policyPath` to wait for
    the server's policy response.
+9. **`tools/mobile-budget.mjs`.** Uses `policyPath` and `acceptedPolicy` to
+   verify opt-in mode before the Lighthouse runs.
+10. **`tests/build/bundle.test.mjs`.** Checks that the CSP in `securityHeaders`
+    permits the phone's graphics worker through `script-src`.
+11. **`tests/build/hosting-unit.test.mjs`.** Checks headers and policy
+    against the hosting contract.
+12. **`tests/build/zone-proxy.test.mjs`.** Checks each host's `zoneRules`.
 
 `check-live` does **not** use the hosting modules. Its expectations come
 from `tests/fixtures/hosting-contract.json`. A golden test asserts that the

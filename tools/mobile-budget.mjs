@@ -1,15 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// npm run budget:mobile uses Lighthouse to audit the home page served locally by Wrangler.
+// Each mode (SwiftShader or GPU disabled) has three runs. Median limits are 600 ms TBT, 2500 ms LCP
+// and 0.05 CLS. Any task over 500 ms, hero 3D request or off-origin request fails the budget.
 import { spawn } from 'node:child_process';
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import pkg from '../package.json' with { type: 'json' };
 import { acceptedPolicy, policyPath } from '../src/hosting/policy.mjs';
 import { withWrangler } from '../tests/fixtures/wrangler-harness.mjs';
-import { requireHeroFiles } from './bundle-size.mjs';
+import { requireHeroFiles, validateHeroFiles } from './bundle-size.mjs';
 
+export const lighthouseVersion = pkg.devDependencies.lighthouse;
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const guard = new URL('../tests/fixtures/loopback-only.mjs', import.meta.url).href;
 const snapshot = 'src/data/milestones.snapshot.json';
@@ -36,8 +41,9 @@ function originOf(root) {
 }
 
 function checkChunks(chunks) {
-  requireThat(chunks instanceof Set && [...chunks].every(file => typeof file === 'string' && /^[^/]+\.js$/.test(file)) &&
-    ['scene.', 'recessed.', 'three.core.'].every(prefix => [...chunks].some(f => f.startsWith(prefix))), 'hero-files');
+  requireThat(chunks instanceof Set, 'hero-files');
+  try { validateHeroFiles([...chunks]); }
+  catch { throw new Failure('hero-files'); }
 }
 
 function requests(items, root, chunks) {
@@ -71,7 +77,8 @@ function requests(items, root, chunks) {
 
 export function readRun(result, root, chunks) {
   const r = result?.lhr;
-  requireThat(record(result) && record(r) && r.lighthouseVersion === '13.8.0', 'lighthouse-result');
+  requireThat(record(result) && record(r) && typeof lighthouseVersion === 'string' &&
+    r.lighthouseVersion === lighthouseVersion, 'lighthouse-result');
   requireThat(r.requestedUrl === root && r.finalDisplayedUrl === root, 'navigation');
   requireThat(r.configSettings?.formFactor === 'mobile' && r.configSettings.throttlingMethod === 'simulate', 'mobile-settings');
   requireThat(r.runtimeError === undefined, 'runtime-error');

@@ -1,6 +1,8 @@
 import { consoleLines } from '../content/expected.mjs';
 import { test, expect } from '@playwright/test';
-import { graphicsWorker, pauseHero, phoneInputs, watchHero, settle } from './util.mjs';
+import {
+  expectTierQueries, graphicsWorker, mockVisibility, pauseHero, phoneChecks, phoneInputs, returnVisit, settle, watchHero,
+} from './util.mjs';
 
 const LINES = consoleLines;
 const TRAY_TOP = 1.22;
@@ -63,7 +65,7 @@ test('a first visit shows the cold plate while awaiting the first scene frame', 
 });
 
 test('replay on a return visit plays the intro: a new scene from the chip, the poster hidden', async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+  await returnVisit(page);
   await phoneInputs(page);
   await page.goto('/?test'); // no frame-rate floor: the scene must outlive its first 2 s on software GL
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 }); // the finished state
@@ -173,8 +175,8 @@ test('a first visit whose scene never arrives: after the watchdog the poster and
 test('a return visit starts the scene at the finished state: cooled at once, embers on, the console complete and never typed', async ({ page }) => {
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
+  await returnVisit(page);
   await page.addInitScript(() => {
-    localStorage.setItem('ironafs-intro-seen', '1');
     window.__phases = [];
     window.__typed = 0;
     window.__posterAtCanvas = null;
@@ -216,7 +218,7 @@ test('a return visit starts the scene at the finished state: cooled at once, emb
 // mockup's framing; it was 53% with the camera 20% further back), and it sits between the console and the status pill.
 test('the word at rest spans at least 60% of a 1440x900 window, between the console and the status pill', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+  await returnVisit(page);
   await phoneInputs(page);
   await page.goto('/?test');
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 15_000 });
@@ -238,7 +240,7 @@ test('the word at rest spans at least 60% of a 1440x900 window, between the cons
 test('reduced motion on a return visit keeps the poster: no canvas, no scene', async ({ page }) => {
   const watch = await watchHero(page);
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+  await returnVisit(page);
   await page.goto('/');
   await page.waitForTimeout(3000);
   await expect(page.locator('#hero canvas')).toHaveCount(0);
@@ -249,7 +251,7 @@ test('reduced motion on a return visit keeps the poster: no canvas, no scene', a
 });
 
 test('replay starts the scene on a return visit, but not under reduced motion', async ({ page, browser }) => {
-  await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+  await returnVisit(page);
   await phoneInputs(page);
   await page.goto('/?test'); // no frame-rate floor: the scene must outlive its first 2 s on software GL
   await page.locator('#replay').click();
@@ -368,8 +370,6 @@ test('[no-webgl] a 390px first visit types once and keeps the poster', async ({ 
   expect((await worker.read()).every(job => job.terminated === 1)).toBe(true);
 });
 
-const decisions = state => state.phone.reads.filter(key => key === 'deviceMemory').length;
-
 async function pausedPoster(page, capable) {
   await pauseHero(page);
   await phoneInputs(page, { deviceMemory: capable ? 8 : 2 });
@@ -387,10 +387,10 @@ async function pausedPoster(page, capable) {
 
 // The scene queues its successor before drawing. Count the request even if dispose cancels it in the same task.
 async function pausedScene(page) {
-  await phoneInputs(page);
+  const { change } = await phoneInputs(page);
   const watch = await watchHero(page);
+  await returnVisit(page);
   await page.addInitScript(() => {
-    localStorage.setItem('ironafs-intro-seen', '1');
     const request = window.requestAnimationFrame;
     const calls = new WeakMap();
     const frames = () => Number(document.getElementById('hero')?.dataset.frames || 0);
@@ -436,9 +436,9 @@ async function pausedScene(page) {
   expect(before.events).toEqual(['pause:true']);
   expect(before.probes).toBe(0);
   expect(before.workers).toBe(1);
-  expect(decisions(before)).toBe(2);
+  expect(phoneChecks(before)).toBe(2);
   expect(before.seen).toBe('1');
-  return { watch, before };
+  return { watch, before, change };
 }
 
 test.describe('phone starts', () => {
@@ -454,7 +454,7 @@ test.describe('phone starts', () => {
     const state = await watch.read();
     expect(state.probes).toBe(0);
     expect(state.workers).toBe(0);
-    expect(decisions(state)).toBe(1);
+    expect(phoneChecks(state)).toBe(1);
     await watch.poster({ events: ['pause:false'] });
   });
 
@@ -466,7 +466,7 @@ test.describe('phone starts', () => {
       const state = await watch.read();
       expect(state.probes).toBe(0);
       expect(state.workers).toBe(capable ? 1 : 0);
-      expect(decisions(state)).toBe(capable ? 2 : 1);
+      expect(phoneChecks(state)).toBe(capable ? 2 : 1);
       const events = ['replay', 'pause:false'];
       expect(state.events).toEqual(events);
       expect(state.nested).toBe(1);
@@ -484,25 +484,25 @@ test.describe('phone starts', () => {
   }
 
   test('a refused Replay cancels the held automatic start', async ({ page }) => {
-    await phoneInputs(page, { deviceMemory: 2 });
+    const { change } = await phoneInputs(page, { deviceMemory: 2 });
     const watch = await watchHero(page);
     await watch.idle('/?test', async () => {
       await expect(hero(page)).toHaveAttribute('data-await-melt', '');
       await page.locator('#replay').click();
-      await page.evaluate(() => { window.__changePhone({ deviceMemory: 8 }); });
+      await change({ deviceMemory: 8 });
     });
     const state = await watch.read();
     expect(state.probes).toBe(0);
     expect(state.workers).toBe(0);
-    expect(decisions(state)).toBe(1);
+    expect(phoneChecks(state)).toBe(1);
     await watch.poster({ waits: 1, events: ['replay'], typed: true });
   });
 
   test('a refused Replay at the first build yield releases the abandoned context', async ({ page }) => {
     await phoneInputs(page);
     const watch = await watchHero(page);
+    await returnVisit(page);
     await page.addInitScript(() => {
-      localStorage.setItem('ironafs-intro-seen', '1');
       const getContext = HTMLCanvasElement.prototype.getContext;
       HTMLCanvasElement.prototype.getContext = function (type, ...args) {
         const gl = getContext.call(this, type, ...args);
@@ -523,7 +523,7 @@ test.describe('phone starts', () => {
     expect(state.probes).toBe(0);
     expect(state.workers).toBe(1);
     expect(await page.evaluate(() => window.__detached)).toBe(true);
-    expect(decisions(state)).toBe(3);
+    expect(phoneChecks(state)).toBe(3);
     expect(state.canvases).toBe(1);
     expect(state.live).toBe(0);
     await watch.poster({ before: state, typed: true, events: ['replay'] });
@@ -531,8 +531,8 @@ test.describe('phone starts', () => {
 
   for (const capable of [false, true]) {
     test(capable ? 'Replay replaces a paused scene without requeuing its tick' : 'refused Replay retires a paused scene without requeuing its tick', async ({ page }) => {
-      const { watch, before } = await pausedScene(page);
-      if (!capable) await page.evaluate(() => { window.__changePhone({ deviceMemory: 2 }); });
+      const { watch, before, change } = await pausedScene(page);
+      if (!capable) await change({ deviceMemory: 2 });
       await page.locator('#replay').click();
       const old = await page.evaluate(() => window.__oldScene());
       expect(old.requests).toBe(0);
@@ -541,7 +541,7 @@ test.describe('phone starts', () => {
       const state = capable ? await watch.live('chip', 2) : await watch.poster({ before, events, typed: true });
       expect(state.events).toEqual(events);
       expect(state.nested).toBe(1);
-      expect(decisions(state) - decisions(before)).toBe(capable ? 2 : 1);
+      expect(phoneChecks(state) - phoneChecks(before)).toBe(capable ? 2 : 1);
       expect(state.workers - before.workers).toBe(capable ? 1 : 0);
       expect(state.probes - before.probes).toBe(0);
       if (capable) await expect(hero(page)).toHaveAttribute('data-await-melt', '');
@@ -550,8 +550,8 @@ test.describe('phone starts', () => {
   }
 
   test('Resume keeps a paused scene and its tick even after a weak hint', async ({ page }) => {
-    const { watch, before } = await pausedScene(page);
-    await page.evaluate(() => { window.__changePhone({ deviceMemory: 2 }); });
+    const { watch, before, change } = await pausedScene(page);
+    await change({ deviceMemory: 2 });
     await page.locator('#hero-pause').click();
     await expect.poll(() => page.evaluate(() => window.__oldScene().ticks), { timeout: 30_000 }).toBeGreaterThan(1);
     const old = await page.evaluate(() => window.__oldScene());
@@ -568,7 +568,7 @@ test.describe('phone starts', () => {
     expect(await page.locator('#console-typed .line').evaluateAll(els => els.map(el => el.textContent))).toEqual(LINES);
   });
   async function hold(page, first) {
-    if (!first) await page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+    if (!first) await returnVisit(page);
     const worker = await phoneInputs(page, {}, 'software-or-none');
     const watch = await watchHero(page);
     await watch.releaseIdle('/?test', () => worker.next('hold'));
@@ -579,7 +579,7 @@ test.describe('phone starts', () => {
     expect(state.attempts).toEqual([]);
     expect(state.canvases).toBe(0);
     expect(state.events).toEqual([]);
-    expect(decisions(state)).toBe(1);
+    expect(phoneChecks(state)).toBe(1);
     expect(state.waits).toBe(Number(first));
     return { watch, worker };
   }
@@ -622,19 +622,19 @@ test.describe('phone starts', () => {
       expect(state.jobs[1].late).toBe(replay ? 2 : 1);
       expect(state.jobs).toHaveLength(replay ? 3 : 2);
       expect(state.probes).toBe(0);
-      expect(decisions(state)).toBe(replay ? 2 : 1);
+      expect(phoneChecks(state)).toBe(replay ? 2 : 1);
     });
   }
 
   for (const answer of ['accelerated', 'unknown']) {
     test('saveData changing during a check vetoes ' + answer, async ({ page }) => {
       const { watch, worker } = await hold(page, true);
-      await page.evaluate(() => { window.__changePhone({ saveData: true }); });
+      await worker.change({ saveData: true });
       await worker.reply(answer);
       await worker.done(2);
       const state = await watch.poster({ waits: 1, typed: true, events: ['no-scene'] });
       expect(state.probes).toBe(0);
-      expect(decisions(state)).toBe(2);
+      expect(phoneChecks(state)).toBe(2);
       expect(state.phone.reads.filter(k => k === 'saveData')).toHaveLength(2);
     });
   }
@@ -646,14 +646,13 @@ test.describe('phone starts', () => {
     try {
       const page = await context.newPage();
       const { watch, worker } = await hold(page, false);
-      const tier = () => page.evaluate(() => [matchMedia('(max-width: 899px)').matches, matchMedia('(pointer: coarse)').matches]);
-      expect(await tier()).toEqual([true, false]);
+      await expectTierQueries(page, 899, false);
       await page.setViewportSize({ width: 900, height: 844 });
-      expect(await tier()).toEqual([false, false]);
+      await expectTierQueries(page, 900, false);
       await worker.reply('software-or-none');
       await worker.done(2);
       const state = await watch.live('cooled');
-      expect(decisions(state)).toBe(1);
+      expect(phoneChecks(state)).toBe(1);
       expect(state.probes).toBe(1);
       expect(state.phone.debug).toBe(0);
       expect(state.events).toEqual([]);
@@ -667,12 +666,7 @@ test.describe('phone starts', () => {
   for (const admitted of [false, true]) {
     test(admitted ? 'admission gives the held scene a fresh visible deadline' : 'the first visible deadline cancels a held phone check', async ({ page }) => {
       await page.clock.install();
-      await page.addInitScript(() => {
-        let hidden = false;
-        Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => hidden });
-        Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => hidden ? 'hidden' : 'visible' });
-        window.__hide = value => { hidden = value; document.dispatchEvent(new Event('visibilitychange')); };
-      });
+      await mockVisibility(page);
       const worker = await phoneInputs(page, {}, 'software-or-none');
       const watch = await watchHero(page);
       const held = [];
@@ -719,7 +713,7 @@ test.describe('phone starts', () => {
         before: admitted ? { attempts: (await watch.read()).attempts, live: 0, canvases: 0 } : undefined,
       });
       expect(state.probes).toBe(0);
-      expect(decisions(state)).toBe(admitted ? 2 : 1);
+      expect(phoneChecks(state)).toBe(admitted ? 2 : 1);
       if (!admitted) expect(state.jobs[1].late).toBe(1);
     });
   }

@@ -1,5 +1,6 @@
 import { ui } from '../../src/content/ui.ts';
 import { test, expect } from '@playwright/test';
+import { returnVisit } from './util.mjs';
 
 // The hero hand-off. On desktop with the enhancement on, the hero pins (.hero-pin is the tall
 // scroll, #hero the sticky stage): the console lifts away, the live scene stays pinned while the letters rise (a CSS
@@ -15,7 +16,6 @@ const isStatic = page => page.addInitScript(() => {
   add();
   document.addEventListener('readystatechange', add);
 });
-const returnVisit = page => page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
 
 const enhanced = page => page.evaluate(() => CSS.supports('animation-timeline: view()')
   && matchMedia('(scripting: enabled) and (prefers-reduced-motion: no-preference) and (min-width: 761px) and (min-height: 620px)').matches

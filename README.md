@@ -15,6 +15,7 @@ The Node version is in `.nvmrc`.
 - `npm run build` builds the static site into `dist/`.
 - `npm test` builds the site and runs the policy tests in `tests/build/`. They check that the pages declare no external resources, have no inline scripts, styles or handlers, and that every link and anchor resolves.
 - `npm run test:e2e` builds the site and runs the Playwright suite against `tests/e2e/serve.mjs`, which sends the production headers. Run `npx playwright install chromium webkit` once first.
+- `npm run budget:mobile` checks the mobile performance budget with Lighthouse against a local Cloudflare build. It uses Playwright's Chromium.
 
 ## Licence
 

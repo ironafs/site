@@ -62,8 +62,14 @@ The Node version is in `.nvmrc`. Run `npm ci`, then:
   `tests/e2e/serve.mjs`, which sends the production headers. Run
   `npx playwright install chromium webkit` once first. The browser tests
   check that Google Analytics follows the regional default and the saved
-  choice. `node tools/ci-local.mjs` runs the suite in CI's slices.
+  choice.
+- `npm run budget:mobile` builds the Cloudflare site, serves it locally with
+  Wrangler and checks the home page with Lighthouse in Playwright's Chromium.
+  CI requires the mobile budget to pass.
 - `reuse lint`. CI requires it.
+
+After `npm run build`, use `node tools/ci-local.mjs` to run CI's Playwright
+slices. Without a slice filter, it checks the mobile budget afterwards.
 
 A new dependency needs the maintainer's decision first (IronAFS ADR 0001).
 Before you add or upgrade a package, check its licence, pin its exact

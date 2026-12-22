@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
-import { requireHeroFiles } from '../../tools/bundle-size.mjs';
+import { HERO_CHUNK_PREFIXES, requireHeroFiles } from '../../tools/bundle-size.mjs';
 import { consoleLines } from '../content/expected.mjs';
 
 export const widths = [360, 390, 430, 768, 1024, 1280, 1440, 1920];
@@ -202,7 +202,7 @@ export async function pinnedAt(page, f) {
 
 export const settle = page => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50)))));
 
-const probePath = /^\/_astro\/probe-worker-[\w-]+\.js$/;
+export const probePath = /^\/_astro\/probe-worker-[\w-]+\.js$/;
 
 /** Only the emitted module worker is under test. Native jobs still run the actual script. */
 export async function graphicsWorker(page, mode = 'accelerated') {
@@ -300,6 +300,25 @@ export async function graphicsWorker(page, mode = 'accelerated') {
 }
 
 export const pauseHero = page => page.addInitScript(() => sessionStorage.setItem('ironafs-hero-paused', '1'));
+export const returnVisit = page => page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
+export const phoneChecks = state => state.phone.reads.filter(key => key === 'deviceMemory').length;
+
+export function mockVisibility(page, initialHidden = false) {
+  return page.addInitScript(hidden => {
+    Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => hidden ? 'hidden' : 'visible' });
+    window.__hide = value => {
+      hidden = value;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+  }, initialHidden);
+}
+
+export async function expectTierQueries(page, width, touch) {
+  expect(await page.evaluate(() => [
+    matchMedia('(max-width: 899px)').matches, matchMedia('(pointer: coarse)').matches,
+  ])).toEqual([width <= 899, touch]);
+}
 
 /**
  * Give a scene test a capable phone only at its target width or on touch. An explicit case can also supply
@@ -403,7 +422,8 @@ export async function phoneInputs(page, options, mode = 'accelerated') {
       return gl;
     };
   }, options);
-  return worker;
+  const change = inputs => page.evaluate(inputs => { window.__changePhone(inputs); }, inputs);
+  return { ...worker, change };
 }
 
 /** Watch the built hero from before navigation. A failed request and even a preload never used both count. */
@@ -595,7 +615,7 @@ export async function watchHero(page) {
     if (phase === 'cooled') await expect(hero).toHaveAttribute('data-phase', phase);
     await expect(hero.locator('canvas')).toHaveCount(1);
     await expect(hero.locator('canvas.hero-canvas')).toBeVisible();
-    for (const prefix of ['scene.', 'recessed.', 'three.core.']) {
+    for (const prefix of HERO_CHUNK_PREFIXES) {
       expect(requests.some(path => path.startsWith('/_astro/' + prefix)), prefix + ' requested').toBe(true);
     }
     const state = await read();

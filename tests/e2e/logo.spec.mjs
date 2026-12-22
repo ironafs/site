@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { graphicsWorker, pauseHero, phoneInputs, settle, watchHero, withoutScene } from './util.mjs';
+import {
+  expectTierQueries, graphicsWorker, mockVisibility, pauseHero, phoneInputs, settle, watchHero, withoutScene,
+} from './util.mjs';
 
 async function canvasLogo(page) {
   await pauseHero(page);
@@ -247,6 +249,7 @@ test('the header logo (theme="dark") keeps its steel through a live theme change
 // A tick can request its successor before publishing data-frames. Keep the requests for each
 // callback from the start so the first tick identifies both itself and its pending successor.
 async function watchLogo(page, { theme, path = '/?test', pause, hold = false } = {}) {
+  await mockVisibility(page);
   await page.addInitScript(({ pause, hold }) => {
     const host = () => document.querySelector('#site-header [data-rust-logo]');
     const frames = () => Number(host()?.dataset.frames || 0);
@@ -259,13 +262,6 @@ async function watchLogo(page, { theme, path = '/?test', pause, hold = false } =
       cell: svg().innerHTML, pixels: host().querySelector('.rl-canvas').toDataURL(),
       times: sheen().map(s => s.time), at: document.timeline.currentTime,
     });
-    let hidden = false;
-    Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: () => hidden });
-    Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: () => hidden ? 'hidden' : 'visible' });
-    const hide = value => {
-      hidden = value;
-      document.dispatchEvent(new Event('visibilitychange'));
-    };
     const request = window.requestAnimationFrame, cancel = window.cancelAnimationFrame;
     const calls = new WeakMap(), pending = new Map();
     let tick, start;
@@ -273,7 +269,7 @@ async function watchLogo(page, { theme, path = '/?test', pause, hold = false } =
       const count = calls.get(tick);
       return { requests: count?.requests ?? 0, ticks: count?.ticks ?? 0, pending: count?.pending ?? 0, peak: count?.peak ?? 0, frames: frames() };
     };
-    const watch = window.__logo = { counts, sheen, hide, samples: [], states: [] };
+    const watch = window.__logo = { counts, sheen, samples: [], states: [] };
     new MutationObserver(records => {
       for (const r of records) if (r.target === host()) watch.states.push(r.target.dataset.rust);
     }).observe(document, { subtree: true, attributes: true, attributeFilter: ['data-rust'] });
@@ -327,7 +323,7 @@ async function watchLogo(page, { theme, path = '/?test', pause, hold = false } =
         // Suspend inside the frame. A round trip to the runner could miss the whole transition.
         if (pause && !watch.before && state === 'rusting' && now - start >= 700) {
           watch.before = pose();
-          if (pause === 'hidden') hide(true);
+          if (pause === 'hidden') window.__hide(true);
           else host().style.transform = 'translateY(-200vh)';
         }
         if (watch.resuming && !watch.after) watch.after = pose();
@@ -340,20 +336,24 @@ async function watchLogo(page, { theme, path = '/?test', pause, hold = false } =
   return page.locator('#site-header [data-rust-logo]');
 }
 
-// Count even a request cancelled in the same task and a write that leaves the same SVG.
-async function quiet(page) {
-  const result = await page.evaluate(async () => {
-    const { counts, sheen } = window.__logo;
-    const host = document.querySelector('#site-header [data-rust-logo]');
-    const cell = host.querySelector('.rl-cell');
+// On the animated path only the header rests. The separate 404 mark can still be turning.
+async function stillLogos(page, { header = false } = {}) {
+  const result = await page.evaluate(async header => {
+    const logos = header ? [document.querySelector('#site-header [data-rust-logo]')] : [...document.querySelectorAll('.rl')];
+    const cell = header && logos[0].querySelector('.rl-cell');
+    const spans = logos.flatMap(logo => [...logo.querySelectorAll('.rl-steel')]);
+    const sheen = header ? window.__logo.sheen : () => spans.map(span => {
+      const animation = span.getAnimations().find(a => a.animationName === 'rl-sheen');
+      return { state: animation?.playState, time: animation?.currentTime, position: getComputedStyle(span).backgroundPosition };
+    });
     let writes = 0;
     const observer = new MutationObserver(records => { writes += records.length; });
-    observer.observe(cell, { subtree: true, attributes: true, childList: true });
-    const spans = [...host.querySelectorAll('.rl-steel')];
+    for (const target of header ? [cell] : logos) observer.observe(target, { subtree: true, attributes: true, childList: true });
     await Promise.all(spans.flatMap(span => span.getAnimations().map(a => a.ready)));
     observer.takeRecords();
     writes = 0;
-    const before = counts(), steel = sheen(), start = performance.now(), at = document.timeline.currentTime;
+    const before = header && window.__logo.counts();
+    const steel = sheen(), start = performance.now(), at = document.timeline.currentTime;
     let changed = false;
     do {
       await new Promise(requestAnimationFrame);
@@ -361,26 +361,31 @@ async function quiet(page) {
     } while (performance.now() - start < 1000);
     writes += observer.takeRecords().length;
     observer.disconnect();
-    const after = counts();
+    if (!header) return { writes, changed, steel };
     return {
-      pending: before.pending + after.pending, requests: after.requests - before.requests,
-      ticks: after.ticks - before.ticks, frames: after.frames - before.frames,
-      writes, changed, steel, sameCell: cell === host.querySelector('.rl-cell'), elapsed: document.timeline.currentTime - at,
+      writes, changed, steel, before, after: window.__logo.counts(),
+      sameCell: cell === logos[0].querySelector('.rl-cell'), elapsed: document.timeline.currentTime - at,
     };
-  });
-  expect(result.pending, 'no logo tick pending at either end of the second').toBe(0);
-  expect(result.requests).toBe(0);
-  expect(result.ticks).toBe(0);
-  expect(result.frames).toBe(0);
-  expect(result.sameCell).toBe(true);
+  }, header);
   expect(result.writes).toBe(0);
-  expect(result.steel).toHaveLength(2);
   for (const s of result.steel) {
     expect(s.state).toBe('paused');
     expect(Number.isFinite(s.time)).toBe(true);
   }
-  expect(result.changed, 'both sheen times and positions stayed fixed').toBe(false);
-  return result.elapsed;
+  expect(result.changed, 'sheen times and positions stayed fixed').toBe(false);
+  return result;
+}
+
+// Count even a request cancelled in the same task and a write that leaves the same SVG.
+async function quiet(page) {
+  const { before, after, sameCell, steel, elapsed } = await stillLogos(page, { header: true });
+  expect(before.pending + after.pending, 'no logo tick pending at either end of the second').toBe(0);
+  expect(after.requests - before.requests).toBe(0);
+  expect(after.ticks - before.ticks).toBe(0);
+  expect(after.frames - before.frames).toBe(0);
+  expect(sameCell).toBe(true);
+  expect(steel).toHaveLength(2);
+  return elapsed;
 }
 
 async function moving(page, state) {
@@ -440,8 +445,8 @@ for (const [pause, title] of [
     if (pause === 'outside') {
       // Showing the tab cannot restart a header that is still outside.
       await page.evaluate(() => {
-        window.__logo.hide(true);
-        window.__logo.hide(false);
+        window.__hide(true);
+        window.__hide(false);
       });
       paused += await quiet(page);
     }
@@ -450,8 +455,8 @@ for (const [pause, title] of [
       watch.resuming = true;
       if (pause === 'outside') el.style.transform = '';
       else {
-        watch.hide(false);
-        watch.hide(false);
+        window.__hide(false);
+        window.__hide(false);
       }
     }, pause);
     await expect(logo).toBeInViewport();
@@ -504,16 +509,16 @@ test('the header waits for intersection and stays at rest when shown again', asy
   expect(before.peak).toBe(1);
   expect(before.requests).toBe(before.ticks);
   await page.evaluate(() => {
-    window.__logo.hide(true);
-    window.__logo.hide(false);
+    window.__hide(true);
+    window.__hide(false);
   });
   await quiet(page);
   expect(await page.evaluate(() => window.__logo.counts())).toEqual(before);
-  await page.evaluate(() => window.__logo.hide(true));
+  await page.evaluate(() => window.__hide(true));
   await pointer(page, 'pointerenter');
   await quiet(page);
   expect(await page.evaluate(() => window.__logo.counts())).toEqual(before);
-  await page.evaluate(() => window.__logo.hide(false));
+  await page.evaluate(() => window.__hide(false));
   await expect(logo).toHaveAttribute('data-rust', 'bare');
 });
 
@@ -561,13 +566,13 @@ test('reduced motion clears a held hover while hidden and ends without a replay'
   await expect(logo).toHaveAttribute('data-rust', 'rusted');
   await pointer(page, 'pointerenter');
   await page.waitForFunction(() => window.__logo.samples.some(s => s.state === 'burning'));
-  await page.evaluate(() => window.__logo.hide(true));
+  await page.evaluate(() => window.__hide(true));
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await expect(logo).toHaveAttribute('data-rust', 'still');
   expect((await afs(page)).rust).toBeGreaterThanOrEqual(0.95);
   await pointer(page, 'pointerenter');
   const before = await page.evaluate(() => window.__logo.counts());
-  await page.evaluate(() => window.__logo.hide(false));
+  await page.evaluate(() => window.__hide(false));
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await expect(logo).toHaveAttribute('data-rust', 'rusted');
   await quiet(page);
@@ -769,36 +774,6 @@ async function textOnly(page, count, state) {
       expect(background).toMatch(/rgb\(143, 149, 157\)|rgb\(43, 47, 53\)/);
     }
     await expect(text).toHaveCSS('background-clip', 'text');
-  }
-}
-
-async function stillLogos(page) {
-  const stopped = await page.evaluate(async () => {
-    const logos = [...document.querySelectorAll('.rl')];
-    const spans = logos.flatMap(logo => [...logo.querySelectorAll('.rl-steel')]);
-    const read = () => spans.map(span => {
-      const anim = span.getAnimations().find(a => a.animationName === 'rl-sheen');
-      return [anim?.playState, anim?.currentTime, getComputedStyle(span).backgroundPosition];
-    });
-    const observer = new MutationObserver(records => { writes += records.length; });
-    let writes = 0;
-    await Promise.all(spans.flatMap(span => span.getAnimations().map(a => a.ready)));
-    for (const logo of logos) observer.observe(logo, { childList: true, subtree: true, attributes: true });
-    const start = performance.now(), samples = read();
-    let changed = false;
-    do {
-      await new Promise(requestAnimationFrame);
-      if (JSON.stringify(read()) !== JSON.stringify(samples)) changed = true;
-    } while (performance.now() - start < 1000);
-    writes += observer.takeRecords().length;
-    observer.disconnect();
-    return { writes, changed, samples };
-  });
-  expect(stopped.writes).toBe(0);
-  expect(stopped.changed).toBe(false);
-  for (const [state, time] of stopped.samples) {
-    expect(state).toBe('paused');
-    expect(Number.isFinite(time)).toBe(true);
   }
 }
 
@@ -1141,8 +1116,7 @@ test.describe('phone wordmarks', () => {
         await page.setViewportSize({ width, height: 900 });
         await page.evaluate(() => document.fonts.ready);
         await settle(page);
-        expect(await page.evaluate(() => [matchMedia('(pointer: coarse)').matches, matchMedia('(max-width: 899px)').matches]))
-          .toEqual([false, width < 900]);
+        await expectTierQueries(page, width, false);
         if (!animated) {
           await textOnly(page, 2, 'static-rust');
           expect(await counts()).toEqual(noCanvas);

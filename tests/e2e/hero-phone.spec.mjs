@@ -1,7 +1,9 @@
 import { consoleLines } from '../content/expected.mjs';
 import { test, expect } from '@playwright/test';
 import { readdirSync } from 'node:fs';
-import { graphicsWorker, pauseHero, phoneInputs, watchHero, settle, withoutScene } from './util.mjs';
+import {
+  expectTierQueries, graphicsWorker, pauseHero, phoneChecks, phoneInputs, probePath, returnVisit, settle, watchHero, withoutScene,
+} from './util.mjs';
 
 // The phone tier: lighter effects, a frame-rate fallback, and reduced motion keeping the poster.
 // Run on the phone projects. ?test shows the limits (data-limits) and turns the frame-rate watchdog off (software
@@ -116,16 +118,7 @@ test('reduced motion on a first visit: no canvas, no scene code, the poster and 
   expect(errors).toEqual([]);
 });
 
-const seenVisit = page => page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
-const passes = state => state.phone.reads.filter(key => key === 'deviceMemory').length;
 const weak = { deviceMemory: 2 };
-const change = (page, inputs) => page.evaluate(inputs => { window.__changePhone(inputs); }, inputs);
-
-async function expectTierQueries(page, width, touch) {
-  expect(await page.evaluate(() => [
-    matchMedia('(max-width: 899px)').matches, matchMedia('(pointer: coarse)').matches,
-  ])).toEqual([width <= 899, touch]);
-}
 
 async function expectWait(page, opening = true) {
   await expect(hero(page)).toHaveAttribute('data-await-melt', '');
@@ -142,7 +135,7 @@ test('a capable first visit requests the hero only after load and idle', async (
   expect(state.probes).toBe(0);
   expect(state.phone.acquired).toBe(0);
   expect(state.workers).toBe(1);
-  expect(passes(state)).toBe(2);
+  expect(phoneChecks(state)).toBe(2);
   expect(state.events).toEqual([]);
   expect(state.seen).toBeNull();
   await expectWait(page, false);
@@ -156,7 +149,7 @@ test('a weak first visit types once and stays on the poster past the visible dea
   expect(start.attempts).toEqual([]);
   expect(start.probes).toBe(0);
   expect(start.workers).toBe(0);
-  expect(passes(start)).toBe(1);
+  expect(phoneChecks(start)).toBe(1);
   expect(start.events).toEqual(['no-scene']);
   expect(start.seen).toBeNull();
   const refused = { typed: true, waits: 1, events: ['no-scene'] };
@@ -170,12 +163,12 @@ test('a weak first visit types once and stays on the poster past the visible dea
 
 for (const visit of ['first', 'return']) {
   test('the ' + visit + ' visit samples changed hints at idle even with ?test', async ({ page }) => {
-    if (visit === 'return') await seenVisit(page);
-    await phoneInputs(page);
+    if (visit === 'return') await returnVisit(page);
+    const { change } = await phoneInputs(page);
     const watch = await watchHero(page);
     await watch.idle('/?test', async () => {
       if (visit === 'first') await expectWait(page);
-      await change(page, { saveData: true });
+      await change({ saveData: true });
     });
     const state = await watch.read();
     expect(state.probes).toBe(0);
@@ -196,7 +189,7 @@ async function returns(browser, cases, { admit = false, probes = admit ? 1 : 0, 
       });
       try {
         const page = await context.newPage();
-        await seenVisit(page);
+        await returnVisit(page);
         const desktop = !touch && width >= 900;
         const worker = await phoneInputs(page, inputs, desktop ? 'native' : 'unknown');
         const watch = await watchHero(page);
@@ -326,18 +319,18 @@ test('fine 900 ignores all phone hints and draws on native software GL', async (
 
 for (const action of ['Replay', 'Resume']) {
   test(action + ' from a refused return rechecks a now capable phone', async ({ page }) => {
-    await seenVisit(page);
-    await phoneInputs(page, weak);
+    await returnVisit(page);
+    const { change } = await phoneInputs(page, weak);
     const watch = await watchHero(page);
     await watch.idle('/?test');
     expect((await watch.read()).probes).toBe(0);
     await watch.poster({ seen: '1' });
     const replay = action === 'Replay';
     if (!replay) await page.locator('#hero-pause').click();
-    await change(page, { deviceMemory: 8 });
+    await change({ deviceMemory: 8 });
     await page.locator(replay ? '#replay' : '#hero-pause').click();
     const state = await watch.live(replay ? 'chip' : 'cooled');
-    expect(passes(state)).toBe(3);
+    expect(phoneChecks(state)).toBe(3);
     expect(state.workers).toBe(1);
     expect(state.probes).toBe(0);
     expect(state.events).toEqual(replay ? ['replay'] : ['pause:true', 'pause:false']);
@@ -362,21 +355,20 @@ async function refuseLiveReplay(page, watch, before) {
   const state = await watch.read();
   expect(state.probes).toBe(before.probes);
   expect(state.workers).toBe(before.workers);
-  expect(state.phone.reads.filter(key => key === 'deviceMemory').length).toBe(
-    before.phone.reads.filter(key => key === 'deviceMemory').length + 1);
+  expect(phoneChecks(state)).toBe(phoneChecks(before) + 1);
   await watch.poster({ before, events: ['replay'], typed: true });
 }
 
 test('Replay retires a live return when the phone becomes weak', async ({ page }) => {
-  await seenVisit(page);
-  await phoneInputs(page);
+  await returnVisit(page);
+  const { change } = await phoneInputs(page);
   const watch = await watchHero(page);
   await watch.idle('/?test');
   const before = await watch.live('cooled');
   expect(before.probes).toBe(0);
   expect(before.workers).toBe(1);
-  expect(passes(before)).toBe(2);
-  await change(page, weak);
+  expect(phoneChecks(before)).toBe(2);
+  await change(weak);
   await refuseLiveReplay(page, watch, before);
 });
 
@@ -386,7 +378,7 @@ test('Replay resamples the tier after a fine pointer crosses from 900 to 899', a
   });
   try {
     const page = await context.newPage();
-    await seenVisit(page);
+    await returnVisit(page);
     await phoneInputs(page, weak);
     const watch = await watchHero(page);
     await watch.idle('/?test', () => expectTierQueries(page, 900, false));
@@ -476,7 +468,7 @@ for (const start of ['first', 'return', 'Replay', 'paused Replay', 'poster resum
       const replay = start.endsWith('Replay');
       const intro = start === 'first' || replay;
       const seen = !paused && start !== 'first';
-      if (seen) await seenVisit(page);
+      if (seen) await returnVisit(page);
       if (paused) await pauseHero(page);
       const worker = await phoneInputs(page, {}, software);
       const watch = await watchHero(page);
@@ -493,7 +485,7 @@ for (const start of ['first', 'return', 'Replay', 'paused Replay', 'poster resum
       const held = await pending(page, watch, intro, events);
       expect(held.seen).toBe(seen ? '1' : null);
       expect(held.nested).toBe(Number(replay && paused));
-      expect(passes(held)).toBe(1);
+      expect(phoneChecks(held)).toBe(1);
       expect(held.workers).toBe(1);
       expect(held.jobs.map(job => job.terminated)).toEqual([1, 0]);
       await worker.reply(answer);
@@ -502,7 +494,7 @@ for (const start of ['first', 'return', 'Replay', 'paused Replay', 'poster resum
         : await watch.poster({
           events: intro ? [...events, 'no-scene'] : events, typed: intro, waits: Number(intro), seen: seen ? '1' : null,
         });
-      expect(passes(state)).toBe(answer === accelerated ? 2 : 1);
+      expect(phoneChecks(state)).toBe(answer === accelerated ? 2 : 1);
       expect(state.probes).toBe(0);
       expect(state.workers).toBe(1);
       expect(state.seen).toBe(seen || (intro && answer === software) ? '1' : null);
@@ -512,13 +504,13 @@ for (const start of ['first', 'return', 'Replay', 'paused Replay', 'poster resum
 
 for (const action of ['Replay', 'Resume']) {
   test(action + ' asks again after a software return', async ({ page }) => {
-    await seenVisit(page);
+    await returnVisit(page);
     const worker = await phoneInputs(page, {}, software);
     const watch = await watchHero(page);
     await watch.idle('/?test');
     expect((await watch.read()).workers).toBe(1);
     const refused = await watch.poster({ seen: '1' });
-    expect(passes(refused)).toBe(1);
+    expect(phoneChecks(refused)).toBe(1);
     expect(refused.probes).toBe(0);
     await worker.next(accelerated);
     const replay = action === 'Replay';
@@ -527,7 +519,7 @@ for (const action of ['Replay', 'Resume']) {
     const jobs = await worker.done(3);
     expect(jobs.map(j => j.answers)).toEqual([[software], [software], [accelerated]]);
     const state = await watch.live(replay ? 'chip' : 'cooled');
-    expect(passes(state)).toBe(3);
+    expect(phoneChecks(state)).toBe(3);
     expect(state.probes).toBe(0);
     expect(state.events).toEqual(replay ? ['replay'] : ['pause:true', 'pause:false']);
     expect(state.seen).toBe('1');
@@ -537,7 +529,7 @@ for (const action of ['Replay', 'Resume']) {
 }
 
 test('a software Replay releases the live scene before asking again', async ({ page }) => {
-  await seenVisit(page);
+  await returnVisit(page);
   const worker = await phoneInputs(page);
   const watch = await watchHero(page);
   await watch.idle('/?test');
@@ -558,13 +550,13 @@ test('a software Replay releases the live scene before asking again', async ({ p
   expect(jobs.map(j => j.answers)).toEqual([[accelerated], [accelerated], [software]]);
   const state = await watch.poster({ before, waits: 1, events: ['replay', 'no-scene'], typed: true });
   expect(state.probes).toBe(0);
-  expect(passes(state)).toBe(3);
+  expect(phoneChecks(state)).toBe(3);
   await expect(page.locator('#site-header .rl-canvas')).toBeVisible();
 });
 
 for (const action of ['pause and resume', 'two Replays']) {
   test('the logo keeps one shared check through ' + action, async ({ page }) => {
-    await seenVisit(page);
+    await returnVisit(page);
     const worker = await phoneInputs(page, {}, 'hold');
     const watch = await watchHero(page);
     await watch.releaseIdle('/?test', async () => {
@@ -573,19 +565,19 @@ for (const action of ['pause and resume', 'two Replays']) {
     }, true);
     const replay = action === 'two Replays';
     const events = replay ? ['replay', 'replay'] : ['pause:true', 'pause:false'];
-    expect(passes(await pending(page, watch, false, []))).toBe(1);
+    expect(phoneChecks(await pending(page, watch, false, []))).toBe(1);
     const button = page.locator(replay ? '#replay' : '#hero-pause');
     for (let i = 0; i < 2; i++) {
       await button.click();
       const state = await pending(page, watch, replay, events.slice(0, i + 1));
-      expect(passes(state)).toBe(replay ? i + 2 : i + 1);
+      expect(phoneChecks(state)).toBe(replay ? i + 2 : i + 1);
       expect(state.jobs.map(j => j.terminated)).toEqual([0]);
     }
     await worker.reply(replay ? software : accelerated);
     await worker.done(1);
     const state = replay ? await watch.poster({ typed: true, waits: 1, events: [...events, 'no-scene'] })
       : await admitted(page, watch, false, events);
-    expect(passes(state)).toBe(3);
+    expect(phoneChecks(state)).toBe(3);
     expect(state.jobs).toHaveLength(1);
     await expect(page.locator('#site-header .rl')).toHaveAttribute('data-rust', replay ? 'static-rust' : /rusting|rusted/);
   });
@@ -598,7 +590,7 @@ for (const held of [true, false]) {
     await watch.releaseIdle('/?test', async () => {}, held);
     const state = await watch.read();
     expect(state.events).toEqual(['no-scene']);
-    expect(passes(state)).toBe(1);
+    expect(phoneChecks(state)).toBe(1);
     expect(state.probes).toBe(0);
     expect(state.jobs.map(j => j.terminated)).toEqual([held ? 0 : 1]);
     if (held) await worker.reply(accelerated);
@@ -624,7 +616,7 @@ for (const fault of ['missing', 'throw', 'error', 'messageerror', 'boolean', 'ob
     });
     let hits = 0;
     if (fault === 'no OffscreenCanvas') {
-      await page.route(/\/_astro\/probe-worker-[\w-]+\.js$/, async route => {
+      await page.route(url => probePath.test(url.pathname) && !url.search && !url.hash, async route => {
         const response = await route.fetch();
         hits++;
         await route.fulfill({ response, body: 'delete self.OffscreenCanvas;\n' + await response.text() });
@@ -652,7 +644,7 @@ for (const fault of ['missing', 'throw', 'error', 'messageerror', 'boolean', 'ob
     }
     await expect.poll(async () => (await watch.read()).probes).toBe(1);
     const state = await watch.read();
-    expect(passes(state)).toBe(2);
+    expect(phoneChecks(state)).toBe(2);
     expect(state.phone.acquired).toBe(1);
     expect(state.phone.losses).toBe(1);
     expect(state.workers).toBe(missing ? 0 : 1);
@@ -671,7 +663,7 @@ for (const fault of ['missing', 'throw', 'error', 'messageerror', 'boolean', 'ob
     }
     const final = capable ? await watch.live('chip') : await watch.poster({ typed: true, waits: 1, events: ['no-scene'] });
     expect(final.probes).toBe(1);
-    expect(passes(final)).toBe(2);
+    expect(phoneChecks(final)).toBe(2);
     expect(warnings).toEqual(fault === 'error' ? [['IronAFS graphics worker failed.', 1]] : []);
     if (fault === 'error') {
       await worker.next(accelerated);
@@ -690,9 +682,9 @@ test('the native phone worker serves JavaScript and refuses SwiftShader without 
   await watch.idle('/?test');
   const state = await watch.read();
   expect(state.probes).toBe(0);
-  expect(passes(state)).toBe(1);
+  expect(phoneChecks(state)).toBe(1);
   expect(state.workers).toBe(1);
-  const files = readdirSync(new URL('../../dist/_astro/', import.meta.url)).filter(f => /^probe-worker-[\w-]+\.js$/.test(f));
+  const files = readdirSync(new URL('../../dist/_astro/', import.meta.url)).filter(f => probePath.test('/_astro/' + f));
   expect(files).toHaveLength(1);
   const url = new URL('/_astro/' + files[0], page.url()).href;
   expect(worker.requests.length).toBeGreaterThan(0);

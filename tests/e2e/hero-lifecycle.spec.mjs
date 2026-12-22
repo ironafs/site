@@ -1,6 +1,6 @@
 import { consoleLines } from '../content/expected.mjs';
 import { test, expect } from '@playwright/test';
-import { phoneInputs } from './util.mjs';
+import { mockVisibility, phoneInputs, returnVisit } from './util.mjs';
 
 // The scene's lifecycle tests cover a first visit that is
 // not on screen, a page load that never completes, a replay racing a scheduled start or a lost context, an error
@@ -12,7 +12,6 @@ const hero = page => page.locator('#hero');
 const typed = page => page.locator('#console-typed .line').evaluateAll(els => els.map(el => el.textContent));
 const posterOpacity = page => page.locator('img.hero-poster, .hero-poster img').first().evaluate(el => Number(getComputedStyle(el).opacity));
 const seen = page => page.evaluate(() => localStorage.getItem('ironafs-intro-seen'));
-const returnVisit = page => page.addInitScript(() => localStorage.setItem('ironafs-intro-seen', '1'));
 const pageErrors = page => {
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
@@ -37,15 +36,10 @@ test.beforeEach(() => {
 test('a first visit in a background tab: hidden for 15 s, then shown, the intro plays (the watchdog counts only shown time)', async ({ page }) => {
   test.setTimeout(120_000);
   const errors = pageErrors(page);
-  await page.addInitScript(() => {
-    let hidden = true;
-    Object.defineProperty(Document.prototype, 'hidden', { get: () => hidden, configurable: true });
-    Object.defineProperty(Document.prototype, 'visibilityState', { get: () => (hidden ? 'hidden' : 'visible'), configurable: true });
-    window.__show = () => { hidden = false; document.dispatchEvent(new Event('visibilitychange')); };
-  });
+  await mockVisibility(page, true);
   await page.goto('/?test');
   await page.waitForTimeout(15_000); // longer than the 12 s watchdog
-  await page.evaluate(() => window.__show());
+  await page.evaluate(() => window.__hide(false));
   await expect(hero(page)).toHaveAttribute('data-scene', 'live', { timeout: 30_000 });
   await expect(hero(page)).toHaveAttribute('data-phase', 'drop', { timeout: 60_000 }); // only the scene writes drop
   expect(await seen(page), 'the intro is not marked seen before it has played').toBeNull();

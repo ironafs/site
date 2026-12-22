@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
-import { judge, readRun, runBudget } from '../../tools/mobile-budget.mjs';
+import { judge, lighthouseVersion, readRun, runBudget } from '../../tools/mobile-budget.mjs';
 
 const root = 'http://127.0.0.1:4811/';
 const chunks = new Set(['scene.a.js', 'recessed.b.js', 'three.core.c.js', 'stage.d.js']);
@@ -21,7 +21,7 @@ const table = (id, items) => ({ id, scoreDisplayMode: 'informative', details: { 
 
 function result() {
   return { lhr: {
-    lighthouseVersion: '13.8.0', requestedUrl: root, finalDisplayedUrl: root,
+    lighthouseVersion, requestedUrl: root, finalDisplayedUrl: root,
     configSettings: { formFactor: 'mobile', throttlingMethod: 'simulate' }, runWarnings: [],
     audits: {
       [tbt]: metric(tbt, 600, 'millisecond'), [lcp]: metric(lcp, 2500, 'millisecond'), [cls]: metric(cls, 0.05, 'unitless'),
@@ -98,7 +98,8 @@ test('missing, negative, nonfinite and wrong units fail', () => {
   }
   reject((_, a) => { a[lcp].numericValue = 0; });
   for (const change of [
-    r => { r.lighthouseVersion = '13.8.1'; }, r => { r.configSettings.formFactor = 'desktop'; },
+    r => { r.lighthouseVersion = lighthouseVersion.replace(/\d+$/, patch => Number(patch) + 1); },
+    r => { r.configSettings.formFactor = 'desktop'; },
     r => { r.configSettings.throttlingMethod = 'provided'; }, r => { r.requestedUrl += '?test'; },
     r => { r.finalDisplayedUrl += 'index.html'; }, r => { delete r.audits; },
   ]) reject(change);

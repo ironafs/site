@@ -51,17 +51,25 @@ export function heroChunks(distDir = dist) {
   return threeDChunks(distDir).filter(chunk => chunk.roots.includes('hero'));
 }
 
+export const HERO_CHUNK_PREFIXES = Object.freeze(['scene.', 'recessed.', 'three.core.']);
+const invalidChunk = 'bundle-size: invalid or repeated hero chunk';
+
 /** A missing loader or a change in the emitted imports must never make a zero-request check pass. */
-export function requireHeroFiles(distDir = dist) {
-  const files = heroChunks(distDir).map(chunk => chunk.file);
+export function validateHeroFiles(files) {
   const unique = new Set(files);
-  if (unique.size !== files.length || files.some(file => !/^[^/]+\.js$/.test(file) || !statSync(join(distDir, '_astro', file)).size)) {
-    throw new Error('bundle-size: invalid or repeated hero chunk');
+  if (unique.size !== files.length || files.some(file => typeof file !== 'string' || !/^[^/]+\.js$/.test(file))) {
+    throw new Error(invalidChunk);
   }
-  for (const prefix of ['scene.', 'recessed.', 'three.core.']) {
+  for (const prefix of HERO_CHUNK_PREFIXES) {
     if (!files.some(file => file.startsWith(prefix))) throw new Error(`bundle-size: missing ${prefix} hero chunk`);
   }
   return unique;
+}
+
+export function requireHeroFiles(distDir = dist) {
+  const files = validateHeroFiles(heroChunks(distDir).map(chunk => chunk.file));
+  for (const file of files) if (!statSync(join(distDir, '_astro', file)).size) throw new Error(invalidChunk);
+  return files;
 }
 
 /** Every 3D chunk, each once, and their total: the number the budget applies to. */
