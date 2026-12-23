@@ -190,8 +190,13 @@ export async function holdAnalytics(page, baseURL, delivery, {
       { cache: 'no-store', credentials: 'omit', redirect: 'error', signal: true },
     ] : []);
     if (policy) {
-      expect(policies.at(-1).method()).toBe('GET');
-      expect(await policies.at(-1).headerValue('cookie')).toBeNull();
+      const request = policies.at(-1);
+      expect(request.method()).toBe('GET');
+      expect(await request.headerValue('cookie')).toBeNull();
+      // WebKit hides the request cookie. Mock routes can still be pending,
+      // and a refused redirect may have no response for Playwright to inspect.
+      const response = serverPolicy ? await request.response() : null;
+      if (response) expect(await response.headerValue('x-test-cookie')).toBe('absent');
     }
     if (webkitRedirect) await expect.poll(() => errors).toEqual(expectedErrors);
     await jobs([]);

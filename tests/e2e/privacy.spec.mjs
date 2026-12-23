@@ -1203,6 +1203,78 @@ for (const [event, reads, by] of [['renewal', 'blocked', 'event'], ['denial', 'o
   });
 }
 
+async function refreshGpc(page, enabled) {
+  await storageMode(page, { gpc: enabled });
+  await visible(page);
+  await statusIs(page, enabled ? 'gpc' : 'denied');
+}
+
+async function saveGpcDenial(page) {
+  const before = await writes(page);
+  await refreshGpc(page, true);
+  expect(await savedChoice(page)).toEqual(denial);
+  // Another refresh must leave the saved denial alone.
+  await visible(page);
+  expect(await writes(page)).toHaveLength(before.length + 1);
+  await refreshGpc(page, false);
+}
+
+for (const [initial, source] of [['saved', 'a saved grant'], ['US', 'the US default']]) {
+  analyticsTest('GPC saves a denial after an unreadable change under ' + source, { initial }, async (page, gate) => {
+    await gate.load('waiting');
+    await settings(page).click();
+    const value = initial === 'saved' ? grant() : 'clear';
+    const before = await unreadableChange(page, value, 'once');
+    expect(before.saved).toEqual(value === 'clear' ? null : value);
+    await gate.zero('cancelled');
+    await saveGpcDenial(page);
+    await hide(page);
+    await restore(page);
+    await statusIs(page, 'denied');
+    await gate.drain(1);
+    expect(await page.context().cookies(page.url())).toEqual([]);
+  });
+}
+
+analyticsTest('GPC saves a failed Decline across reload', {}, async (page, gate) => {
+  await gate.load('waiting');
+  const saved = await savedChoice(page);
+  await storageMode(page, { failWrites: true });
+  await preferences(page, consent.decline);
+  await statusIs(page, 'denied');
+  expect(await writes(page)).toEqual([JSON.stringify(denial)]);
+  expect(await savedChoice(page)).toEqual(saved);
+  await gate.zero('cancelled');
+  await storageMode(page, { failWrites: false });
+  await saveGpcDenial(page);
+  await gate.drain(1);
+  await gate.hold(options => page.reload(options));
+  await statusIs(page, 'denied');
+  expect(await savedChoice(page)).toEqual(denial);
+  await gate.load();
+  await gate.drain();
+  expect(await page.context().cookies(page.url())).toEqual([]);
+});
+
+analyticsTest('GPC holds a denial when reads and writes stay blocked', {}, async (page, gate) => {
+  await gate.load('waiting');
+  await settings(page).click();
+  const saved = grant();
+  await unreadableChange(page, saved, 'blocked');
+  await storageMode(page, { failWrites: true });
+  await refreshGpc(page, true);
+  await visible(page);
+  await gate.zero('cancelled');
+  await refreshGpc(page, false);
+  await storageMode(page, { reads: 'ok', failWrites: false });
+  expect(await savedChoice(page)).toEqual(saved);
+  await storageEvent(page, saved);
+  await statusIs(page, 'denied');
+  expect(await writes(page)).toContain(JSON.stringify(denial));
+  await gate.drain(1);
+  expect(await page.context().cookies(page.url())).toEqual([]);
+});
+
 for (const action of ['restore', 'clear', 'remove', 'delayed grant', 'new grant', 'clear away', 'unreadable change']) {
   analyticsTest('failed Decline then ' + action, { initial: 'US' }, async (page, gate) => {
     await gate.load('waiting');

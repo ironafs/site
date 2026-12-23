@@ -178,7 +178,7 @@ export function initAnalyticsConsent(doc: Document): void {
 
   const refresh = (checkSavedDenial = true) => {
     gpc = (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true;
-    if (gpc && choice?.value !== 'denied') {
+    if (gpc && (choice?.value !== 'denied' || readChoice()?.value !== 'denied')) {
       choice = { value: 'denied' };
       unsaved = !saveChoice(choice);
     }
