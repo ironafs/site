@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
@@ -189,11 +189,11 @@ function fixture(t, options = {}) {
     const r = result();
     if (options.paint) r.lhr.audits[fcp].numericValue = options.paint[profiles.length - 1];
     if (options.breach) r.lhr.audits[tbt].numericValue++;
-    if (options.invalid) r.lhr.runtimeError = {};
+    r.lhr.runtimeError = options.invalid ? {} : options.runtimeError;
     return r;
   };
   const deps = {
-    reports, events, env, log: line => messages.push(line),
+    reports, events, env, log: (...args) => messages.push(...args),
     executable() {
       assert.equal(env.HOME, 'original');
       return process.execPath;
@@ -371,6 +371,42 @@ test('every launch probes before audit', async t => {
     assert.equal(count('disconnect'), count('probe'));
     assert.equal(count('lose'), Math.min(count('probe'), 3));
   }
+});
+
+async function checkRuntimeError(t, runtimeError, expected) {
+  const f = fixture(t, { runtimeError });
+  assert.equal(await runBudget(f.deps), 1);
+  const dir = join(f.reports, readdirSync(f.reports)[0]);
+  const path = relative(fileURLToPath(new URL('../../', import.meta.url)), dir);
+  assert.deepEqual(f.messages, ['mobile budget reports ' + path, 'mobile budget swiftshader-1', expected]);
+  assert.deepEqual(readdirSync(dir), []);
+}
+
+test('runtime errors report only the Lighthouse code and artifact', async t => {
+  await checkRuntimeError(t, {
+    code: 'PROTOCOL_TIMEOUT', artifactKey: 'Trace', message: 'LEAK_MESSAGE', errorStack: 'LEAK_STACK',
+  }, 'mobile budget FAILED swiftshader-1 validation runtime-error PROTOCOL_TIMEOUT Trace');
+});
+
+test('runtime error identifiers are checked independently', async t => {
+  await checkRuntimeError(t, { code: 'NO_FCP', artifactKey: '/leak/trace' },
+    'mobile budget FAILED swiftshader-1 validation runtime-error NO_FCP');
+  await checkRuntimeError(t, { code: 'LEAK\n', artifactKey: 'PageLoadError' },
+    'mobile budget FAILED swiftshader-1 validation runtime-error PageLoadError');
+  await checkRuntimeError(t, { code: 'PAGE_HUNG', get artifactKey() { throw new Error('LEAK'); } },
+    'mobile budget FAILED swiftshader-1 validation runtime-error PAGE_HUNG');
+});
+
+test('malformed runtime errors fail without exposing their values', async t => {
+  for (const runtimeError of [
+    {}, null, 'LEAK', false, 0, '',
+    { code: 'https://leak.invalid/', artifactKey: '/leak/path' },
+    { code: 'NO_FCP\nLEAK', artifactKey: 'Leak\n' },
+    { code: 'LEAK'.padEnd(65, 'A'), artifactKey: 'Leak'.padEnd(65, 'B') },
+    { code: ['LEAK'], artifactKey: { toString: () => 'Leak' } },
+    { code: null, artifactKey: 42 },
+    { get code() { throw new Error('LEAK'); } },
+  ]) await checkRuntimeError(t, runtimeError, 'mobile budget FAILED swiftshader-1 validation runtime-error');
 });
 
 test('snapshot and private homes', async t => {

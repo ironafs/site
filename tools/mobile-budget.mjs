@@ -81,7 +81,17 @@ export function readRun(result, root, chunks) {
     r.lighthouseVersion === lighthouseVersion, 'lighthouse-result');
   requireThat(r.requestedUrl === root && r.finalDisplayedUrl === root, 'navigation');
   requireThat(r.configSettings?.formFactor === 'mobile' && r.configSettings.throttlingMethod === 'simulate', 'mobile-settings');
-  requireThat(r.runtimeError === undefined, 'runtime-error');
+  const error = r.runtimeError;
+  if (error !== undefined) {
+    const identifier = (key, pattern) => {
+      let value;
+      try { value = error?.[key]; }
+      catch { return ''; }
+      return typeof value === 'string' && pattern.test(value) ? ' ' + value : '';
+    };
+    throw new Failure('runtime-error' + identifier('code', /^[A-Z][A-Z0-9_]{0,63}$/) +
+      identifier('artifactKey', /^[A-Za-z][A-Za-z0-9]{0,63}$/));
+  }
   requireThat(Array.isArray(r.runWarnings) && !r.runWarnings.length, 'run-warnings');
   const audits = r.audits;
   requireThat(record(audits), 'audits');
