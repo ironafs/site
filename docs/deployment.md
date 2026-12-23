@@ -642,7 +642,8 @@ For a run on `www` that does not pass, act on what it reports.
   unverified, so enable the emergency policy block. If only event counts
   are wrong, investigate tag and stream changes instead of blocking.
   A block enabled only for unverified fields can be lifted without a
-  corrective deploy once the cause is explained and both modes pass.
+  corrective deploy once the cause is recorded with the run evidence, the
+  mode that failed passes twice in a row and the other mode passes once.
 
 Google's tag sometimes sends a health report to
 `https://www.googletagmanager.com/a` or `/td`. The checker reports it as
@@ -710,7 +711,8 @@ in `canLoadTag()` in `src/scripts/analytics-consent.ts`. Update
 settings still reflect the visitor's choice. Decline still saves denial
 and clears analytics cookies.
 
-Keep the block enabled through the corrective deploy. Wait for green
+Keep the block enabled through the corrective deploy, except where the
+manual Google tag check allows lifting it without one. Wait for green
 push CI on the final corrected head. Re-enable the production workflow before
 dispatch if needed. A checker exit 1 permits unblocking only when all
 of the following are verified.
