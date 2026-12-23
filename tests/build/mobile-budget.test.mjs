@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
@@ -188,12 +188,13 @@ function fixture(t, options = {}) {
     await wait(options.auditTime);
     const r = result();
     if (options.paint) r.lhr.audits[fcp].numericValue = options.paint[profiles.length - 1];
+    if (options.blocking) r.lhr.audits[tbt].numericValue = options.blocking[profiles.length - 1];
     if (options.breach) r.lhr.audits[tbt].numericValue++;
-    if (options.invalid) r.lhr.runtimeError = {};
+    r.lhr.runtimeError = options.invalid ? {} : options.runtimeErrors?.[profiles.length];
     return r;
   };
   const deps = {
-    reports, events, env, log: line => messages.push(line),
+    reports, events, env, log: (...args) => messages.push(...args),
     executable() {
       assert.equal(env.HOME, 'original');
       return process.execPath;
@@ -341,6 +342,8 @@ test('every launch probes before audit', async t => {
   for (const breach of [false, true]) {
     const f = fixture(t, { breach });
     assert.equal(await runBudget(f.deps), Number(breach), f.messages.join('\n'));
+    assert.doesNotMatch(f.messages.join('\n'), /repeated after/);
+    if (breach) assert.equal(f.messages.at(-1), 'mobile budget FAILED swiftshader-tbt disabled-tbt');
     const expected = ['build', 'chunks', 'import', 'serve', 'policy'];
     for (const { mode } of six()) {
       expected.push(mode, 'probe');
@@ -370,6 +373,116 @@ test('every launch probes before audit', async t => {
     assert.equal(count('SIGTERM'), f.profiles.length);
     assert.equal(count('disconnect'), count('probe'));
     assert.equal(count('lose'), Math.min(count('probe'), 3));
+  }
+});
+
+async function checkRuntimeError(t, runtimeError, expected) {
+  const f = fixture(t, { runtimeErrors: { 1: runtimeError } });
+  assert.equal(await runBudget(f.deps), 1);
+  assert.equal(f.profiles.length, 1);
+  const dir = join(f.reports, readdirSync(f.reports)[0]);
+  const path = relative(fileURLToPath(new URL('../../', import.meta.url)), dir);
+  assert.deepEqual(f.messages, ['mobile budget reports ' + path, 'mobile budget swiftshader-1', expected]);
+  assert.deepEqual(readdirSync(dir), []);
+}
+
+test('runtime errors report only the Lighthouse code and artifact', async t => {
+  await checkRuntimeError(t, {
+    code: 'PROTOCOL_TIMEOUT', artifactKey: 'Trace', message: 'LEAK_MESSAGE', errorStack: 'LEAK_STACK',
+  }, 'mobile budget FAILED swiftshader-1 validation runtime-error PROTOCOL_TIMEOUT Trace');
+});
+
+test('runtime error identifiers are checked independently', async t => {
+  await checkRuntimeError(t, { code: 'NO_FCP', artifactKey: '/leak/trace' },
+    'mobile budget FAILED swiftshader-1 validation runtime-error NO_FCP');
+  await checkRuntimeError(t, { code: 'LEAK\n', artifactKey: 'PageLoadError' },
+    'mobile budget FAILED swiftshader-1 validation runtime-error PageLoadError');
+  await checkRuntimeError(t, { code: 'PAGE_HUNG', get artifactKey() { throw new Error('LEAK'); } },
+    'mobile budget FAILED swiftshader-1 validation runtime-error PAGE_HUNG');
+});
+
+test('malformed runtime errors fail without exposing their values', async t => {
+  for (const runtimeError of [
+    {}, null, 'LEAK', false, 0, '',
+    { code: 'https://leak.invalid/', artifactKey: '/leak/path' },
+    { code: 'NO_FCP\nLEAK', artifactKey: 'Leak\n' },
+    { code: 'LEAK'.padEnd(65, 'A'), artifactKey: 'Leak'.padEnd(65, 'B') },
+    { code: ['LEAK'], artifactKey: { toString: () => 'Leak' } },
+    { code: null, artifactKey: 42 },
+    { get code() { throw new Error('LEAK'); } },
+  ]) await checkRuntimeError(t, runtimeError, 'mobile budget FAILED swiftshader-1 validation runtime-error');
+});
+
+test('only the exact NO_NAVSTART code permits a repeat', async t => {
+  const failure = 'mobile budget FAILED swiftshader-1 validation runtime-error';
+  await checkRuntimeError(t, { code: 'NO_NAVSTART_X' }, failure + ' NO_NAVSTART_X');
+  for (const code of ['no_navstart', 'NO_NAVSTART\n', ['NO_NAVSTART']]) {
+    await checkRuntimeError(t, { code, message: 'NO_NAVSTART' }, failure);
+  }
+});
+
+test('NO_NAVSTART repeats the same slot in fresh Chrome and saves six measurements', async t => {
+  const f = fixture(t, {
+    runtimeErrors: { 3: { code: 'NO_NAVSTART', artifactKey: 'TraceElements', message: 'LEAK' } },
+    blocking: [500, 700, 100, 550, 150, 250, 200],
+  });
+  const repeat = 'mobile budget swiftshader-3 repeated after NO_NAVSTART';
+  const launch = f.deps.launch;
+  f.deps.launch = (...args) => {
+    if (f.profiles.length === 3) assert.equal(f.messages.at(-1), repeat);
+    return launch(...args);
+  };
+  assert.equal(await runBudget(f.deps), 0, f.messages.join('\n'));
+  assert.equal(f.profiles.length, 7);
+  assert.equal(new Set(f.profiles).size, 7);
+  assert.ok(f.profiles.every(p => !existsSync(p)));
+  assert.deepEqual(f.calls.filter(c => c === 'swiftshader' || c === 'disabled'),
+    ['swiftshader', 'swiftshader', 'swiftshader', 'swiftshader', 'disabled', 'disabled', 'disabled']);
+  assert.deepEqual(f.messages.slice(1), [
+    'mobile budget swiftshader-1', 'mobile budget swiftshader-2', 'mobile budget swiftshader-3',
+    repeat,
+    'mobile budget disabled-1', 'mobile budget disabled-2', 'mobile budget disabled-3', 'mobile budget PASSED',
+  ]);
+  const dir = join(f.reports, readdirSync(f.reports)[0]);
+  assert.equal(readdirSync(dir).length, 7);
+  const runs = six();
+  for (const [i, run] of runs.entries()) {
+    run.tbt = [500, 700, 550, 150, 250, 200][i];
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, run.mode + '-' + run.index + '.json'))), run);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'aggregate.json'))), {
+    medians: { swiftshader: { tbt: 550, lcp: 2500, cls: 0.05 }, disabled: { tbt: 200, lcp: 2500, cls: 0.05 } },
+    failures: [],
+  });
+});
+
+for (const [launch, slot] of [[2, 'swiftshader-1'], [5, 'disabled-1']]) {
+  test('a second NO_NAVSTART fails in ' + slot, async t => {
+    const f = fixture(t, { runtimeErrors: {
+      1: { code: 'NO_NAVSTART' }, [launch]: { code: 'NO_NAVSTART', artifactKey: 'Trace' },
+    } });
+    assert.equal(await runBudget(f.deps), 1);
+    assert.equal(f.profiles.length, launch);
+    assert.deepEqual(f.messages.filter(line => line.includes('repeated after')),
+      ['mobile budget swiftshader-1 repeated after NO_NAVSTART']);
+    assert.equal(f.messages.at(-1), 'mobile budget FAILED ' + slot + ' validation runtime-error NO_NAVSTART Trace');
+  });
+}
+
+test('Chrome cleanup failure or abort after NO_NAVSTART prevents a repeat', async t => {
+  for (const abort of [false, true]) {
+    const f = fixture(t, { runtimeErrors: { 1: { code: 'NO_NAVSTART' } } });
+    const kill = f.deps.kill;
+    f.deps.kill = (pid, signal) => {
+      if (!abort) throw Object.assign(new Error('runtime-error NO_NAVSTART'), { code: 'NO_NAVSTART' });
+      if (signal === 'SIGTERM') f.events.emit('SIGINT');
+      kill(pid, signal);
+    };
+    assert.equal(await runBudget(f.deps), 1);
+    assert.equal(f.profiles.length, 1);
+    assert.ok(f.calls.includes('audit'));
+    const reason = abort ? 'validation signal' : 'chrome-cleanup failed';
+    assert.deepEqual(f.messages.slice(1), ['mobile budget swiftshader-1', 'mobile budget FAILED swiftshader-1 ' + reason]);
   }
 });
 
