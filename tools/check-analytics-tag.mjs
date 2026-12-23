@@ -72,8 +72,9 @@ function withoutQuery(message) {
 }
 
 export function readHit({ url, method, body = '', hasPostData, headers = {} }) {
-  let malformed = !['GET', 'POST'].includes(method) || (method !== 'POST' && body !== '');
-  if (method === 'POST' && body === null && (hasPostData || Number(headers['content-length']) > 0)) malformed = true;
+  let malformed = !['GET', 'POST'].includes(method) || (method !== 'POST' && Boolean(body));
+  const contentLength = headers['content-length'];
+  if (method === 'POST' && !body && (hasPostData || (contentLength !== undefined && !/^0+$/.test(contentLength)))) malformed = true;
   const params = text => {
     if (text && text.split('&').some(pair => pair.indexOf('=') <= 0)) malformed = true;
     try { decodeURIComponent(text); }
@@ -91,6 +92,34 @@ export function readHit({ url, method, body = '', hasPostData, headers = {} }) {
     for (const name of names) if (name) events.push({ name, fields });
   }
   return { query, rows, events, malformed: malformed || !events.length };
+}
+
+function captureMismatch(address) {
+  const url = new URL(address);
+  return 'REQUEST_CAPTURE_MISMATCH ' + url.origin + url.pathname;
+}
+
+// Playwright supplies the body, while CDP reports whether a body was sent.
+export function matchPostDataFlags(hits, cdpPosts) {
+  const postDataFlags = new Map();
+  for (const { url, hasPostData } of cdpPosts) {
+    const address = url.split('#', 1)[0];
+    const flags = postDataFlags.get(address) ?? [];
+    flags.push(Boolean(hasPostData));
+    postDataFlags.set(address, flags);
+  }
+  const failures = [];
+  for (const hit of hits) {
+    if (!hit.collect || hit.method !== 'POST') continue;
+    const address = hit.url.split('#', 1)[0];
+    const flag = postDataFlags.get(address)?.shift();
+    if (flag === undefined) failures.push(captureMismatch(address));
+    else hit.hasPostData = flag;
+  }
+  for (const [address, flags] of postDataFlags) {
+    if (flags.length) failures.push(captureMismatch(address));
+  }
+  return failures;
 }
 
 export function checkHits(hits, pages, markers) {
@@ -244,9 +273,9 @@ async function probe(target, mode, revision, bytes) {
     {
       utm_source: 'probe-source-a', utm_campaign: 'probe-campaign-b', gclid: 'probe-gclid-c', extra: 'probe-extra-d',
       gbraid: 'probe-gbraid-h', wbraid: 'probe-wbraid-i', dclid: 'probe-dclid-j',
-      gclsrc: 'probe-gclsrc-k', gad_source: 'probe-gad-source-l', srsltid: 'probe-srsltid-m',
+      gad_source: 'probe-gad-source-l', srsltid: 'probe-srsltid-m',
     },
-    { _gl: 'probe-gl-e', fbclid: 'probe-fbclid-f' },
+    { _gl: 'probe-gl-e', fbclid: 'probe-fbclid-f', gclsrc: 'probe-gclsrc-k' },
   ];
   const fragment = 'probe-fragment-g';
   const markers = [...parameters.flatMap(Object.values), fragment];
@@ -265,7 +294,7 @@ async function probe(target, mode, revision, bytes) {
   const failures = new Set();
   const hits = [];
   const readingHeaders = [];
-  const postDataFlags = new Map();
+  const cdpPosts = [];
   const requests = new Set();
   const routed = new Set();
   const loaded = new Set();
@@ -319,9 +348,7 @@ async function probe(target, mode, revision, bytes) {
       const url = new URL(request.url);
       const collect = isCollection(url);
       if (collect && request.method === 'POST') {
-        const flags = postDataFlags.get(url.href) ?? [];
-        flags.push(request.hasPostData);
-        postDataFlags.set(url.href, flags);
+        cdpPosts.push({ url: url.href, hasPostData: request.hasPostData });
       }
       if (initiator.type !== 'preflight' || url.origin === origin || links.includes(url.href)) return;
       if (!allowed && collect) failures.add('Analytics activity before Allow');
@@ -439,8 +466,7 @@ async function probe(target, mode, revision, bytes) {
   }
   for (const request of new Set([...requests, ...routed])) {
     if (requests.has(request) !== routed.has(request)) {
-      const url = new URL(request.url());
-      failures.add('REQUEST_CAPTURE_MISMATCH ' + url.origin + url.pathname);
+      failures.add(captureMismatch(request.url()));
     }
   }
   if (!policyRequests) failures.add('Missing regional policy request');
@@ -449,10 +475,7 @@ async function probe(target, mode, revision, bytes) {
     if (attempts.length !== 1 || !loaded.has(attempts[0].request)) failures.add('Expected one successful tag load on ' + address);
   }
   if (tags.length !== pages.length) failures.add('Unexpected total tag request count');
-  // Playwright supplies the body, while CDP reports whether a body was sent.
-  for (const hit of hits) {
-    if (hit.collect && hit.method === 'POST') hit.hasPostData = postDataFlags.get(hit.url)?.shift();
-  }
+  for (const failure of matchPostDataFlags(hits, cdpPosts)) failures.add(failure);
   const result = checkHits(hits, pages, markers);
   for (const failure of result.failures) failures.add(failure);
   for (const [address, counts] of result.counts) console.log(address, JSON.stringify(counts));

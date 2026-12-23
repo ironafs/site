@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkHits, checkRefusal, readHit } from '../../tools/check-analytics-tag.mjs';
+import { checkHits, checkRefusal, matchPostDataFlags, readHit } from '../../tools/check-analytics-tag.mjs';
 import { measurementId } from '../../src/data/analytics.ts';
 import { collectors } from '../fixtures/analytics.mjs';
 
@@ -43,6 +43,21 @@ test('clean query events and batched rows pass for both pages', () => {
   }
   const mixed = collect({ dl: privacy.address, en: 'page_view' }, [{ en: 'scroll' }]);
   assert.deepEqual(readHit(mixed).events.map(event => event.name), ['page_view', 'scroll']);
+});
+
+test('eight clean GET hits with null bodies pass', () => {
+  const hits = pages.flatMap(page => [
+    { en: 'page_view' },
+    { en: 'scroll' },
+    { en: 'click', 'ep.link_url': outbound },
+    { en: 'file_download', 'ep.link_url': download },
+  ].map(event => ({ ...collect({ ...fields(page), ...event }), body: null })));
+  assert.deepEqual(check(hits).failures, []);
+});
+
+test('a GET with a non-empty body is malformed', () => {
+  const hit = { ...collect({ ...fields(privacy), en: 'scroll' }), body: 'en=scroll' };
+  assert.deepEqual(check([...clean, hit]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
 });
 
 test('a leaking first view reports unclean fields and the duplicate view', () => {
@@ -149,6 +164,50 @@ test('a null collection POST body fails when CDP or Content-Length reports a bod
   for (const metadata of [{ hasPostData: true }, { headers: { 'content-length': '32' } }]) {
     assert.deepEqual(check([...clean, { ...hit, ...metadata }]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
   }
+});
+
+test('an empty POST body is malformed when CDP reports a body', () => {
+  const hit = { ...collect({ ...fields(privacy), en: 'scroll' }), method: 'POST', hasPostData: true };
+  assert.deepEqual(check([...clean, hit]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
+});
+
+test('a bodyless POST accepts only an absent or all-zero Content-Length', () => {
+  const hit = { ...collect({ ...fields(privacy), en: 'scroll' }), method: 'POST', body: null };
+  assert.deepEqual(check([...clean, hit]).failures, []);
+  for (const length of ['0', '000']) {
+    assert.deepEqual(check([...clean, { ...hit, headers: { 'content-length': length } }]).failures, []);
+  }
+  for (const length of ['', '0e0', '-1', 'invalid']) {
+    assert.deepEqual(check([...clean, { ...hit, headers: { 'content-length': length } }]).failures,
+      ['UNRECOGNIZED_PAYLOAD request 5'], JSON.stringify(length));
+  }
+});
+
+test('a collection POST with no queued CDP flag reports a capture mismatch', () => {
+  const hit = { ...collect({ ...fields(privacy), en: 'scroll' }), method: 'POST', body: null };
+  const mismatch = 'REQUEST_CAPTURE_MISMATCH ' + collectors[0] + '/g/collect';
+  assert.deepEqual(matchPostDataFlags([hit], []), [mismatch]);
+  assert.deepEqual(matchPostDataFlags([{ ...hit }, { ...hit }], [{ url: hit.url, hasPostData: false }]), [mismatch]);
+  const differentQuery = collect({ ...fields(privacy), en: 'page_view' }).url;
+  assert.deepEqual(matchPostDataFlags([hit], [{ url: differentQuery, hasPostData: false }]), [mismatch, mismatch]);
+});
+
+test('a leftover CDP flag reports a capture mismatch', () => {
+  const hit = { ...collect({ ...fields(privacy), en: 'scroll' }), method: 'POST', body: null };
+  const records = [{ url: hit.url, hasPostData: false }, { url: hit.url, hasPostData: true }];
+  assert.deepEqual(matchPostDataFlags([hit], records), ['REQUEST_CAPTURE_MISMATCH ' + collectors[0] + '/g/collect']);
+});
+
+test('POST flags match in order across fragments and an omitted CDP flag value means no body', () => {
+  const hit = { ...collect({ ...fields(privacy), en: 'scroll' }), method: 'POST', body: null };
+  const hits = [
+    { ...hit, url: hit.url + '#playwright-first' },
+    { ...hit, url: hit.url + '#playwright-second', body: 'en=scroll' },
+  ];
+  const records = [{ url: hit.url + '#cdp-first' }, { url: hit.url + '#cdp-second', hasPostData: true }];
+  assert.deepEqual(matchPostDataFlags(hits, records), []);
+  assert.deepEqual(hits.map(post => post.hasPostData), [false, true]);
+  assert.deepEqual(check([...clean, ...hits]).failures, []);
 });
 
 test('plain markers match without case', () => {

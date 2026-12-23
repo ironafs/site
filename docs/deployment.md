@@ -630,9 +630,19 @@ verify on `www` that the browser makes no tag request after a US default
 or Allow, including after reloading with a saved grant. Resume the manual
 tag check when the gate reopens.
 
-Enable the emergency policy block immediately if live fields are shown
-to be unclean or a finished run cannot judge them and reports
-`UNCLEAN_PAGE_FIELDS`, `UNRECOGNIZED_PAYLOAD` or `EXTERNAL_REQUEST`.
+For a finished `www` run, follow the action for the reported failure.
+
+- For `Analytics activity before Allow`, go straight to the corrective
+  deploy that closes the production host gate. A new Allow can still
+  load the tag under the policy block.
+- Enable the emergency policy block immediately if live fields are shown
+  to be unclean or the run reports
+  `UNCLEAN_PAGE_FIELDS`, `UNRECOGNIZED_PAYLOAD`, `EXTERNAL_REQUEST`,
+  `CSP` or `REQUEST_CAPTURE_MISMATCH`. These failures leave the fields
+  unclean or unverified.
+- If `REQUEST_FAILED` is the only reason the run cannot judge the fields,
+  repeat the check once. If it recurs, enable the emergency policy block.
+
 Repeat an unfinished run or a run that reports only missing events
 before blocking. See [Emergency policy block](#emergency-policy-block).
 
@@ -682,11 +692,8 @@ regional default, try verified promotion first if it can correct the
 answer promptly. Otherwise enable the block and confirm policy requests
 return 403 while pages and assets remain healthy.
 
-Enable the emergency policy block immediately if live fields are shown
-to be unclean or a finished run cannot judge them and reports
-`UNCLEAN_PAGE_FIELDS`, `UNRECOGNIZED_PAYLOAD` or `EXTERNAL_REQUEST`.
-Repeat an unfinished run or a run that reports only missing events
-before blocking.
+For analytics checker failures, follow the actions in the
+[manual Google tag check](#manual-google-tag-check).
 
 Confirm the policy route returns 403. The block stops new US defaults.
 Pages already open, saved grants and a new Allow can still send
