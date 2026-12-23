@@ -624,10 +624,10 @@ The CSP is expected to block the tag's additional request to
 
 Require a pass in both modes for versions with the production host gate
 open. The checker requires one page view and clean page fields on both
-pages, along with scroll, outbound click and file download events. While the gate is closed,
-verify on `www` that the browser makes no tag request after a US default
-or Allow, including after reloading with a saved grant. Resume the manual
-tag check when the gate reopens.
+pages, along with scroll, outbound click and file download events. While
+the gate is closed, verify on `www` that the browser makes no tag request
+after a US default or Allow, including after reloading with a saved
+grant. Resume the manual tag check when the gate reopens.
 
 For a run on `www` that does not pass, act on what it reports.
 
@@ -635,18 +635,22 @@ For a run on `www` that does not pass, act on what it reports.
   [emergency policy block](#emergency-policy-block) immediately.
 - For `Analytics activity before Allow`, go straight to the corrective
   deploy that closes the production host gate. The policy block stops
-  only the US default.
+  only the US default. If the run also reports `UNCLEAN_PAGE_FIELDS`, do
+  both.
 - For any other failure, or a run that stops early, run the same mode
   twice more. Two passes clear it. Otherwise the page fields are
   unverified, so enable the emergency policy block. If only event counts
   are wrong, investigate tag and stream changes instead of blocking.
+  A block enabled only for unverified fields can be lifted without a
+  corrective deploy once the cause is explained and both modes pass.
 
 Google's tag sometimes sends a health report to
 `https://www.googletagmanager.com/a` or `/td`. The checker reports it as
 `EXTERNAL_REQUEST` and still searches it for the test values.
 
-On the candidate, the same repeat rule applies. The first two failures
-above block deployment without a repeat.
+On the candidate, use the same repeats. Do not deploy unless both repeats
+pass, even if only event counts are wrong. The first two failures above
+block deployment without a repeat.
 
 If the fields are clean but views are missing or duplicated, investigate
 tag and stream changes and repeat both modes before accepting a correction.
