@@ -22,6 +22,8 @@ policy Worker and checker.
   verified version in the Cloudflare dashboard. Only the current head of
   `main` can be deployed through GitHub. Staging versions predating the
   verified regional policy and host allowlist are ineligible for recovery.
+  Analytics incidents have stricter eligibility rules. See
+  [Production recovery](#production-recovery).
 - **Staging is public, unlinked and `noindex`**, and never sends anything
   to Google Analytics.
 
@@ -346,6 +348,9 @@ On any other host, a choice that would load the tag is recorded and loads
 nothing. So staging exercises the real consent flow against the real
 policy Worker, and sends nothing to Google.
 
+Check the current Google tag on the loopback candidate and on production.
+See [Regional and cache checks](#manual-google-tag-check).
+
 ## Zone rules
 
 `tools/zone-rules.mjs` manages Z1 through Z4 for the exact staging
@@ -428,6 +433,9 @@ checks below define the staging evidence to retain or repeat when stale.
   the deploy job cannot make, and because the two exits get different
   answers from the same URL, it also shows that no answer is shared
   between countries.
+
+  Check the contents of Google hits separately on the candidate and on
+  `www`. See [Regional and cache checks](#manual-google-tag-check).
 - **S5. Caching.** From either exit, request the policy path three times,
   a missing `/_astro/` file and a missing page twice each, and one
   existing hashed `/_astro/` file. Pass: every policy answer is 200 with
@@ -590,6 +598,68 @@ Repeat the browser checks when the consent bundle or its starting markup
 changes. After a Z1 change, retain the US browser-shaped missing-page
 beacon check and the `/` and `/404` artifact comparisons.
 
+#### Manual Google tag check
+
+Run both modes on the candidate before deployment and on `www` afterward
+when the tag loader, `src/data/analytics.ts`, the consent component, CSP or
+`Referrer-Policy` changes. Run both modes on `www` after changes to the
+Google Analytics stream settings and monthly.
+
+For the candidate, run `npm run build` and start
+`node tests/e2e/serve.mjs`. Use `http://127.0.0.1:4321` for `URL`.
+For production, use `https://www.ironafs.org`. Supply the tested
+revision as `SHA`.
+
+```sh
+node tools/check-analytics-tag.mjs --url URL --mode us-default --revision SHA
+node tools/check-analytics-tag.mjs --url URL --mode allow --revision SHA
+```
+
+Each run downloads the tag once in a fresh browser. A separate browser
+uses those bytes and intercepts collection locally. It supplies the
+regional policy answer for the selected mode. S4 checks the live regional
+answers separately.
+The CSP is expected to block the tag's additional request to
+`https://www.google.com/g/collect`.
+
+Require a pass in both modes for versions with the production host gate
+open. The checker requires one page view and clean page fields on both
+pages, along with scroll, outbound click and file download events. While
+the gate is closed, verify on `www` that the browser makes no tag request
+after a US default or Allow, including after reloading with a saved
+grant. Resume the manual tag check when the gate reopens.
+
+For a run on `www` that does not pass, act on what it reports.
+
+- For `UNCLEAN_PAGE_FIELDS`, enable the
+  [emergency policy block](#emergency-policy-block) immediately.
+- For `Analytics activity before Allow`, go straight to the corrective
+  deploy that closes the production host gate. The policy block stops
+  only the US default. If the run also reports `UNCLEAN_PAGE_FIELDS`, do
+  both.
+- For any other failure, or a run that stops early, run the same mode
+  twice more. Two passes clear it. Otherwise the page fields are
+  unverified, so enable the emergency policy block. If only event counts
+  are wrong, investigate tag and stream changes instead of blocking.
+  A block enabled only for unverified fields can be lifted without a
+  corrective deploy once the cause is recorded with the run evidence, the
+  mode that failed passes twice in a row and the other mode passes once.
+
+Google's tag sometimes sends a health report to
+`https://www.googletagmanager.com/a` or `/td`. The checker reports it as
+`EXTERNAL_REQUEST` and still searches it for the test values.
+
+On the candidate, use the same repeats. Do not deploy unless both repeats
+pass, even if only event counts are wrong. The first two failures above
+block deployment without a repeat.
+
+If the fields are clean but views are missing or duplicated, investigate
+tag and stream changes and repeat both modes before accepting a correction.
+
+Record the revision, Chromium version, UTC date and both results in the
+deployment record. For scheduled checks and other runs, record the same
+evidence in a comment on [#59](https://github.com/ironafs/site/issues/59).
+
 ## Production recovery
 
 Keep production names proxied once switched. Recover in Cloudflare by
@@ -600,6 +670,14 @@ broken release or persistent contract failure, promote a safe version
 or deploy a reviewed correction. For policy-only 429s with healthy
 assets, investigate rate limiting and account usage. A provider outage
 may continue until the provider restores service.
+
+Versions that precede the cleaned page fields and single page view in
+issue #59 are ineligible for analytics rollback. They can leak page
+fields and send two views. Before promoting an analytics rollback
+candidate with the production host gate open, require both modes to pass
+with the current Google tag. A version with the gate closed loads no tag
+on `www` and is exempt from the two-mode pass.
+See [Regional and cache checks](#manual-google-tag-check).
 
 With owner approval, select **Promote version** on the known-good
 version and confirm its UUID active at 100%. Run the production checker
@@ -619,10 +697,22 @@ and precedence over applicable exceptions. Match exactly
 `www.ironafs.org` and path `/privacy/analytics-policy`. For an unsafe
 regional default, try verified promotion first if it can correct the
 answer promptly. Otherwise enable the block and confirm policy requests
-return 403 while pages and assets remain healthy. Existing explicit
-grants still apply. This control contains incorrect defaults only.
+return 403 while pages and assets remain healthy.
 
-Keep the block enabled through the corrective deploy. Wait for green
+For analytics checker failures, follow the actions in the
+[manual Google tag check](#manual-google-tag-check).
+
+Confirm the policy route returns 403. The block stops new US defaults.
+Pages already open, saved grants and a new Allow can still send
+analytics until the corrective deploy closes the production host gate
+in `canLoadTag()` in `src/scripts/analytics-consent.ts`. Update
+`tests/build/hosting-unit.test.mjs` and the `www` cases in
+`tests/e2e/cookie-hosts.spec.mjs` for the closed gate. The notice and
+settings still reflect the visitor's choice. Decline still saves denial
+and clears analytics cookies.
+
+Keep the block enabled through the corrective deploy, except where the
+manual Google tag check allows lifting it without one. Wait for green
 push CI on the final corrected head. Re-enable the production workflow before
 dispatch if needed. A checker exit 1 permits unblocking only when all
 of the following are verified.
@@ -682,6 +772,7 @@ keeping both records proxied.
 | The deploy token's reach | Only the approved deploy job holds it; it never reaches a build or test step; `SECURITY.md` states its reach |
 | Shared monthly Workers usage | The owner monitors Workers Paid usage, measures production invocations before activation and investigates policy rate limiting |
 | Analytics from staging | The tag loads only on `www` and loopback; the browser tests below |
+| Google's tag sends uncleaned page fields or the wrong number of views | CI checks the queued commands and mock cookies. The manual probe checks real hits. See [Regional and cache checks](#manual-google-tag-check). |
 | A stale or shared policy answer | `private, no-store`, Z4, S4 and S5 |
 
 ## Tests
@@ -741,3 +832,7 @@ The failure each guards against is reproduced in a test first.
   On `www.ironafs.org`, the same steps exercise the mocked tag. Separate
   cases cover policy 403, 429, 503 and timeout, including explicit grant
   and GPC overriding a saved grant.
+
+  The ordered queue and cookie mock tests establish what the site
+  supplies to the tag and when it loads. Actual hit contents, batching
+  and view counts require the [manual Google tag check](#manual-google-tag-check).

@@ -148,7 +148,7 @@ test('notice and policy describe the choices, events and cookie lifetimes', asyn
   await expect(page.locator('#analytics')).toBeFocused();
 });
 
-test('Allow loads the configured GA stream and queues one sanitized view with ads denied', async ({ page, baseURL }) => {
+test('Allow queues cleaned page fields before starting the configured GA stream with ads denied', async ({ page, baseURL }) => {
   const external = await watchRequests(page, baseURL);
   await page.goto('/privacy/?example=private-value#private-fragment');
   await openNotice(page);
@@ -158,21 +158,15 @@ test('Allow loads the configured GA stream and queues one sanitized view with ad
   expect(external.every(url => analyticsOrigins.includes(new URL(url).origin))).toBe(true);
   const commands = await page.evaluate(() => window.dataLayer.map(args => Array.from(args)));
   const cookieSettings = { cookie_expires: cookieDays * 86400, cookie_update: false, cookie_path: '/', cookie_prefix: nonProductionPrefix, cookie_domain: 'none' };
-  expect(commands.slice(0, 4)).toEqual([
-    ['set', cookieSettings],
+  expect(commands).toEqual([
+    ['set', { page_location: baseURL + '/privacy/', page_referrer: '', ...cookieSettings }],
     ['consent', 'default', { analytics_storage: 'denied', ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied' }],
     ['consent', 'update', { analytics_storage: 'granted' }],
-    ['js', expect.anything()],
+    ['js', expect.any(Date)],
+    ['config', measurementId, {
+      allow_google_signals: false, allow_ad_personalization_signals: false, ...cookieSettings,
+    }],
   ]);
-  const config = commands.find(command => command[0] === 'config');
-  expect(config[1]).toBe(measurementId);
-  expect(config[2]).toMatchObject({
-    send_page_view: false, allow_google_signals: false, allow_ad_personalization_signals: false,
-    ...cookieSettings,
-    page_location: `${baseURL}/privacy/`,
-  });
-  expect(commands.filter(command => command[0] === 'event').map(([, name, params]) => [name, params.page_location]))
-    .toEqual([['page_view', `${baseURL}/privacy/`]]);
   expect(JSON.stringify(commands)).not.toMatch(/private-value|private-fragment/);
   const choice = await savedChoice(page);
   const remaining = choice.expires - await page.evaluate(() => Date.now());
@@ -815,7 +809,7 @@ async function otherTab(page, value) {
 }
 
 const privatePath = '/privacy/?example=private-value#private-fragment';
-function analyticsTest(title, { initial = 'saved', blocked, respond, redirect, timeout, emptyReferrer = false }, run) {
+function analyticsTest(title, { initial = 'saved', blocked, respond, redirect, timeout, emptyReferrer = false, opaqueReferrer }, run) {
   for (const delivery of ['idle', 'timer']) {
     test(title + ' (' + delivery + ')', async ({ page, baseURL, browserName }) => {
       // The server supplies a real redirect. WebKit cannot fulfill a route with a 307.
@@ -839,10 +833,13 @@ function analyticsTest(title, { initial = 'saved', blocked, respond, redirect, t
           };
         });
         const policy = !['saved', 'denied', 'gpc'].includes(initial);
+        if (opaqueReferrer) {
+          await page.addInitScript(value => Object.defineProperty(document, 'referrer', { value }), opaqueReferrer);
+        }
         const referer = emptyReferrer ? undefined : baseURL + '/private-source/?example=private-value';
         const path = redirect ? '/privacy/?policy=redirect' : privatePath;
         await gate.hold(options => page.goto(path, { ...options, referer }), policy);
-        expect(await page.evaluate(() => document.referrer)).toBe(referer ?? '');
+        expect(await page.evaluate(() => document.referrer)).toBe(opaqueReferrer ?? referer ?? '');
         const status = { saved: 'granted', US: 'defaultOn', 'opt-in': 'undecided' }[initial] ?? initial;
         await statusIs(page, status);
         if (initial === 'pending') {
@@ -904,6 +901,11 @@ analyticsTest('saved grant with an empty referrer', { emptyReferrer: true }, asy
   await expect(banner(page)).toBeHidden();
   await gate.load('waiting');
   await gate.one({ timeout: true });
+});
+
+analyticsTest('saved grant with an opaque referrer', { opaqueReferrer: 'android-app://example.org/private-source/' }, async (page, gate) => {
+  await gate.load('waiting');
+  await gate.one();
 });
 
 for (const phase of ['load', 'delivery']) {
@@ -1188,7 +1190,7 @@ for (const [event, reads, by] of [['renewal', 'blocked', 'event'], ['denial', 'o
       expect(await page.context().cookies(page.url())).toEqual([]);
       await expect(page.locator('script[src*="googletagmanager"]')).toHaveCount(0);
       const commands = await page.evaluate(() => window.dataLayer.map(args => Array.from(args)));
-      expect(commands).toHaveLength(7);
+      expect(commands).toHaveLength(6);
       expect(commands.at(-1)).toEqual(['consent', 'update', { analytics_storage: 'denied' }]);
       gate.attempts();
     };

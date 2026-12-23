@@ -170,6 +170,8 @@ orders foreign rules first, then the production block, then staging.
     requests and check the browser's fetch options.
 14. **`tests/e2e/privacy.spec.mjs`.** Imports `policyPath` to route policy
     requests and wait for the server's policy response.
+15. **`tools/check-analytics-tag.mjs`.** Uses `policyPath`, `policyMediaType`
+    and `policyBodies` to serve the policy for each manual check mode.
 
 `check-live` does **not** use the hosting modules. Its expectations come
 from `tests/fixtures/hosting-contract.json`. A golden test asserts that the
@@ -289,6 +291,20 @@ Anything else — a non-200 status, a redirect, a timeout, a wrong or
 combined media type, extra whitespace, extra keys, duplicate `mode`
 members or a byte-order mark — is treated as a failed check, leaving
 analytics off by default.
+
+## Analytics tag startup
+
+The first global `gtag('set', …)` supplies the page address as origin
+plus pathname, the referrer as origin plus `/` or an empty string, and
+the cookie settings. The script queues this command before consent,
+`js` and `config`, and appends the async tag after the queue is ready.
+
+Google sends the single page view. The site leaves `send_page_view`
+unset so `config` retains Google's documented default. The global page
+fields also apply to enhanced measurement events for scroll, outbound
+clicks and file downloads.
+The CSP's `connect-src` directive blocks the tag's second copy to
+`www.google.com`.
 
 ## Cookies on hosts other than production
 
@@ -560,8 +576,10 @@ sets `persist-credentials: false`.
 
 ## Tests
 
-The failure each check guards against is covered by tests in `npm test`
-and `npm run test:e2e`.
+The build and browser checks run in `npm test` and `npm run test:e2e`.
+The browser tests check the ordered command queue and cookies written by
+the mock tag. Google's hit contents, batching and view counts are checked
+with the [manual Google tag check](deployment.md#manual-google-tag-check).
 
 **Unit tests** (`tests/build/hosting-unit.test.mjs`, in `npm test`):
 - **Golden test:** `src/hosting/headers.mjs` and `src/hosting/policy.mjs`

@@ -47,8 +47,13 @@ function command(win: AnalyticsWindow): (...command: unknown[]) => void {
 function loadTag(doc: Document, win: AnalyticsWindow, id: string, cookies: ReturnType<typeof cookiePlan>['settings']): HTMLScriptElement {
   const gtag = command(win);
   win[`ga-disable-${id}`] = false;
-  // The tag can write cookies during initialization, before it applies the stream config.
-  gtag('set', cookies);
+  const referrer = doc.referrer ? new URL(doc.referrer) : null;
+  // The tag can send events and write cookies during initialization, before the stream config.
+  gtag('set', {
+    page_location: location.origin + location.pathname,
+    page_referrer: referrer && (referrer.protocol === 'http:' || referrer.protocol === 'https:') ? referrer.origin + '/' : '',
+    ...cookies,
+  });
   gtag('consent', 'default', {
     analytics_storage: 'denied',
     ad_storage: 'denied',
@@ -57,19 +62,11 @@ function loadTag(doc: Document, win: AnalyticsWindow, id: string, cookies: Retur
   });
   gtag('consent', 'update', { analytics_storage: 'granted' });
   gtag('js', new Date());
-  const page = {
-    page_location: location.origin + location.pathname,
-    page_referrer: doc.referrer ? new URL(doc.referrer).origin + '/' : '',
-  };
   gtag('config', id, {
-    ...page,
-    send_page_view: false,
     allow_google_signals: false,
     allow_ad_personalization_signals: false,
     ...cookies,
   });
-  // The stream measures scroll, outbound links and downloads. Send one sanitized view for this page load.
-  gtag('event', 'page_view', { ...page, page_title: doc.title });
 
   const tag = doc.createElement('script');
   tag.async = true;

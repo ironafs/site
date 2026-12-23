@@ -19,7 +19,7 @@ export function expectedCookies(hostname) {
   const prefix = production ? 'ironafs' : 'ironafs_nonprod';
   const names = [prefix + '_ga', prefix + '_ga_' + expectedMeasurementId.slice(2)];
   const domain = production ? '.ironafs.org' : hostname;
-  return { production, prefix, names, domain };
+  return { production, prefix, names, domain, maxAge: cookieMaxAge };
 }
 
 export async function watchRequests(page, baseURL, tagScript = '/* GA test tag */', { serverPolicy = false } = {}) {
@@ -268,7 +268,7 @@ export async function holdAnalytics(page, baseURL, delivery, {
       inserted: window.__analytics.inserted,
       scripts: Array.from(document.querySelectorAll('script[src*="googletagmanager"]'),
         tag => [tag.src, tag.async, tag.referrerPolicy]),
-      referrer: document.referrer, title: document.title,
+      referrer: document.referrer,
     }), expectedMeasurementId);
     expect(result.disabled).toBe(false);
     expect(result.inserted).toEqual([tagUrl]);
@@ -277,16 +277,15 @@ export async function holdAnalytics(page, baseURL, delivery, {
       cookie_expires: cookieMaxAge, cookie_update: false, cookie_path: '/', cookie_prefix: prefix,
       ...(!production && { cookie_domain: 'none' }),
     };
-    const fields = { page_location: origin + '/privacy/', page_referrer: result.referrer ? origin + '/' : '' };
+    const fields = { page_location: origin + '/privacy/', page_referrer: /^https?:/.test(result.referrer) ? origin + '/' : '' };
     expect(result.commands).toEqual([
-      ['set', cookieSettings],
+      ['set', { ...fields, ...cookieSettings }],
       ['consent', 'default', { analytics_storage: 'denied', ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied' }],
       ['consent', 'update', { analytics_storage: 'granted' }],
       ['js', expect.any(Date)],
       ['config', expectedMeasurementId, {
-        ...fields, send_page_view: false, allow_google_signals: false, allow_ad_personalization_signals: false, ...cookieSettings,
+        allow_google_signals: false, allow_ad_personalization_signals: false, ...cookieSettings,
       }],
-      ['event', 'page_view', { ...fields, page_title: result.title }],
     ]);
     expect(Number.isFinite(result.commands[3][1].getTime())).toBe(true);
     expect(JSON.stringify(result.commands)).not.toMatch(/private-(value|fragment|source)/);
