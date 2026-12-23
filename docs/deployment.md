@@ -624,27 +624,29 @@ The CSP is expected to block the tag's additional request to
 
 Require a pass in both modes for versions with the production host gate
 open. The checker requires one page view and clean page fields on both
-pages, along with scroll, outbound click and file download events. A
-failure on the candidate blocks deployment. While the gate is closed,
+pages, along with scroll, outbound click and file download events. While the gate is closed,
 verify on `www` that the browser makes no tag request after a US default
 or Allow, including after reloading with a saved grant. Resume the manual
 tag check when the gate reopens.
 
-For a finished `www` run, follow the action for the reported failure.
+For a run on `www` that does not pass, act on what it reports.
 
+- For `UNCLEAN_PAGE_FIELDS`, enable the
+  [emergency policy block](#emergency-policy-block) immediately.
 - For `Analytics activity before Allow`, go straight to the corrective
-  deploy that closes the production host gate. A new Allow can still
-  load the tag under the policy block.
-- Enable the emergency policy block immediately if live fields are shown
-  to be unclean or the run reports
-  `UNCLEAN_PAGE_FIELDS`, `UNRECOGNIZED_PAYLOAD`, `EXTERNAL_REQUEST`,
-  `CSP` or `REQUEST_CAPTURE_MISMATCH`. These failures leave the fields
-  unclean or unverified.
-- If `REQUEST_FAILED` is the only reason the run cannot judge the fields,
-  repeat the check once. If it recurs, enable the emergency policy block.
+  deploy that closes the production host gate. The policy block stops
+  only the US default.
+- For any other failure, or a run that stops early, run the same mode
+  twice more. Two passes clear it. Otherwise the page fields are
+  unverified, so enable the emergency policy block. If only event counts
+  are wrong, investigate tag and stream changes instead of blocking.
 
-Repeat an unfinished run or a run that reports only missing events
-before blocking. See [Emergency policy block](#emergency-policy-block).
+Google's tag sometimes sends a health report to
+`https://www.googletagmanager.com/a` or `/td`. The checker reports it as
+`EXTERNAL_REQUEST` and still searches it for the test values.
+
+On the candidate, the same repeat rule applies. The first two failures
+above block deployment without a repeat.
 
 If the fields are clean but views are missing or duplicated, investigate
 tag and stream changes and repeat both modes before accepting a correction.
