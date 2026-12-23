@@ -809,7 +809,7 @@ async function otherTab(page, value) {
 }
 
 const privatePath = '/privacy/?example=private-value#private-fragment';
-function analyticsTest(title, { initial = 'saved', blocked, respond, redirect, timeout, emptyReferrer = false }, run) {
+function analyticsTest(title, { initial = 'saved', blocked, respond, redirect, timeout, emptyReferrer = false, opaqueReferrer }, run) {
   for (const delivery of ['idle', 'timer']) {
     test(title + ' (' + delivery + ')', async ({ page, baseURL, browserName }) => {
       // The server supplies a real redirect. WebKit cannot fulfill a route with a 307.
@@ -833,10 +833,13 @@ function analyticsTest(title, { initial = 'saved', blocked, respond, redirect, t
           };
         });
         const policy = !['saved', 'denied', 'gpc'].includes(initial);
+        if (opaqueReferrer) {
+          await page.addInitScript(value => Object.defineProperty(document, 'referrer', { value }), opaqueReferrer);
+        }
         const referer = emptyReferrer ? undefined : baseURL + '/private-source/?example=private-value';
         const path = redirect ? '/privacy/?policy=redirect' : privatePath;
         await gate.hold(options => page.goto(path, { ...options, referer }), policy);
-        expect(await page.evaluate(() => document.referrer)).toBe(referer ?? '');
+        expect(await page.evaluate(() => document.referrer)).toBe(opaqueReferrer ?? referer ?? '');
         const status = { saved: 'granted', US: 'defaultOn', 'opt-in': 'undecided' }[initial] ?? initial;
         await statusIs(page, status);
         if (initial === 'pending') {
@@ -898,6 +901,11 @@ analyticsTest('saved grant with an empty referrer', { emptyReferrer: true }, asy
   await expect(banner(page)).toBeHidden();
   await gate.load('waiting');
   await gate.one({ timeout: true });
+});
+
+analyticsTest('saved grant with an opaque referrer', { opaqueReferrer: 'android-app://example.org/private-source/' }, async (page, gate) => {
+  await gate.load('waiting');
+  await gate.one();
 });
 
 for (const phase of ['load', 'delivery']) {

@@ -6,6 +6,7 @@ import { chromium } from '@playwright/test';
 import { consent } from '../src/content/privacy.ts';
 import { choiceKey, measurementId, productionHost } from '../src/data/analytics.ts';
 import { policyBodies, policyMediaType, policyPath } from '../src/hosting/policy.mjs';
+import { expectedCookies } from '../tests/e2e/analytics.mjs';
 import { collectors, tagUrl } from '../tests/fixtures/analytics.mjs';
 
 const outbound = 'https://example.org/out?x=1';
@@ -13,8 +14,17 @@ const download = '/files/analytics-probe.pdf?x=1';
 const exitPath = '/__analytics-probe-exit';
 
 function hasMarker(value, markers) {
+  const plain = markers.map(marker => marker.toLowerCase());
+  const encoded = markers.flatMap(marker => [0, 1, 2].flatMap(offset => {
+    const bytes = Buffer.concat([Buffer.alloc(offset), Buffer.from(marker)]);
+    // Only compare sextets made entirely of marker bits.
+    const start = Math.ceil(offset * 8 / 6);
+    const end = Math.floor(bytes.length * 8 / 6);
+    return ['base64', 'base64url'].map(encoding => bytes.toString(encoding).slice(start, end));
+  })).filter(Boolean);
   for (;;) {
-    if (markers.some(marker => value.includes(marker))) return true;
+    const lower = value.toLowerCase();
+    if (plain.some(marker => lower.includes(marker)) || encoded.some(marker => value.includes(marker))) return true;
     const decoded = value.replace(/%[a-f0-9]{2}/gi, byte => String.fromCharCode(parseInt(byte.slice(1), 16)));
     if (decoded === value) return false;
     value = decoded;
@@ -28,12 +38,16 @@ function pageFieldsMatch(fields, page) {
 
 export function checkRefusal({ blockedURI, directive, disposition, text = '' }, pages, markers) {
   if (blockedURI === undefined && !/content security policy/i.test(text)) return null;
-  const address = blockedURI
-    ?? /^Connecting to '([^']+)' violates the following Content Security Policy directive\b/i.exec(text)?.[1]
-    ?? /^Fetch API cannot load (\S+?)\.(?:\s|$)/i.exec(text)?.[1];
+  const connection = /^Connecting to '([^']+)' violates the following Content Security Policy directive: "([a-z][a-z\d-]*)\b/i.exec(text);
+  const fetchFailure = /^Fetch API cannot load (\S+?)\.(?:\s|$)/i.exec(text);
+  const address = blockedURI ?? connection?.[1] ?? fetchFailure?.[1];
   const url = URL.parse(address ?? '');
+  const enforcedConnect = blockedURI !== undefined
+    ? directive === 'connect-src' && disposition === 'enforce'
+    : connection?.[2] === 'connect-src' || (fetchFailure !== null
+      && text.slice(fetchFailure[0].length).startsWith("Refused to connect because it violates the document's Content Security Policy."));
   const expected = url?.origin === 'https://www.google.com' && url.pathname === '/g/collect'
-    && disposition !== 'report' && !/\breport-only\b/i.test(text);
+    && enforcedConnect && !/\breport[- ]only\b/i.test(text);
   const failures = [];
   if (!expected) {
     const name = directive ?? /\bdirective:\s*["']([a-z][a-z\d-]*)\b/i.exec(text)?.[1];
@@ -43,8 +57,12 @@ export function checkRefusal({ blockedURI, directive, disposition, text = '' }, 
   if (hasMarker([address, directive, text].join('\n'), markers)) {
     failures.push('UNCLEAN_PAGE_FIELDS CSP refusal contains a marker');
   }
-  if (expected && !pages.some(page => pageFieldsMatch(url.searchParams, page))) {
-    failures.push('UNCLEAN_PAGE_FIELDS CSP refusal has a page field mismatch');
+  if (expected && url.href.split('#', 1)[0].includes('?')) {
+    const fields = url.searchParams;
+    if (!fields.has('dl') || !pages.some(page =>
+      (!page.referrer || fields.has('dr')) && pageFieldsMatch(fields, page))) {
+      failures.push('UNCLEAN_PAGE_FIELDS CSP refusal has a page field mismatch');
+    }
   }
   return { expected, failures };
 }
@@ -53,8 +71,9 @@ function withoutQuery(message) {
   return message.replace(/((?:https?|wss?):\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi, '$1');
 }
 
-export function readHit({ url, method, body = '' }) {
+export function readHit({ url, method, body = '', hasPostData, headers = {} }) {
   let malformed = !['GET', 'POST'].includes(method) || (method !== 'POST' && body !== '');
+  if (method === 'POST' && body === null && (hasPostData || Number(headers['content-length']) > 0)) malformed = true;
   const params = text => {
     if (text && text.split('&').some(pair => pair.indexOf('=') <= 0)) malformed = true;
     try { decodeURIComponent(text); }
@@ -62,6 +81,8 @@ export function readHit({ url, method, body = '' }) {
     return new URLSearchParams(text);
   };
   const query = params(new URL(url).search.slice(1));
+  const ids = query.getAll('tid');
+  if (ids.length !== 1 || ids[0] !== measurementId) malformed = true;
   const rows = body ? body.replace(/\r?\n$/, '').split(/\r?\n/).map(params) : [];
   const events = [];
   for (const fields of [query, ...rows]) {
@@ -133,7 +154,7 @@ export function checkHits(hits, pages, markers) {
 }
 
 async function downloadTag() {
-  const browser = await chromium.launch({ args: ['--no-proxy-server'] });
+  const browser = await chromium.launch({ chromiumSandbox: true, args: ['--no-proxy-server'] });
   try {
     const context = await browser.newContext({ serviceWorkers: 'block' });
     const page = await context.newPage();
@@ -220,7 +241,11 @@ async function exercisePage(page, address, links, answers) {
 async function probe(target, mode, revision, bytes) {
   const { origin, hostname } = target;
   const parameters = [
-    { utm_source: 'probe-source-a', utm_campaign: 'probe-campaign-b', gclid: 'probe-gclid-c', extra: 'probe-extra-d' },
+    {
+      utm_source: 'probe-source-a', utm_campaign: 'probe-campaign-b', gclid: 'probe-gclid-c', extra: 'probe-extra-d',
+      gbraid: 'probe-gbraid-h', wbraid: 'probe-wbraid-i', dclid: 'probe-dclid-j',
+      gclsrc: 'probe-gclsrc-k', gad_source: 'probe-gad-source-l', srsltid: 'probe-srsltid-m',
+    },
     { _gl: 'probe-gl-e', fbclid: 'probe-fbclid-f' },
   ];
   const fragment = 'probe-fragment-g';
@@ -232,14 +257,15 @@ async function probe(target, mode, revision, bytes) {
   }));
   const links = [outbound, origin + download];
   const exitUrl = origin + exitPath;
-  const prefix = hostname === productionHost ? 'ironafs' : 'ironafs_nonprod';
-  const cookieNames = [prefix + '_ga', prefix + '_ga_' + measurementId.slice(2)];
+  const { names: cookieNames, maxAge } = expectedCookies(hostname);
   const browser = await chromium.launch({
+    chromiumSandbox: true,
     args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE ' + hostname],
   });
   const failures = new Set();
   const hits = [];
   const readingHeaders = [];
+  const postDataFlags = new Map();
   const requests = new Set();
   const routed = new Set();
   const loaded = new Set();
@@ -249,10 +275,14 @@ async function probe(target, mode, revision, bytes) {
   const answers = new Map();
   let policyRequests = 0;
   let expectedRefusals = 0;
+  let allowed = mode === 'us-default';
   const recordRefusal = refusal => {
     const result = checkRefusal(refusal, pages, markers);
     if (!result) return;
-    if (result.expected) expectedRefusals++;
+    if (result.expected) {
+      expectedRefusals++;
+      if (!allowed) failures.add('Analytics activity before Allow');
+    }
     for (const failure of result.failures) failures.add(failure);
   };
   try {
@@ -264,7 +294,6 @@ async function probe(target, mode, revision, bytes) {
       return socket.close();
     });
     await context.exposeBinding('analyticsProbeCsp', (_source, refusal) => { recordRefusal(refusal); });
-    let allowed = mode === 'us-default';
     await context.exposeBinding('analyticsProbeAllow', () => { allowed = true; });
     await context.addInitScript(url => {
       window.analyticsProbeLoads = 0;
@@ -287,10 +316,14 @@ async function probe(target, mode, revision, bytes) {
     await cdp.send('Network.enable');
     // Chromium's Playwright router handles CORS preflights before route callbacks.
     cdp.on('Network.requestWillBeSent', ({ initiator, request }) => {
-      if (initiator.type !== 'preflight') return;
       const url = new URL(request.url);
-      if (url.origin === origin || links.includes(url.href)) return;
       const collect = isCollection(url);
+      if (collect && request.method === 'POST') {
+        const flags = postDataFlags.get(url.href) ?? [];
+        flags.push(request.hasPostData);
+        postDataFlags.set(url.href, flags);
+      }
+      if (initiator.type !== 'preflight' || url.origin === origin || links.includes(url.href)) return;
       if (!allowed && collect) failures.add('Analytics activity before Allow');
       if (!collect) failures.add('EXTERNAL_REQUEST unexpected preflight');
       hits.push({ ...request, body: request.postData, collect });
@@ -302,7 +335,7 @@ async function probe(target, mode, revision, bytes) {
       const collect = isCollection(url);
       if (!allowed && (url.href === tagUrl || collect)) failures.add('Analytics activity before Allow');
       if (url.origin === origin || links.includes(url.href)) return;
-      const hit = { url: url.href, method: request.method(), body: request.postData() ?? '', collect };
+      const hit = { url: url.href, method: request.method(), body: request.postData(), collect };
       hits.push(hit);
       readingHeaders.push(request.allHeaders().then(headers => { hit.headers = headers; }, () => {
         failures.add('REQUEST_FAILED could not read external request headers');
@@ -366,7 +399,8 @@ async function probe(target, mode, revision, bytes) {
         if (index === 0) {
           await status('undecided');
           await delay(1500);
-          assert(await choice() === null && hits.length === 0 && tags.length === 0, 'Analytics activity before Allow');
+          assert(await choice() === null && hits.length === 0 && tags.length === 0 && expectedRefusals === 0,
+            'Analytics activity before Allow');
           await page.locator('[data-notice-allow]').click();
           grant = await choice();
           const saved = JSON.parse(grant);
@@ -382,7 +416,7 @@ async function probe(target, mode, revision, bytes) {
       const now = Date.now() / 1000;
       for (const { name, value, expires } of cookies) {
         if (hasMarker(value, markers)) failures.add('UNCLEAN_PAGE_FIELDS cookie ' + name + ' contains a marker');
-        assert(expires > now && expires <= now + 30 * 86400, 'Unexpected cookie lifetime for ' + name);
+        assert(expires > now && expires <= now + maxAge, 'Unexpected cookie lifetime for ' + name);
       }
     }
     const exit = await page.goto(exitUrl);
@@ -415,6 +449,10 @@ async function probe(target, mode, revision, bytes) {
     if (attempts.length !== 1 || !loaded.has(attempts[0].request)) failures.add('Expected one successful tag load on ' + address);
   }
   if (tags.length !== pages.length) failures.add('Unexpected total tag request count');
+  // Playwright supplies the body, while CDP reports whether a body was sent.
+  for (const hit of hits) {
+    if (hit.collect && hit.method === 'POST') hit.hasPostData = postDataFlags.get(hit.url)?.shift();
+  }
   const result = checkHits(hits, pages, markers);
   for (const failure of result.failures) failures.add(failure);
   for (const [address, counts] of result.counts) console.log(address, JSON.stringify(counts));

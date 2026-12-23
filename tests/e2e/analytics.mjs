@@ -19,7 +19,7 @@ export function expectedCookies(hostname) {
   const prefix = production ? 'ironafs' : 'ironafs_nonprod';
   const names = [prefix + '_ga', prefix + '_ga_' + expectedMeasurementId.slice(2)];
   const domain = production ? '.ironafs.org' : hostname;
-  return { production, prefix, names, domain };
+  return { production, prefix, names, domain, maxAge: cookieMaxAge };
 }
 
 export async function watchRequests(page, baseURL, tagScript = '/* GA test tag */', { serverPolicy = false } = {}) {
@@ -277,7 +277,7 @@ export async function holdAnalytics(page, baseURL, delivery, {
       cookie_expires: cookieMaxAge, cookie_update: false, cookie_path: '/', cookie_prefix: prefix,
       ...(!production && { cookie_domain: 'none' }),
     };
-    const fields = { page_location: origin + '/privacy/', page_referrer: result.referrer ? origin + '/' : '' };
+    const fields = { page_location: origin + '/privacy/', page_referrer: /^https?:/.test(result.referrer) ? origin + '/' : '' };
     expect(result.commands).toEqual([
       ['set', { ...fields, ...cookieSettings }],
       ['consent', 'default', { analytics_storage: 'denied', ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied' }],

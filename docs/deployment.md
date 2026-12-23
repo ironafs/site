@@ -607,9 +607,8 @@ Google Analytics stream settings and monthly.
 
 For the candidate, run `npm run build` and start
 `node tests/e2e/serve.mjs`. Use `http://127.0.0.1:4321` for `URL`.
-Verify the loopback interactions on the first candidate run. For
-production, use `https://www.ironafs.org`. Supply the tested revision
-as `SHA`.
+For production, use `https://www.ironafs.org`. Supply the tested
+revision as `SHA`.
 
 ```sh
 node tools/check-analytics-tag.mjs --url URL --mode us-default --revision SHA
@@ -623,11 +622,20 @@ answers separately.
 The CSP is expected to block the tag's additional request to
 `https://www.google.com/g/collect`.
 
-Require a pass in both modes. The checker requires one page view and
-clean page fields on both pages, along with scroll, outbound click and
-file download events. A failure on the candidate blocks deployment.
-If live fields are uncleaned or inconclusive, apply the
-[emergency policy block](#emergency-policy-block).
+Require a pass in both modes for versions with the production host gate
+open. The checker requires one page view and clean page fields on both
+pages, along with scroll, outbound click and file download events. A
+failure on the candidate blocks deployment. While the gate is closed,
+verify on `www` that the browser makes no tag request after a US default
+or Allow, including after reloading with a saved grant. Resume the manual
+tag check when the gate reopens.
+
+Enable the emergency policy block immediately if live fields are shown
+to be unclean or a finished run cannot judge them and reports
+`UNCLEAN_PAGE_FIELDS`, `UNRECOGNIZED_PAYLOAD` or `EXTERNAL_REQUEST`.
+Repeat an unfinished run or a run that reports only missing events
+before blocking. See [Emergency policy block](#emergency-policy-block).
+
 If the fields are clean but views are missing or duplicated, investigate
 tag and stream changes and repeat both modes before accepting a correction.
 
@@ -648,8 +656,10 @@ may continue until the provider restores service.
 
 Versions that precede the cleaned page fields and single page view in
 issue #59 are ineligible for analytics rollback. They can leak page
-fields and send two views. Before promoting any analytics rollback
-candidate, require both modes to pass with the current Google tag.
+fields and send two views. Before promoting an analytics rollback
+candidate with the production host gate open, require both modes to pass
+with the current Google tag. A version with the gate closed loads no tag
+on `www` and is exempt from the two-mode pass.
 See [Regional and cache checks](#manual-google-tag-check).
 
 With owner approval, select **Promote version** on the known-good
@@ -670,16 +680,22 @@ and precedence over applicable exceptions. Match exactly
 `www.ironafs.org` and path `/privacy/analytics-policy`. For an unsafe
 regional default, try verified promotion first if it can correct the
 answer promptly. Otherwise enable the block and confirm policy requests
-return 403 while pages and assets remain healthy. Existing explicit
-grants still apply.
+return 403 while pages and assets remain healthy.
 
-If live analytics page fields are uncleaned or the check is inconclusive,
-enable the block immediately and confirm the policy route returns 403.
-This stops the US default. Keep the block in place through a corrective
-deploy that closes the production host gate in `canLoadTag()`. Closing
-that gate also prevents tag loads after a saved or new grant. The notice
-and settings still reflect the visitor's choice. Decline still saves
-denial and clears analytics cookies.
+Enable the emergency policy block immediately if live fields are shown
+to be unclean or a finished run cannot judge them and reports
+`UNCLEAN_PAGE_FIELDS`, `UNRECOGNIZED_PAYLOAD` or `EXTERNAL_REQUEST`.
+Repeat an unfinished run or a run that reports only missing events
+before blocking.
+
+Confirm the policy route returns 403. The block stops new US defaults.
+Pages already open, saved grants and a new Allow can still send
+analytics until the corrective deploy closes the production host gate
+in `canLoadTag()` in `src/scripts/analytics-consent.ts`. Update
+`tests/build/hosting-unit.test.mjs` and the `www` cases in
+`tests/e2e/cookie-hosts.spec.mjs` for the closed gate. The notice and
+settings still reflect the visitor's choice. Decline still saves denial
+and clears analytics cookies.
 
 Keep the block enabled through the corrective deploy. Wait for green
 push CI on the final corrected head. Re-enable the production workflow before

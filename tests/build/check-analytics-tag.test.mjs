@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkHits, checkRefusal, readHit } from '../../tools/check-analytics-tag.mjs';
+import { measurementId } from '../../src/data/analytics.ts';
 import { collectors } from '../fixtures/analytics.mjs';
 
 const origin = 'https://www.ironafs.org';
@@ -12,8 +13,10 @@ const download = origin + '/files/analytics-probe.pdf?x=1';
 const marker = 'probe-secret-value';
 
 function collect(params, rows = []) {
+  const query = new URLSearchParams(params);
+  query.append('tid', measurementId);
   return {
-    url: collectors[0] + '/g/collect?' + new URLSearchParams(params),
+    url: collectors[0] + '/g/collect?' + query,
     method: rows.length ? 'POST' : 'GET',
     body: rows.map(row => new URLSearchParams(row).toString()).join('\n'),
     collect: true,
@@ -62,7 +65,7 @@ test('a batched row inherits absent fields and every explicit override is checke
   const batch = collect(fields(trademarks), [
     { en: 'scroll' },
     [['en', 'click'], ['ep.link_url', outbound], ['dl', trademarks.address], ['dl', privacy.address]],
-    [['en', 'file_download'], ['ep.link_url', download], ['dr', trademarks.referrer], ['dr', '']],
+    { en: 'file_download', 'ep.link_url': download },
   ]);
   const result = check([...clean.slice(0, -1), batch]);
   assert.deepEqual(result.failures, [
@@ -73,8 +76,100 @@ test('a batched row inherits absent fields and every explicit override is checke
   assert.equal(result.unattributed, 1);
   assert.equal(result.counts.get(trademarks.address).scroll, 1);
   assert.equal(result.counts.get(trademarks.address).file_download, 1);
+  const badReferrer = collect(fields(trademarks), [
+    [['en', 'scroll'], ['dr', trademarks.referrer], ['dr', '']],
+  ]);
+  assert.deepEqual(check([...clean, badReferrer]).failures, ['UNCLEAN_PAGE_FIELDS request 5 has a page field mismatch']);
   assert.deepEqual(check([...clean, collect({ dl: trademarks.address, en: 'scroll' })]).failures,
     ['UNCLEAN_PAGE_FIELDS request 5 is missing a page referrer']);
+});
+
+test('a marker confined to a batch row body fails', () => {
+  const batch = collect(fields(privacy), [{ en: 'scroll', 'ep.value': marker }]);
+  assert.deepEqual(check([...clean, batch]).failures, ['UNCLEAN_PAGE_FIELDS request 5 contains a marker']);
+});
+
+test('a batch row without en fails even if every required event arrived', () => {
+  const batch = collect(fields(privacy), [{ en: 'scroll' }, { 'ep.value': 'ordinary' }]);
+  assert.deepEqual(check([...clean, batch]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
+});
+
+test('a batch row with two en values fails', () => {
+  const batch = collect(fields(privacy), [[['en', 'scroll'], ['en', 'scroll']]]);
+  assert.deepEqual(check([...clean, batch]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
+});
+
+test('a collection hit with a method other than GET or POST fails', () => {
+  const hit = { ...collect({ ...fields(privacy), en: 'scroll' }), method: 'PUT' };
+  assert.deepEqual(check([...clean, hit]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
+});
+
+test('a malformed percent escape in an otherwise valid row fails', () => {
+  const batch = collect(fields(privacy), [{ en: 'scroll' }]);
+  batch.body += '&ep.value=%ZZ';
+  assert.deepEqual(check([...clean, batch]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
+});
+
+test('a valid row override cannot rescue conflicting shared page addresses', () => {
+  const batch = collect([['dl', privacy.address], ['dl', trademarks.address]], [
+    { en: 'scroll', dl: privacy.address },
+  ]);
+  const result = check([...clean, batch]);
+  assert.equal(result.unattributed, 1);
+  assert.deepEqual(result.failures, [
+    'UNCLEAN_PAGE_FIELDS request 5 has a page field mismatch',
+    'UNCLEAN_PAGE_FIELDS request 5 has an unattributed event',
+  ]);
+});
+
+test('a download for the wrong URL cannot satisfy file_download', () => {
+  const batch = collect(fields(privacy), [
+    { en: 'scroll' },
+    { en: 'click', 'ep.link_url': outbound },
+    { en: 'file_download', 'ep.link_url': download.replace('x=1', 'x=2') },
+  ]);
+  assert.deepEqual(check([clean[0], batch, ...clean.slice(2)]).failures,
+    ['MISSING_EVENT /privacy/ has no matching file_download']);
+});
+
+test('the query must carry exactly one tid for the configured stream', () => {
+  for (const ids of [[], ['G-OTHER'], [measurementId, measurementId]]) {
+    const hit = collect(fields(privacy), [{ en: 'scroll', tid: measurementId }]);
+    const url = new URL(hit.url);
+    url.searchParams.delete('tid');
+    for (const id of ids) url.searchParams.append('tid', id);
+    hit.url = url.href;
+    assert.deepEqual(check([...clean, hit]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
+  }
+});
+
+test('a null collection POST body fails when CDP or Content-Length reports a body', () => {
+  const hit = { ...collect({ ...fields(privacy), en: 'scroll' }), method: 'POST', body: null };
+  assert.deepEqual(check([...clean, { ...hit, headers: { 'content-length': '0' } }]).failures, []);
+  for (const metadata of [{ hasPostData: true }, { headers: { 'content-length': '32' } }]) {
+    assert.deepEqual(check([...clean, { ...hit, ...metadata }]).failures, ['UNRECOGNIZED_PAYLOAD request 5']);
+  }
+});
+
+test('plain markers match without case', () => {
+  const hit = collect({ ...fields(privacy), en: 'scroll', 'ep.value': marker.toUpperCase() });
+  assert.deepEqual(check([...clean, hit]).failures, ['UNCLEAN_PAGE_FIELDS request 5 contains a marker']);
+});
+
+test('base64 markers match at each byte offset in both alphabets and preserve case', () => {
+  const encodedMarker = 'probe-~~~secret-???-value';
+  const checkEncoded = value => {
+    const hit = collect({ ...fields(privacy), en: 'scroll', 'ep.value': value });
+    return checkHits([...clean, hit], pages, [encodedMarker]).failures;
+  };
+  for (const offset of [0, 1, 2]) {
+    const bytes = Buffer.from('!'.repeat(offset) + encodedMarker + 'finished');
+    for (const encoding of ['base64', 'base64url']) {
+      const value = bytes.toString(encoding);
+      assert.deepEqual(checkEncoded(value), ['UNCLEAN_PAGE_FIELDS request 5 contains a marker'], encoding + ' offset ' + offset);
+      assert.deepEqual(checkEncoded(value.toLowerCase()), [], encoding + ' case changed at offset ' + offset);
+    }
+  }
 });
 
 test('a missing, malformed or unmatched dl leaves the event unattributed', () => {
@@ -108,7 +203,8 @@ test('an absent interaction or a link event for another URL fails', () => {
 
 const blockedCollector = 'https://www.google.com/g/collect';
 const checkBlocked = refusal => checkRefusal(refusal, pages, [marker]);
-const connectionRefusal = url => `Connecting to '${url}' violates the following Content Security Policy directive: "connect-src 'self'".`;
+const connectionRefusal = (url, directive = 'connect-src') =>
+  `Connecting to '${url}' violates the following Content Security Policy directive: "${directive} 'self'". The action has been blocked.`;
 
 test('the blocked Google copy is expected in a CSP event and both Chromium console forms', () => {
   const blockedURI = blockedCollector + '?' + new URLSearchParams({ ...fields(trademarks), en: 'page_view' });
@@ -116,7 +212,7 @@ test('the blocked Google copy is expected in a CSP event and both Chromium conso
     { blockedURI, directive: 'connect-src', disposition: 'enforce' },
     { text: connectionRefusal(blockedURI) },
     { text: `Fetch API cannot load ${blockedURI}. Refused to connect because it violates the document's Content Security Policy.` },
-    { blockedURI: blockedCollector, directive: 'connect-src' },
+    { blockedURI: blockedCollector, directive: 'connect-src', disposition: 'enforce' },
   ]) {
     assert.deepEqual(checkBlocked(refusal), { expected: true, failures: [] });
   }
@@ -132,9 +228,35 @@ test('a blocked copy still fails for a marker in the address or elsewhere in the
     expected: true, failures: ['UNCLEAN_PAGE_FIELDS CSP refusal contains a marker'],
   });
   const repeated = new URLSearchParams([...Object.entries(fields(trademarks)), ['dr', '']]);
-  assert.deepEqual(checkBlocked({ blockedURI: blockedCollector + '?' + repeated }), {
+  assert.deepEqual(checkBlocked({ blockedURI: blockedCollector + '?' + repeated, directive: 'connect-src', disposition: 'enforce' }), {
     expected: true, failures: ['UNCLEAN_PAGE_FIELDS CSP refusal has a page field mismatch'],
   });
+});
+
+test('the expected address still fails for other directives or without enforcement evidence', () => {
+  for (const directive of ['script-src', 'default-src']) {
+    for (const refusal of [
+      { blockedURI: blockedCollector, directive, disposition: 'enforce' },
+      { text: connectionRefusal(blockedCollector, directive) },
+    ]) {
+      assert.deepEqual(checkBlocked(refusal), { expected: false, failures: ['CSP ' + blockedCollector] });
+    }
+  }
+  for (const refusal of [
+    { blockedURI: blockedCollector, directive: 'connect-src' },
+    { text: `Fetch API cannot load ${blockedCollector}. The Content Security Policy reported a violation.` },
+    { text: connectionRefusal(blockedCollector) + ' The policy is report-only.' },
+  ]) {
+    assert.deepEqual(checkBlocked(refusal), { expected: false, failures: ['CSP ' + blockedCollector] });
+  }
+});
+
+test('a refusal query requires dl and the second page also requires dr', () => {
+  for (const query of ['?', '?en=page_view', '?dr=' + encodeURIComponent(origin + '/'), '?dl=' + encodeURIComponent(trademarks.address)]) {
+    assert.deepEqual(checkBlocked({ text: connectionRefusal(blockedCollector + query) }), {
+      expected: true, failures: ['UNCLEAN_PAGE_FIELDS CSP refusal has a page field mismatch'],
+    });
+  }
 });
 
 test('a refused origin or path outside the expected collector fails without echoing its query', () => {

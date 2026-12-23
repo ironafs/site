@@ -170,6 +170,8 @@ orders foreign rules first, then the production block, then staging.
     requests and check the browser's fetch options.
 14. **`tests/e2e/privacy.spec.mjs`.** Imports `policyPath` to route policy
     requests and wait for the server's policy response.
+15. **`tools/check-analytics-tag.mjs`.** Uses `policyPath`, `policyMediaType`
+    and `policyBodies` to serve the policy for each manual check mode.
 
 `check-live` does **not** use the hosting modules. Its expectations come
 from `tests/fixtures/hosting-contract.json`. A golden test asserts that the
@@ -301,6 +303,8 @@ Google sends the single page view. The site leaves `send_page_view`
 unset so `config` retains Google's documented default. The global page
 fields also apply to enhanced measurement events for scroll, outbound
 clicks and file downloads.
+The CSP's `connect-src` directive blocks the tag's second copy to
+`www.google.com`.
 
 ## Cookies on hosts other than production
 

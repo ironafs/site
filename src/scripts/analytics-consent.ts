@@ -47,10 +47,11 @@ function command(win: AnalyticsWindow): (...command: unknown[]) => void {
 function loadTag(doc: Document, win: AnalyticsWindow, id: string, cookies: ReturnType<typeof cookiePlan>['settings']): HTMLScriptElement {
   const gtag = command(win);
   win[`ga-disable-${id}`] = false;
+  const referrer = doc.referrer ? new URL(doc.referrer) : null;
   // The tag can send events and write cookies during initialization, before the stream config.
   gtag('set', {
     page_location: location.origin + location.pathname,
-    page_referrer: doc.referrer ? new URL(doc.referrer).origin + '/' : '',
+    page_referrer: referrer && (referrer.protocol === 'http:' || referrer.protocol === 'https:') ? referrer.origin + '/' : '',
     ...cookies,
   });
   gtag('consent', 'default', {
