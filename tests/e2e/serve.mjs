@@ -45,6 +45,12 @@ createServer(async (request, response) => {
 
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+    // WebKit hides the Cookie request header. Report only whether it held the test cookie.
+    if (pathname === '/privacy/' || pathname === policyPath) {
+      const cookie = request.headers.cookie;
+      const seeded = cookie?.split('; ').includes('policy_test=present');
+      response.setHeader('X-Test-Cookie', cookie === undefined ? 'absent' : seeded ? 'seeded' : 'other');
+    }
     if (pathname === policyPath && request.headers.referer?.endsWith('/privacy/?policy=redirect')) {
       response.writeHead(307, { Location: '/privacy/policy-target' }).end();
       return;
