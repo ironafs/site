@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { consent } from '../../src/content/privacy.ts';
 import { policyPath } from '../../src/hosting/policy.mjs';
 import { mockTag } from '../fixtures/analytics.mjs';
-import { banner, choose, dialog, holdAnalytics, openNotice, policyStatus, savedChoice, settings, tagUrl, watchRequests } from './analytics.mjs';
+import { banner, choose, dialog, expectedCookies, holdAnalytics, openNotice, policyStatus, savedChoice, settings, tagUrl, watchRequests } from './analytics.mjs';
 
 for (const [host, mode] of [
   ['staging.ironafs.org', 'opt-in'], ['staging.ironafs.org', 'opt-out'],
@@ -10,14 +10,10 @@ for (const [host, mode] of [
   ['127.0.0.1', 'opt-in'],
 ]) {
   const title = host + ' follows the ' + mode + ' server response and the saved choice';
-  const visit = async (page, context, baseURL, gate) => {
+  const visit = async (page, context, url, gate) => {
     const staging = host === 'staging.ironafs.org';
-    const production = host === 'www.ironafs.org';
     const defaultOn = mode === 'opt-out';
-    const prefix = production ? 'ironafs' : 'ironafs_nonprod';
-    const activeDomain = production ? '.ironafs.org' : host;
-    const url = 'http://' + host + ':' + new URL(baseURL).port;
-    const active = [prefix + '_ga', prefix + '_ga_RZM2LM714L'];
+    const { production, prefix, names: active, domain: activeDomain } = expectedCookies(host);
     const exactDomain = '.' + host;
     const oldDomainCookies = [
       { name: '_ga', domain: exactDomain },
@@ -25,6 +21,7 @@ for (const [host, mode] of [
       { name: 'ironafs_ga_RZM2LM714L', domain: exactDomain },
       { name: 'ironafs_ga_RZM2LM714L', domain: '.ironafs.org' },
     ];
+    const seededOldDomain = oldDomainCookies.map(cookie => ({ ...cookie, value: 'old-domain' }));
     const seedDomain = cookies => context.addCookies(cookies.map(cookie => ({
       ...cookie, value: 'old-domain', path: '/',
     })));
@@ -34,10 +31,9 @@ for (const [host, mode] of [
     const checkActivity = async loads => {
       if (staging) {
         expect(external).toEqual([]);
-        expect((await current()).filter(cookie => cookie.name.startsWith('ironafs_nonprod_'))).toEqual([]);
+        expect((await current()).filter(cookie => cookie.name.startsWith(prefix + '_'))).toEqual([]);
         if (gate) {
-          const seeded = oldDomainCookies.map(cookie => ({ ...cookie, value: 'old-domain' }));
-          expect(shape((await current()).filter(cookie => cookie.value === 'old-domain'))).toEqual(shape(seeded));
+          expect(shape((await current()).filter(cookie => cookie.value === 'old-domain'))).toEqual(shape(seededOldDomain));
         }
       } else {
         await expect.poll(() => external).toEqual(Array(loads).fill(tagUrl));
@@ -50,7 +46,7 @@ for (const [host, mode] of [
       page.waitForResponse(url + policyPath),
       gate ? gate.hold(navigate, true) : navigate(),
     ]);
-    expect(await policy.serverAddr()).toEqual({ ipAddress: '127.0.0.1', port: Number(new URL(baseURL).port) });
+    expect(await policy.serverAddr()).toEqual({ ipAddress: '127.0.0.1', port: Number(new URL(url).port) });
     expect(policy.status()).toBe(200);
     expect(await policy.text()).toBe(JSON.stringify({ mode }));
     await expect(banner(page).locator('[data-analytics-notice-status]')).toHaveText(defaultOn ? consent.defaultOn : consent.notice);
@@ -122,18 +118,18 @@ for (const [host, mode] of [
     await expect(policyStatus(page)).toHaveText(consent.status.denied);
     if (gate) await gate.drain();
     expect(await savedChoice(page)).toEqual({ value: 'denied' });
-    expect(shape(await current())).toEqual(staging ? shape(oldDomainCookies.map(cookie => ({ ...cookie, value: 'old-domain' }))) : []);
+    expect(shape(await current())).toEqual(staging ? shape(seededOldDomain) : []);
     await checkActivity(2);
   };
 
   for (const delivery of ['native', 'idle', 'timer']) {
     const native = delivery === 'native';
-    test(native ? title : title + ' (' + delivery + ')', { tag: '@analytics-delay' }, async ({ page, context, baseURL }) => {
+    test(native ? title : title + ' (' + delivery + ')', async ({ page, context, baseURL }) => {
       const url = 'http://' + host + ':' + new URL(baseURL).port;
-      if (native) return visit(page, context, baseURL);
+      if (native) return visit(page, context, url);
       const gate = await holdAnalytics(page, url, delivery, { serverPolicy: true });
       try {
-        await visit(page, context, baseURL, gate);
+        await visit(page, context, url, gate);
       } finally {
         await gate.close();
       }

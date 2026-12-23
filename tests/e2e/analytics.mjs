@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test';
 import { consent } from '../../src/content/privacy.ts';
-import { choiceKey, measurementId } from '../../src/data/analytics.ts';
+import { choiceKey } from '../../src/data/analytics.ts';
 import { policyPath } from '../../src/hosting/policy.mjs';
 import { mockTag, tagUrl } from '../fixtures/analytics.mjs';
 
@@ -10,6 +10,17 @@ export const dialog = page => page.getByRole('dialog', { name: consent.heading }
 export const policyStatus = page => page.locator('main [data-analytics-status]');
 export const savedChoice = page => page.evaluate(key => JSON.parse(localStorage.getItem(key)), choiceKey);
 export const settings = page => page.locator('#site-footer').getByRole('button', { name: consent.settings });
+
+const expectedMeasurementId = 'G-RZM2LM714L';
+const cookieMaxAge = 2592000;
+
+export function expectedCookies(hostname) {
+  const production = hostname === 'www.ironafs.org';
+  const prefix = production ? 'ironafs' : 'ironafs_nonprod';
+  const names = [prefix + '_ga', prefix + '_ga_' + expectedMeasurementId.slice(2)];
+  const domain = production ? '.ironafs.org' : hostname;
+  return { production, prefix, names, domain };
+}
 
 export async function watchRequests(page, baseURL, tagScript = '/* GA test tag */', { serverPolicy = false } = {}) {
   const localOrigin = new URL(baseURL).origin;
@@ -150,9 +161,7 @@ export async function holdAnalytics(page, baseURL, delivery, {
     await page.unroute(pattern);
   };
 
-  const production = hostname === 'www.ironafs.org';
-  const prefix = production ? 'ironafs' : 'ironafs_nonprod';
-  const names = [prefix + '_ga', prefix + '_ga_RZM2LM714L'];
+  const { production, prefix, names, domain } = expectedCookies(hostname);
   const cookies = async () => (await page.context().cookies())
     .filter(cookie => names.includes(cookie.name) || cookie.value === 'mock')
     .map(({ name, value, domain, path, expires }) => ({ name, value, domain, path, expires }))
@@ -255,22 +264,22 @@ export async function holdAnalytics(page, baseURL, delivery, {
       scripts: Array.from(document.querySelectorAll('script[src*="googletagmanager"]'),
         tag => [tag.src, tag.async, tag.referrerPolicy]),
       referrer: document.referrer, title: document.title,
-    }), measurementId);
+    }), expectedMeasurementId);
     expect(result.disabled).toBe(false);
     expect(result.inserted).toEqual([tagUrl]);
     expect(result.scripts).toEqual([[tagUrl, true, 'no-referrer']]);
-    const settings = {
-      cookie_expires: 2592000, cookie_update: false, cookie_path: '/', cookie_prefix: prefix,
+    const cookieSettings = {
+      cookie_expires: cookieMaxAge, cookie_update: false, cookie_path: '/', cookie_prefix: prefix,
       ...(!production && { cookie_domain: 'none' }),
     };
     const fields = { page_location: origin + '/privacy/', page_referrer: result.referrer ? origin + '/' : '' };
     expect(result.commands).toEqual([
-      ['set', settings],
+      ['set', cookieSettings],
       ['consent', 'default', { analytics_storage: 'denied', ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied' }],
       ['consent', 'update', { analytics_storage: 'granted' }],
       ['js', expect.any(Date)],
-      ['config', 'G-RZM2LM714L', {
-        ...fields, send_page_view: false, allow_google_signals: false, allow_ad_personalization_signals: false, ...settings,
+      ['config', expectedMeasurementId, {
+        ...fields, send_page_view: false, allow_google_signals: false, allow_ad_personalization_signals: false, ...cookieSettings,
       }],
       ['event', 'page_view', { ...fields, page_title: result.title }],
     ]);
@@ -280,33 +289,29 @@ export async function holdAnalytics(page, baseURL, delivery, {
     if (before.length) expect(active).toEqual(before);
     else {
       expect(active.map(({ expires, ...cookie }) => cookie)).toEqual(names.map(name => ({
-        name, domain: production ? '.ironafs.org' : hostname, path: '/', value: 'mock',
+        name, domain, path: '/', value: 'mock',
       })));
       for (const cookie of active) {
         expect(cookie.expires).toBeGreaterThan(Date.now() / 1000);
-        expect(cookie.expires).toBeLessThanOrEqual(Date.now() / 1000 + 2592000 + 1);
+        expect(cookie.expires).toBeLessThanOrEqual(Date.now() / 1000 + cookieMaxAge + 1);
       }
     }
   }
 
-  async function one({ cancelled = 0, timeout = false, immediate = false } = {}) {
+  async function one({ cancelled = 0, timeout = false } = {}) {
     const expected = [...Array(cancelled).fill('cancelled'), 'waiting'];
-    // Withdrawal after insertion also runs on browsers that start the tag immediately.
-    const held = !immediate || await page.evaluate(() => window.__analytics.jobs.length > 0);
-    if (held) {
-      await zero(...expected);
-      if (timeout) await page.clock.fastForward(1600);
-      else if (delivery === 'timer') await page.clock.fastForward(200);
-      for (let i = 0; i < cancelled; i++) await fire(i, timeout);
-      await zero(...expected);
-      await fire(cancelled, timeout);
-    }
+    await zero(...expected);
+    if (timeout) await page.clock.fastForward(1600);
+    else if (delivery === 'timer') await page.clock.fastForward(200);
+    for (let i = 0; i < cancelled; i++) await fire(i, timeout);
+    await zero(...expected);
+    await fire(cancelled, timeout);
     starts++;
     await expect.poll(() => page.evaluate(() => window.__analytics.loaded)).toBe(true);
     await checkOne();
     await page.clock.fastForward(1600);
-    if (held) await fire(cancelled, !timeout);
-    await jobs(held ? expected : []);
+    await fire(cancelled, !timeout);
+    await jobs(expected);
     await checkOne();
   }
   return { external, documents, delivery, hold, close, load, zero, drain, fire, one, checkOne, attempts };

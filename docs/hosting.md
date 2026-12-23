@@ -166,6 +166,10 @@ orders foreign rules first, then the production block, then staging.
 11. **`tests/build/hosting-unit.test.mjs`.** Checks headers and policy
     against the hosting contract.
 12. **`tests/build/zone-proxy.test.mjs`.** Checks each host's `zoneRules`.
+13. **`tests/e2e/analytics.mjs`.** Imports `policyPath` to count policy
+    requests and check the browser's fetch options.
+14. **`tests/e2e/privacy.spec.mjs`.** Imports `policyPath` to route policy
+    requests and wait for the server's policy response.
 
 `check-live` does **not** use the hosting modules. Its expectations come
 from `tests/fixtures/hosting-contract.json`. A golden test asserts that the

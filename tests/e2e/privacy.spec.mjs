@@ -815,10 +815,9 @@ async function otherTab(page, value) {
 }
 
 const privatePath = '/privacy/?example=private-value#private-fragment';
-const delayed = { tag: '@analytics-delay' };
 function analyticsTest(title, { initial = 'saved', blocked, respond, redirect, timeout, emptyReferrer = false }, run) {
   for (const delivery of ['idle', 'timer']) {
-    test(title + ' (' + delivery + ')', delayed, async ({ page, baseURL, browserName }) => {
+    test(title + ' (' + delivery + ')', async ({ page, baseURL, browserName }) => {
       // The server supplies a real redirect. WebKit cannot fulfill a route with a 307.
       const gate = await holdAnalytics(page, baseURL, delivery, {
         serverPolicy: redirect, webkitRedirect: redirect && browserName === 'webkit',
@@ -1277,7 +1276,7 @@ for (const when of ['before Allow', 'before delivery', 'while away']) {
 }
 
 for (const delivery of ['idle', 'timer']) {
-  test('one credential-free policy check per fresh document (' + delivery + ')', delayed, async ({ page, baseURL, browserName }) => {
+  test('one credential-free policy check per fresh document (' + delivery + ')', async ({ page, baseURL, browserName }) => {
     const gate = await holdAnalytics(page, baseURL, delivery, { serverPolicy: true });
     try {
       await page.context().addCookies([{ name: 'policy_test', value: 'present', url: baseURL }]);
@@ -1342,7 +1341,7 @@ for (const [failure, options] of [
     await openNotice(page);
     await choose(page, consent.allow);
     await statusIs(page, 'granted');
-    await gate.one({ immediate: true });
+    await gate.one();
     if (failure === 'network error') {
       await settings(page).click();
       await gate.hold(() => Promise.all([page.waitForEvent('domcontentloaded'), choose(page, consent.decline)]));
@@ -1358,7 +1357,7 @@ analyticsTest('blocked withdrawal after insertion', { initial: 'pending', blocke
   await gate.load();
   await answer('opt-out');
   await statusIs(page, 'defaultOn');
-  await gate.one({ immediate: true });
+  await gate.one();
   await noticeChoice(page, consent.decline);
   await expect(noted(page)).toBeVisible();
   await expect(noted(page)).toHaveText(consent.noted);
@@ -1370,7 +1369,7 @@ analyticsTest('blocked withdrawal after insertion', { initial: 'pending', blocke
   expect(await page.evaluate(() => Array.from(window.dataLayer.at(-1)))).toEqual(['consent', 'update', { analytics_storage: 'denied' }]);
 });
 
-test('Back observes a denial saved while away', delayed, async ({ page, baseURL }) => {
+test('Back observes a denial saved while away', async ({ page, baseURL }) => {
   const external = await watchRequests(page, baseURL, mockTag);
   await page.addInitScript(() => {
     window.addEventListener('pageshow', event => { window.__persisted = event.persisted; });
