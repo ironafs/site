@@ -290,6 +290,18 @@ combined media type, extra whitespace, extra keys, duplicate `mode`
 members or a byte-order mark — is treated as a failed check, leaving
 analytics off by default.
 
+## Analytics tag startup
+
+The first global `gtag('set', …)` supplies the page address as origin
+plus pathname, the referrer as origin plus `/` or an empty string, and
+the cookie settings. The script queues this command before consent,
+`js` and `config`, and appends the async tag after the queue is ready.
+
+Google sends the single page view. The site leaves `send_page_view`
+unset so `config` retains Google's documented default. The global page
+fields also apply to enhanced measurement events for scroll, outbound
+clicks and file downloads.
+
 ## Cookies on hosts other than production
 
 The consent script (`canLoadTag` in `src/scripts/analytics-consent.ts`)
@@ -560,8 +572,10 @@ sets `persist-credentials: false`.
 
 ## Tests
 
-The failure each check guards against is covered by tests in `npm test`
-and `npm run test:e2e`.
+The build and browser checks run in `npm test` and `npm run test:e2e`.
+The browser tests check the ordered command queue and cookies written by
+the mock tag. Google's hit contents, batching and view counts are checked
+with the [manual Google tag check](deployment.md#manual-google-tag-check).
 
 **Unit tests** (`tests/build/hosting-unit.test.mjs`, in `npm test`):
 - **Golden test:** `src/hosting/headers.mjs` and `src/hosting/policy.mjs`

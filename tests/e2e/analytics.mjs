@@ -268,7 +268,7 @@ export async function holdAnalytics(page, baseURL, delivery, {
       inserted: window.__analytics.inserted,
       scripts: Array.from(document.querySelectorAll('script[src*="googletagmanager"]'),
         tag => [tag.src, tag.async, tag.referrerPolicy]),
-      referrer: document.referrer, title: document.title,
+      referrer: document.referrer,
     }), expectedMeasurementId);
     expect(result.disabled).toBe(false);
     expect(result.inserted).toEqual([tagUrl]);
@@ -279,14 +279,13 @@ export async function holdAnalytics(page, baseURL, delivery, {
     };
     const fields = { page_location: origin + '/privacy/', page_referrer: result.referrer ? origin + '/' : '' };
     expect(result.commands).toEqual([
-      ['set', cookieSettings],
+      ['set', { ...fields, ...cookieSettings }],
       ['consent', 'default', { analytics_storage: 'denied', ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied' }],
       ['consent', 'update', { analytics_storage: 'granted' }],
       ['js', expect.any(Date)],
       ['config', expectedMeasurementId, {
-        ...fields, send_page_view: false, allow_google_signals: false, allow_ad_personalization_signals: false, ...cookieSettings,
+        allow_google_signals: false, allow_ad_personalization_signals: false, ...cookieSettings,
       }],
-      ['event', 'page_view', { ...fields, page_title: result.title }],
     ]);
     expect(Number.isFinite(result.commands[3][1].getTime())).toBe(true);
     expect(JSON.stringify(result.commands)).not.toMatch(/private-(value|fragment|source)/);
