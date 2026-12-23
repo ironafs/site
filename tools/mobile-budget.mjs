@@ -4,6 +4,7 @@
 // npm run budget:mobile uses Lighthouse to audit the home page served locally by Wrangler.
 // Each mode (SwiftShader or GPU disabled) has three runs. Median limits are 600 ms TBT, 2500 ms LCP
 // and 0.05 CLS. Any task over 500 ms, hero 3D request or off-origin request fails the budget.
+// Only the first NO_NAVSTART across both modes permits a repeat in a fresh browser.
 import { spawn } from 'node:child_process';
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,6 +28,7 @@ const limits = { tbt: 600, lcp: 2500, cls: 0.05 };
 // Only these failures can cross the reporting boundary. Exceptions from tools can
 // contain page data, machine details or whole command lines.
 class Failure extends Error {}
+class NoNavStart extends Failure {}
 function requireThat(ok, code) {
   if (!ok) throw new Failure(code);
 }
@@ -87,10 +89,12 @@ export function readRun(result, root, chunks) {
       let value;
       try { value = error?.[key]; }
       catch { return ''; }
-      return typeof value === 'string' && pattern.test(value) ? ' ' + value : '';
+      return typeof value === 'string' && pattern.test(value) ? value : '';
     };
-    throw new Failure('runtime-error' + identifier('code', /^[A-Z][A-Z0-9_]{0,63}$/) +
-      identifier('artifactKey', /^[A-Za-z][A-Za-z0-9]{0,63}$/));
+    const code = identifier('code', /^[A-Z][A-Z0-9_]{0,63}$/);
+    const artifact = identifier('artifactKey', /^[A-Za-z][A-Za-z0-9]{0,63}$/);
+    const message = ['runtime-error', code, artifact].filter(Boolean).join(' ');
+    throw code === 'NO_NAVSTART' ? new NoNavStart(message) : new Failure(message);
   }
   requireThat(Array.isArray(r.runWarnings) && !r.runWarnings.length, 'run-warnings');
   const audits = r.audits;
@@ -436,6 +440,7 @@ export async function runBudget(overrides = {}) {
   for (const name of signals) events.on(name, stop);
   const total = timeout(controller, deadline - Date.now() - 12_000, 'total-timeout');
   const runs = [];
+  let repeated = false;
   let home, reports, step = 'setup', slot = '', summary;
   const stage = (name, check = true) => {
     if (check) signal.throwIfAborted();
@@ -489,7 +494,15 @@ export async function runBudget(overrides = {}) {
         for (const mode of Object.keys(modes)) for (const index of [1, 2, 3]) {
           slot = mode + '-' + index;
           log('mobile budget ' + slot);
-          const run = await measure(ctx, mode, index, root, chunks, audit);
+          const attempt = () => measure(ctx, mode, index, root, chunks, audit);
+          let run;
+          try { run = await attempt(); }
+          catch (error) {
+            if (repeated || signal.aborted || !(error instanceof NoNavStart)) throw error;
+            repeated = true;
+            log('mobile budget ' + slot + ' repeated after NO_NAVSTART');
+            run = await attempt();
+          }
           runs.push(run);
           save(slot, run);
         }
