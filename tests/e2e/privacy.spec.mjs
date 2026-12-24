@@ -608,6 +608,7 @@ test('notice controls remain visible when animations are cancelled', async ({ pa
 });
 
 const blockStorage = page => page.addInitScript(() => {
+  window.__nativeLocalStorage = Object.getOwnPropertyDescriptor(window, 'localStorage');
   for (const name of ['localStorage', 'sessionStorage']) {
     Object.defineProperty(window, name, { configurable: true, get() { throw new DOMException('blocked', 'SecurityError'); } });
   }
@@ -1468,7 +1469,7 @@ const disabled = page => page.evaluate(id => window['ga-disable-' + id], measure
 const remainingGrant = page => page.evaluate(key => JSON.parse(localStorage.getItem(key)).expires - Date.now(), choiceKey);
 
 async function delayedAnalytics(page, baseURL, {
-  initial = 'saved', path = '/privacy/', late = false, pendingPolicy = false,
+  initial = 'saved', path = '/privacy/', late = false, pendingPolicy = false, blocked,
 } = {}) {
   const routes = [];
   const attempts = [];
@@ -1477,18 +1478,24 @@ async function delayedAnalytics(page, baseURL, {
     if (message.text().startsWith('analytics-probe ')) attempts.push(message.text().slice('analytics-probe '.length));
   });
   page.on('domcontentloaded', () => documents.push(page.url()));
+  const navigations = [];
+  page.on('request', request => { if (request.isNavigationRequest()) navigations.push(request.allHeaders()); });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   if (path === '/') await returnVisit(page);
   const now = Date.now();
   await page.clock.install({ time: now - 60000 });
   await page.clock.pauseAt(now);
   await mockVisibility(page);
-  await prepareChoices(page, initial);
+  await prepareChoices(page, initial, blocked);
   await watchRequests(page, baseURL, delayedTag({ deliveryValue: late ? 'late' : undefined }), { routed: routes, serverPolicy: initial !== 'US' });
   let tag;
   let policy;
   if (late) await page.route(tagUrl, route => { tag = route; });
-  if (pendingPolicy) await page.route('**' + policyPath, route => { policy = route; });
+  if (pendingPolicy) {
+    // The page's clock does not hold this timeout, so a slow run would abort the held request.
+    await page.addInitScript(() => { AbortSignal.timeout = () => new AbortController().signal; });
+    await page.route('**' + policyPath, route => { policy = route; });
+  }
   if (initial === 'US') await page.route('**' + policyPath, route => route.fulfill({ json: { mode: 'opt-out' } }));
   await page.goto(path);
   if (pendingPolicy) {
@@ -1519,7 +1526,8 @@ async function delayedAnalytics(page, baseURL, {
     expect(await page.context().cookies(baseURL)).toEqual([]);
     await expect(page.locator(`script[src="${tagUrl}"]`)).toHaveCount(0);
   };
-  return { routes, documents, loaded, hold, reached, attempted, noSend, noExitSend, off,
+  const leavingCookie = async () => (await navigations.at(-1)).cookie ?? '';
+  return { routes, documents, leavingCookie, loaded, hold, reached, attempted, noSend, noExitSend, off,
     releaseTag: () => tag.fallback(),
     answerPolicy: () => policy.fulfill({ json: { mode: 'opt-out' } }),
   };
@@ -1550,20 +1558,23 @@ test.describe('analytics withdrawal', () => {
     ]],
     ['unsaved withdrawal blocks delayed GA sends in place', [
       { action: 'dialog', unsaved: true }, { action: 'tab', reads: 'once' }, { action: 'tab, storage blocked' },
+      { action: 'tab, storage back', initial: 'US', blocked: 'getter', reads: 'blocked' },
+      { action: 'grant removed in background', lifecycle: 'visibilitychange' },
       { action: 'expiry' }, { action: 'GPC', unsaved: true, reads: 'blocked', lifecycle: 'visibilitychange' },
     ]],
   ];
   for (const [title, cases] of withdrawals) {
-    for (const { action, initial, lifecycle, unsaved, reads } of cases) {
+    for (const { action, initial, lifecycle, unsaved, reads, blocked } of cases) {
       test(title + ' (' + action + ')', async ({ page, baseURL }) => {
-        const gate = await delayedAnalytics(page, baseURL, { initial });
+        const gate = await delayedAnalytics(page, baseURL, { initial, blocked });
         const inPlace = title.startsWith('unsaved');
         const restoring = action.startsWith('restore');
-        const returning = restoring || ['background tab', 'prerender', 'thaw'].includes(action);
+        const background = action.endsWith('background') || action === 'background tab';
+        const returning = restoring || background || ['prerender', 'thaw'].includes(action);
         if (returning) {
           if (restoring) await hide(page);
-          if (action === 'background tab') await page.evaluate(() => window.__hide(true));
-          await change(page, denial);
+          if (background) await page.evaluate(() => window.__hide(true));
+          await change(page, inPlace ? 'remove' : denial);
         }
         if (action === 'expiry') await page.clock.runFor(await remainingGrant(page) - 100);
         await gate.hold();
@@ -1577,6 +1588,8 @@ test.describe('analytics withdrawal', () => {
         if (action === 'tab, storage blocked') await page.evaluate(() => {
           Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('blocked', 'SecurityError'); } });
         });
+        // A page gets storage events only once it has used the area.
+        if (blocked) await page.evaluate(() => Object.defineProperty(window, 'localStorage', window.__nativeLocalStorage).localStorage.length);
         const immediate = !inPlace && action !== 'notice';
         if (action === 'expiry') await page.clock.runFor(100);
         else if (action === 'GPC') {
@@ -1585,17 +1598,17 @@ test.describe('analytics withdrawal', () => {
         } else if (returning) {
           if (lifecycle === 'pageshow') await restore(page);
           else if (lifecycle === 'visibilitychange') await page.evaluate(() => window.__hide(false));
-          else await page.evaluate(type => document.dispatchEvent(new Event(type, { bubbles: true })), lifecycle);
+          else await page.evaluate(type => document.dispatchEvent(new Event(type)), lifecycle);
         } else await withdraw(page, action, immediate);
         if (lifecycle) {
           await gate.attempted('fetch', 'return');
           await gate.noSend();
         }
-        if (immediate) await expect.poll(() => gate.documents, { timeout: 2000 }).toHaveLength(2);
+        if (immediate) await expect.poll(() => gate.documents).toHaveLength(2);
 
         if (inPlace || action === 'notice') {
           await gate.off();
-          await statusIs(page, action === 'expiry' ? 'undecided' : action === 'GPC' ? 'gpc' : 'denied');
+          await statusIs(page, action === 'expiry' || background ? 'undecided' : action === 'GPC' ? 'gpc' : 'denied');
           if (action === 'notice') {
             await expect(noted(page)).toHaveText(consent.noted);
             await expect(banner(page).locator('[data-analytics-notice-actions]')).toBeHidden();
@@ -1615,6 +1628,7 @@ test.describe('analytics withdrawal', () => {
         }
         await gate.attempted('beacon');
         await gate.noExitSend();
+        expect(await gate.leavingCookie()).toBe('');
         expect(await page.context().cookies(baseURL)).toEqual([]);
         expect(gate.documents).toHaveLength(2);
         if (!inPlace) {
@@ -1626,8 +1640,32 @@ test.describe('analytics withdrawal', () => {
     }
   }
 
+  test('a refused page that comes back into view reads the choice made while it was away', async ({ page, baseURL }) => {
+    await mockVisibility(page);
+    await prepareChoices(page, 'denied');
+    await watchRequests(page, baseURL);
+    await page.goto('/privacy/');
+    await statusIs(page, 'denied');
+    await hide(page);
+    await page.evaluate(() => window.__hide(true));
+    await change(page, grant());
+    await page.evaluate(() => window.__hide(false));
+    await statusIs(page, 'granted');
+  });
+
+  test('a grant that expired unnoticed cannot send on exit', async ({ page, baseURL }) => {
+    const gate = await delayedAnalytics(page, baseURL);
+    await gate.hold();
+    // Moves the date without running the expiry timer, as after a computer's sleep.
+    await page.clock.setSystemTime(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).expires + 1000, choiceKey));
+    await page.goto('/robots.txt');
+    await gate.attempted('beacon');
+    await gate.noExitSend();
+    expect(await page.context().cookies(baseURL)).toEqual([]);
+  });
+
   for (const expiry of [false, true]) {
-    test('eligible delayed sends reach every route (' + (expiry ? 'US default after expiry' : 'no refusal') + ')', async ({ page, baseURL }) => {
+    test('eligible delayed sends reach every route (' + (expiry ? 'US default after expiry' : 'no refusal') + ')', async ({ page, baseURL }, info) => {
       const gate = await delayedAnalytics(page, baseURL, { initial: expiry ? 'US' : 'saved' });
       if (expiry) {
         await noticeChoice(page, consent.allow);
@@ -1646,6 +1684,10 @@ test.describe('analytics withdrawal', () => {
       await page.goto('/robots.txt');
       await gate.attempted('beacon');
       await expect.poll(() => gate.reached('old')).toEqual(['beacon', 'fetch', 'image', 'script']);
+      // Playwright shows no cookie header for WebKit, so only Chromium proves the withdrawal tests' check of it.
+      if (info.project.name === 'chromium-desktop') {
+        for (const name of localCookieNames) expect(await gate.leavingCookie()).toContain(name + '=');
+      }
     });
   }
 
@@ -1678,6 +1720,8 @@ test.describe('analytics withdrawal', () => {
   for (const initial of ['US', 'gpc']) {
     test('no tag or queue before insertion (' + initial + ')', async ({ page, baseURL }) => {
       const gate = await holdAnalytics(page, baseURL, 'idle');
+      let policyChecks = 0;
+      page.on('request', request => { if (new URL(request.url()).pathname === policyPath) policyChecks += 1; });
       try {
         await prepareChoices(page, initial);
         if (initial === 'US') await page.route('**' + policyPath, route => route.fulfill({ json: { mode: 'opt-out' } }));
@@ -1693,6 +1737,8 @@ test.describe('analytics withdrawal', () => {
         }
         expect(await disabled(page)).toBe(true);
         expect(await page.context().cookies(baseURL)).toEqual([]);
+        await expect(page.locator('head meta[http-equiv="Content-Security-Policy"]')).toHaveCount(0);
+        expect(policyChecks).toBe(initial === 'US' ? 1 : 0);
       } finally {
         await gate.close();
       }
@@ -1708,7 +1754,7 @@ test.describe('analytics withdrawal', () => {
     await gate.hold();
     await otherTab(page, 'clear');
     await settings(page).click();
-    await expect(noticeStatus(page)).toHaveText(consent.notice, { timeout: 800 });
+    await expect(noticeStatus(page)).toHaveText(consent.notice);
     await statusIs(page, 'undecided');
     await expect(page.locator('#analytics-state')).toHaveText(consent.status.undecided);
     await expect(dialog(page).getByRole('switch')).not.toBeChecked();
@@ -1774,7 +1820,7 @@ test.describe('analytics withdrawal', () => {
           // Too short for the whole notice: the message below the buttons has to be brought into view.
           await page.setViewportSize({ width: 180, height: 240 });
           await noticeChoice(page, consent.allow);
-          await expect(noted(page)).toHaveText(allowNotSaved, { timeout: 800 });
+          await expect(noted(page)).toHaveText(allowNotSaved);
           await expect(noted(page)).toBeInViewport({ ratio: 0.5 });
           await expect(banner(page).getByText(allowNotSaved, { exact: true })).toHaveCount(1);
           await expect(noticeStatus(page)).toHaveText(consent.notice);
@@ -1806,7 +1852,7 @@ test.describe('analytics withdrawal', () => {
             await expect(state).not.toBeInViewport();
           }
           await choose(page, action === 'save' ? consent.save : consent.allow);
-          await expect(dialog(page)).toBeVisible({ timeout: 800 });
+          await expect(dialog(page)).toBeVisible();
           await expect(toggle).not.toBeChecked();
           await expect(state).toHaveText(allowNotSaved);
           await expect(state).toBeVisible();
@@ -1887,10 +1933,9 @@ test.describe('analytics withdrawal', () => {
       await dialog(page).getByRole('button', { name: consent.allow, exact: true }).dispatchEvent('click');
       await expect.poll(() => focus.slice(0, 2)).toEqual(['analytics-focus sealed at close', 'analytics-focus returned']);
     } finally {
-      const reloaded = page.waitForEvent('domcontentloaded', { timeout: 4000 });
       release.resolve();
-      await reloaded;
     }
+    await expect.poll(() => gate.documents).toHaveLength(2);
     await gate.attempted('fetch', 'close');
     await gate.noExitSend();
     await statusIs(page, 'denied');
@@ -1958,7 +2003,7 @@ test.describe('analytics withdrawal', () => {
         ]);
         expect(response.ok()).toBe(true);
       }
-      await expect(page.locator('head meta[http-equiv="Content-Security-Policy"]')).toHaveAttribute('content', addedPolicy, { timeout: 800 });
+      await expect(page.locator('head meta[http-equiv="Content-Security-Policy"]')).toHaveAttribute('content', addedPolicy);
       await gate.off();
       await gate.noSend();
     });

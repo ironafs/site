@@ -318,7 +318,7 @@ It restricts connections and scripts to the site's origin and images to
 the site's origin or data URLs. The regional check and site assets can
 still load. The browser may report a refused analytics attempt in the
 console. A Content Security Policy does not cover page navigation,
-preconnections or WebRTC.
+prefetching, preconnections or WebRTC.
 
 The page cancels any pending tag start, sets the disable flag, clears
 analytics cookies, removes the tag and queues a denial when a tag was

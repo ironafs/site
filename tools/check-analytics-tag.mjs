@@ -529,6 +529,7 @@ async function probe(target, mode, revision, bytes) {
 }
 
 const oldValue = 'withdrawal-old-page';
+const blockedValue = 'withdrawal_blocked_event';
 const newValue = 'withdrawal_new_event';
 const heldLoadPath = '/__analytics-probe-load.svg';
 const denial = '{"value":"denied"}';
@@ -630,7 +631,7 @@ function instrumentWithdrawal({ choiceKey, tagUrl, exitPath, heldLoadPath, stage
     // window would also flush the tag's queue before the restore cutoff.
     const add = window.addEventListener;
     window.addEventListener = function (type, handler, options) {
-      if (this === window && type === 'pagehide' && options === undefined) {
+      if (this === window && type === 'pagehide' && (options === undefined || options === true)) {
         window.addEventListener = add;
         state.depart = () => {
           handler.call(window, new PageTransitionEvent('pagehide', { persisted: true }));
@@ -1026,12 +1027,13 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
     const pageHits = () => [...records].filter(([request]) => capture.routed.has(request))
       .map(([, record]) => record);
     const scrollHits = () => pageHits().filter(record => isHeldScroll(record, address));
+    const anyScroll = () => pageHits().some(record => hitEvents(record).some(entry => entry.name === 'scroll'));
     const viewCount = () => pageHits().flatMap(hitEvents).filter(entry => entry.name === 'page_view').length;
     const cookies = async () => (await context.cookies()).filter(cookie => isAnalyticsCookie(cookie.name));
-    const sendEvent = () => page.evaluate(name => {
+    const sendEvent = name => page.evaluate(name => {
       function gtag(..._args) { window.dataLayer.push(arguments); }
       gtag('event', name);
-    }, newValue);
+    }, name);
     const checkOff = async (expectQueue, key) => {
       await status(key);
       const state = await snapshot();
@@ -1068,7 +1070,7 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
         assert(crossed, 'INCONCLUSIVE did not cross 90% scroll depth');
         log('crossed 90% scroll depth', observed.snapshot());
         await delay(700);
-        check(!scrollHits().length && viewCount() === 1, 'INCONCLUSIVE scroll was not held after one page view');
+        check(!anyScroll() && viewCount() === 1, 'INCONCLUSIVE scroll was not held after one page view');
       }
       await page.evaluate(options => Object.assign(window.analyticsWithdrawalState, options),
         { failReads: !!failReads, failWrites: !!failWrites });
@@ -1145,7 +1147,7 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
             await click('[data-analytics-allow]');
             const state = await snapshot();
             check(state.status === consent.status.allowNotSaved && state.dialog && !state.checked, 'Failed Allow did not stay off and show its message');
-            await sendEvent();
+            await sendEvent(blockedValue);
           }
           await delay(7000);
           check((await snapshot()).documentId === old, 'Withdrawal unexpectedly reloaded');
@@ -1159,11 +1161,14 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
           await waitForProbe(() => observed.snapshot().document !== old && observed.snapshot().phase === 'fresh',
             'Saved Allow did not open a fresh document');
           fresh = observed.snapshot().document;
+          // Decline's own reload comes after one second: an earlier departure is Allow's.
+          const departure = events().find(entry => entry.kind === 'pagehide' && entry.trusted);
+          if (allow === 'saved') check(departure?.at - event('cutoff').at < 950, 'INCONCLUSIVE the reload may be the acknowledgement\'s own');
           await status('granted');
           await tagExecuted(fresh);
           const granted = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), choiceKey);
           check(granted?.value === 'granted' && granted.expires > Date.now(), 'Allow did not leave a readable grant');
-          await sendEvent();
+          await sendEvent(newValue);
           await waitForProbe(() => pageHits().some(hit => hitEvents(hit).some(entry => entry.name === newValue)),
             'New event did not arrive after Allow');
           const expectedNames = expectedCookies(new URL(origin).hostname).names;
@@ -1176,7 +1181,7 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
       check(!!event('choice-read-blocked'), 'The cutoff did not observe a blocked choice read');
     }
     if (failWrites) check(!!event('choice-write-blocked'), 'The cutoff did not observe a blocked choice write');
-    if (control === 'exit') check(!scrollHits().length, 'INCONCLUSIVE scroll reached a route before exit');
+    if (control === 'exit') check(!anyScroll(), 'INCONCLUSIVE scroll reached a route before exit');
     if (observed.snapshot().document === old || fresh) {
       log('exit requested', observed.snapshot());
       const responseAtExit = await page.goto(exit);
@@ -1226,7 +1231,9 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
         const freshEvents = active.filter(record => record.document === fresh).flatMap(hitEvents);
         check(freshEvents.some(entry => entry.name === newValue) && freshEvents.filter(entry => entry.name === 'page_view').length === 1,
           'Fresh document did not send the new event and a single view');
-        check(freshEvents.every(entry => entry.title && entry.title !== oldValue), 'Old or untitled value appeared in the fresh document');
+        check(freshEvents.every(entry => entry.title && entry.name !== blockedValue)
+          && !active.some(record => record.document === fresh && (record.url + record.body).includes(oldValue)),
+          'Old, blocked or untitled value appeared in the fresh document');
       }
     }
   }

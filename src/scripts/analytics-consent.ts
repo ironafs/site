@@ -388,20 +388,21 @@ export function initAnalyticsConsent(doc: Document): void {
     refresh(!blocked);
     if (preferences.open) showChoice();
   };
-  // Kept from the start: the browser can block access to it later.
+  // Kept once readable: the browser can block access to it later.
   let store: Storage | undefined;
   try { store = localStorage; } catch { /* storage blocked */ }
   win.addEventListener('storage', event => {
     if (event.key !== choiceKey && event.key !== null) return;
-    if (event.storageArea !== store) return;
+    try { if (event.storageArea !== (store ??= localStorage)) return; } catch { return; }
     sync(true);
   });
-  win.addEventListener('pagehide', () => { away = true; cancelStart(); });
+  // Before the tag's own handler: a grant may have expired without its timer running yet.
+  win.addEventListener('pagehide', () => { away = true; cancelStart(); refresh(false); }, true);
   win.addEventListener('pageshow', event => { if (event.persisted) { away = false; sync(); } }, true);
-  // A tab can return before its storage event arrives: look for a refusal before the tag hears of the return.
-  // Only a return from pagehide may bring a grant back.
+  // A tab can return before its storage event arrives: read the choice before the tag hears of the return.
+  // A denial in this page lasts until an event, or a return from pagehide, brings a readable choice.
   const returned = () => {
-    if ((away && !doc.hidden) || readChoice()?.value === 'denied') sync();
+    if ((away && !doc.hidden) || choice?.value !== 'denied') sync();
     else refresh();
   };
   for (const type of ['visibilitychange', 'prerenderingchange', 'resume']) win.addEventListener(type, returned, true);
