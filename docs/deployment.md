@@ -696,17 +696,15 @@ nothing except:
 The timeline must also show that no request left a page where analytics
 was off. Blocked attempts there are expected.
 
-A failed case is cleared when the same case passes in both further runs.
-Another case may fail in those runs only with a result from this list,
-and needs its own two passes in later runs. A health report can appear in
-any case, so a whole run without one is not required: withdrawal mode
-passes once every case has passed or been cleared.
+Withdrawal mode passes if, over the three runs, every case passed at
+least twice and every failure meets the conditions above. A health report
+can appear in any case, so a whole run without one is not required.
 
 A run that ends with an error before it prints the line with the revision
 and tag digest has started no case; it can be repeated in the same way.
 
-If the timeline does not settle this, or the same case fails again, treat
-the result as a withdrawal failure.
+Treat anything else as a withdrawal failure, including a timeline that
+does not settle the question.
 
 ## Production recovery
 
