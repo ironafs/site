@@ -1687,40 +1687,34 @@ test.describe('analytics withdrawal', () => {
     await statusIs(page, 'undecided');
   });
 
-  for (const expiry of [false, true]) {
-    test('eligible delayed sends reach every route (' + (expiry ? 'US default after expiry' : 'no refusal') + ')', async ({ page, baseURL }) => {
-      const gate = await delayedAnalytics(page, baseURL, { initial: expiry ? 'US' : 'saved' });
-      if (expiry) {
-        await noticeChoice(page, consent.allow);
-        const expiring = { value: 'granted', expires: await page.evaluate(() => Date.now() + 100) };
-        await change(page, expiring);
-        await storageEvent(page, expiring);
-        await statusIs(page, 'granted');
-        await page.clock.runFor(100);
-        await statusIs(page, 'defaultOn');
-        expect(await disabled(page)).toBe(false);
-        await gate.loaded();
-      }
-      await gate.hold();
-      await page.clock.runFor(100);
-      await expect.poll(() => gate.reached('old')).toEqual(['fetch', 'image', 'script']);
-      // On a busy machine Playwright can miss a beacon sent while the page is left: leave again until it routes one.
-      await expect(async () => {
-        if (page.url().endsWith('/robots.txt')) {
-          await page.goto('/privacy/');
-          await page.clock.runFor(1600);
+  test.describe('control', () => {
+    // On a busy machine Playwright can miss a beacon sent while the page is left. A beacon that is not sent fails every try.
+    test.describe.configure({ retries: 2 });
+    for (const expiry of [false, true]) {
+      test('eligible delayed sends reach every route (' + (expiry ? 'US default after expiry' : 'no refusal') + ')', async ({ page, baseURL }) => {
+        const gate = await delayedAnalytics(page, baseURL, { initial: expiry ? 'US' : 'saved' });
+        if (expiry) {
+          await noticeChoice(page, consent.allow);
+          const expiring = { value: 'granted', expires: await page.evaluate(() => Date.now() + 100) };
+          await change(page, expiring);
+          await storageEvent(page, expiring);
+          await statusIs(page, 'granted');
+          await page.clock.runFor(100);
+          await statusIs(page, 'defaultOn');
+          expect(await disabled(page)).toBe(false);
           await gate.loaded();
-          await gate.hold();
         }
+        await gate.hold();
+        await page.clock.runFor(100);
+        await expect.poll(() => gate.reached('old')).toEqual(['fetch', 'image', 'script']);
         await page.goto('/robots.txt');
         await gate.attempted('beacon');
-        await expect.poll(() => gate.reached('old'), { timeout: 2000 }).toContain('beacon');
-      }).toPass({ timeout: 30000 });
-      expect([...new Set(gate.reached('old'))]).toEqual(['beacon', 'fetch', 'image', 'script']);
-      await page.goto('/privacy/');
-      expect(gate.pageCookies.at(-1)).toBe('other');
-    });
-  }
+        await expect.poll(() => gate.reached('old')).toEqual(['beacon', 'fetch', 'image', 'script']);
+        await page.goto('/privacy/');
+        expect(gate.pageCookies.at(-1)).toBe('other');
+      });
+    }
+  });
 
   for (const blocked of [false, true]) {
     test('late tag delivery cannot send after withdrawal (' + (blocked ? 'blocked storage' : 'notice acknowledgement') + ')', async ({ page, baseURL }) => {
