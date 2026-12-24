@@ -153,6 +153,8 @@ export function initAnalyticsConsent(doc: Document): void {
     old?.cancel?.();
   };
   const seal = () => {
+    cancelStart();
+    win[`ga-disable-${id}`] = true;
     if (tag && !sealed) {
       const policy = doc.createElement('meta');
       policy.httpEquiv = 'Content-Security-Policy';
@@ -160,8 +162,6 @@ export function initAnalyticsConsent(doc: Document): void {
       doc.head.append(policy);
       sealed = true;
     }
-    cancelStart();
-    win[`ga-disable-${id}`] = true;
   };
   const schedule = () => {
     if (pending) return;

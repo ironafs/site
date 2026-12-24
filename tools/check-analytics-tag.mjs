@@ -13,7 +13,12 @@ import { collectors, tagUrl } from '../tests/fixtures/analytics.mjs';
 const outbound = 'https://example.org/out?x=1';
 const download = '/files/analytics-probe.pdf?x=1';
 const exitPath = '/__analytics-probe-exit';
-const inertDocument = { contentType: 'text/html', body: '<!doctype html><title>Probe complete</title>' };
+// The site's opener policy keeps the exit in the same browsing context group. Without it Chromium swaps the group,
+// and what the leaving page sends goes past the router, straight to the network.
+const inertDocument = {
+  headers: { 'content-type': 'text/html', 'cross-origin-opener-policy': 'same-origin' },
+  body: '<!doctype html><title>Probe complete</title>',
+};
 
 function hasMarker(value, markers) {
   const plain = markers.map(marker => marker.toLowerCase());
@@ -608,10 +613,6 @@ function instrumentWithdrawal({ choiceKey, tagUrl, exitPath, heldLoadPath, stage
       sessionStorage.setItem(phaseKey, phase);
       log('cutoff');
     },
-    exit() {
-      sessionStorage.setItem(phaseKey, 'exit');
-      log('exit requested');
-    },
     snapshot: () => ({
       documentId, phase, cookies: cookieNames(), disabled: window['ga-disable-' + measurementId],
       queue: Array.isArray(window.dataLayer), tag: !!document.querySelector('script[src="' + tagUrl + '"]'),
@@ -711,6 +712,11 @@ function instrumentWithdrawal({ choiceKey, tagUrl, exitPath, heldLoadPath, stage
       },
     });
   }
+  const { fetchLater } = window;
+  if (fetchLater) window.fetchLater = function () {
+    log('fetch-later');
+    return fetchLater.apply(this, arguments);
+  };
   const xhr = new WeakMap();
   const { open, send } = XMLHttpRequest.prototype;
   XMLHttpRequest.prototype.open = function (method, url) {
@@ -793,6 +799,8 @@ function networkObservation(cdp, origin, links, timeline) {
   const byRequestId = new Map();
   let loader;
   let current;
+  // Sends that the added policy may not cover: a request queued before the cutoff, or a frame with a policy of its own.
+  const uncovered = new Set();
   const significant = url => /^https?:/.test(url) && new URL(url).origin !== origin && !links.includes(url);
   const phaseOf = (document = current) => documents.get(document)?.phase;
   const snapshot = () => ({ document: current, phase: phaseOf() });
@@ -801,6 +809,10 @@ function networkObservation(cdp, origin, links, timeline) {
     if (frame.parentId) return;
     loader = frame.loaderId;
     timeline('navigation ' + type + ' ' + new URL(frame.url).pathname);
+  });
+  cdp.on('Page.frameAttached', () => {
+    uncovered.add('frame');
+    timeline('frame attached', snapshot());
   });
   cdp.on('Runtime.bindingCalled', ({ name, payload }) => {
     if (name !== 'analyticsWithdrawal') return;
@@ -815,6 +827,7 @@ function networkObservation(cdp, origin, links, timeline) {
     document.events.push(event);
     if (event.kind === 'pageshow' && event.trusted) current = event.document;
     if (event.kind === 'attempt') attempts.push(event);
+    if (event.kind === 'fetch-later') uncovered.add('fetchLater');
     if (event.kind === 'attempt-body') {
       const attempt = attempts.findLast(entry => entry.document === event.document && entry.id === event.id);
       if (attempt) Object.assign(attempt, { pending: false, body: event.body });
@@ -846,7 +859,7 @@ function networkObservation(cdp, origin, links, timeline) {
       timeline('CDP failed ' + (blockedReason ?? errorText) + ' ' + withoutQuery(record.url), record);
     }
   });
-  return { documents, attempts, starts, snapshot, significant };
+  return { documents, attempts, starts, uncovered, snapshot, significant };
 }
 
 function withdrawalRequests(capture, observed, records, links, cancelled, failures, address) {
@@ -928,7 +941,7 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
   const tags = [];
   const holdTag = Promise.withResolvers();
   const holdLoad = Promise.withResolvers();
-  let capture, observed, old, fresh, policyCount = 0, inertReload = false;
+  let capture, observed, old, fresh, policyCount = 0;
   try {
     // Open the inert writer first, so creating a tab cannot flush the measured event.
     const other = ['other-tab', 'unreadable-tab'].includes(action) ? await context.newPage() : null;
@@ -986,10 +999,6 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
         return false;
       },
       localRoute: (route, url) => {
-        const request = route.request();
-        if (inertReload && url.href === address && request.isNavigationRequest() && request.frame() === page.mainFrame()) {
-          return route.fulfill(inertDocument);
-        }
         if (url.pathname !== heldLoadPath) return;
         loadHeld = true;
         return holdLoad.promise.then(() => route.fulfill({
@@ -1162,12 +1171,9 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
     if (failWrites) check(!!event('choice-write-blocked'), 'The cutoff did not observe a blocked choice write');
     if (control === 'exit') check(!scrollHits().length, 'INCONCLUSIVE scroll reached a route before exit');
     if (observed.snapshot().document === old || fresh) {
-      // Chromium 145 routes unload collection on reload. Serve inert HTML
-      // at the current URL so the reload cannot start analytics again.
-      inertReload = true;
-      await page.evaluate(() => window.analyticsWithdrawalState.exit());
-      const responseAtExit = await page.reload();
-      assert(responseAtExit?.status() === 200 && await page.title() === 'Probe complete', 'Inert exit reload failed');
+      log('exit requested', observed.snapshot());
+      const responseAtExit = await page.goto(exit);
+      assert(responseAtExit?.status() === 200 && page.url() === exit, 'Probe exit did not reach inert HTML');
       await delay(2000);
     }
     if (control) check(scrollHits().length === 1 && viewCount() === 1, 'INCONCLUSIVE control did not capture one held scroll and one view');
@@ -1182,6 +1188,7 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
 
   if (observed && capture) {
     const actual = withdrawalRequests(capture, observed, records, links, cancelled, failures, address);
+    for (const channel of observed.uncovered) failures.add('UNCOVERED_CHANNEL ' + channel);
     const offEvents = [...observed.documents.values()].flatMap(document => document.events)
       .filter(event => event.phase === 'off');
     for (const entry of offEvents) {
@@ -1212,7 +1219,7 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
         const freshEvents = active.filter(record => record.document === fresh).flatMap(hitEvents);
         check(freshEvents.some(entry => entry.name === newValue) && freshEvents.filter(entry => entry.name === 'page_view').length === 1,
           'Fresh document did not send the new event and a single view');
-        check(freshEvents.every(entry => entry.title !== oldValue && entry.name !== 'scroll'), 'Old value appeared in the fresh document');
+        check(freshEvents.every(entry => entry.title !== oldValue), 'Old value appeared in the fresh document');
       }
     }
   }

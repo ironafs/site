@@ -309,8 +309,10 @@ The CSP's `connect-src` directive blocks the tag's second copy to
 ## Analytics withdrawal
 
 Once the tag has been inserted, the page adds a Content Security Policy
-before saving a refusal or handling Global Privacy Control. The policy
-stays in force for the life of the document and applies alongside the
+as soon as analytics turns off: on a refusal here or in another tab, on
+return to a page refused meanwhile, when a grant expires and the US
+default does not apply, or under Global Privacy Control. It adds the
+policy before it saves a refusal. The policy stays in force for the life of the document and applies alongside the
 response header.
 It restricts connections and scripts to the site's origin and images to
 the site's origin or data URLs. The regional check and site assets can
@@ -321,8 +323,8 @@ The page cancels any pending tag start, sets the disable flag, clears
 analytics cookies, removes the tag and queues a denial when a tag was
 present. A readable saved denial reloads the page if the tag was removed.
 Declining from the notice shows a one-second acknowledgement before
-that reload. If the denial cannot be read back, analytics stays off in
-the current page. Grant expiry also stops analytics when the US default
+that reload. If the browser reports that the denial was not saved,
+analytics stays off in the current page. Grant expiry also stops analytics when the US default
 does not apply.
 
 After the policy is added, Allow starts a fresh page and tag queue only

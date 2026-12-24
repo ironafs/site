@@ -633,9 +633,8 @@ requests after cutoff and a fresh tag after a valid saved Allow. The
 checker also verifies cookie clearing and keeps analytics off after an
 Allow without a readable grant. A browser refusal can appear in the
 console. A held-scroll case fails if the checker cannot observe the
-attempt carrying that scroll. The withdrawal exit reloads the current
-address and serves inert HTML so Chromium routes the unload hit
-in the control case.
+attempt carrying that scroll, or if the tag uses `fetchLater` or adds a
+frame, which the added policy may not cover.
 
 While the gate is closed, verify on `www` that the browser makes no tag
 request after a US default or Allow, including after reloading with a

@@ -1508,16 +1508,18 @@ async function delayedAnalytics(page, baseURL, {
   const reached = value => routes.filter(url => new URL(url).searchParams.get('value') === value)
     .map(url => new URL(url).pathname.slice(probePath.length)).sort();
   const attempted = (kind, value = 'old') => expect.poll(() => attempts).toContain(kind + ' ' + value);
-  const noSend = async (tagCount = 1) => {
-    await page.waitForTimeout(120);
-    expect(routes).toEqual(Array(tagCount).fill(tagUrl));
+  const noSend = async (wait = 120) => {
+    await page.waitForTimeout(wait);
+    expect(routes).toEqual([tagUrl]);
   };
+  // A busy browser can route the leaving page's beacon well after the next page has loaded.
+  const noExitSend = () => noSend(1000);
   const off = async () => {
     expect(await disabled(page)).toBe(true);
     expect(await page.context().cookies(baseURL)).toEqual([]);
     await expect(page.locator(`script[src="${tagUrl}"]`)).toHaveCount(0);
   };
-  return { routes, documents, loaded, hold, reached, attempted, noSend, off,
+  return { routes, documents, loaded, hold, reached, attempted, noSend, noExitSend, off,
     releaseTag: () => tag.fallback(),
     answerPolicy: () => policy.fulfill({ json: { mode: 'opt-out' } }),
   };
@@ -1604,7 +1606,7 @@ test.describe('analytics withdrawal', () => {
           }
         }
         await gate.attempted('beacon');
-        await gate.noSend();
+        await gate.noExitSend();
         expect(await page.context().cookies(baseURL)).toEqual([]);
         expect(gate.documents).toHaveLength(2);
         if (!inPlace) {
@@ -1659,7 +1661,7 @@ test.describe('analytics withdrawal', () => {
       } else {
         await Promise.all([page.waitForEvent('domcontentloaded'), page.clock.runFor(1000)]);
       }
-      await gate.noSend();
+      await gate.noExitSend();
     });
   }
 
@@ -1754,15 +1756,16 @@ test.describe('analytics withdrawal', () => {
           const viewports = [[390, 844], [844, 390], [180, 640]];
           const overflow = () => notice.evaluate(node => [node, document.documentElement]
             .map(element => element.scrollWidth - element.clientWidth));
-          const initialViewport = page.viewportSize();
           const baseline = [];
           for (const [width, height] of viewports) {
             await page.setViewportSize({ width, height });
             baseline.push(await overflow());
           }
-          await page.setViewportSize(initialViewport);
+          // Too short for the whole notice: the message below the buttons has to be brought into view.
+          await page.setViewportSize({ width: 180, height: 240 });
           await noticeChoice(page, consent.allow);
           await expect(noted(page)).toHaveText(allowNotSaved, { timeout: 800 });
+          await expect(noted(page)).toBeInViewport({ ratio: 0.5 });
           await expect(banner(page).getByText(allowNotSaved, { exact: true })).toHaveCount(1);
           await expect(noticeStatus(page)).toHaveText(consent.notice);
           await expect(policyStatus(page)).toHaveText(allowNotSaved);
@@ -1786,6 +1789,12 @@ test.describe('analytics withdrawal', () => {
         } else {
           await settings(page).click();
           if (action === 'save') await toggle.check();
+          else {
+            // Too short for the whole dialog: with the buttons in view, the status above them is not.
+            await page.setViewportSize({ width: 390, height: 260 });
+            await dialog(page).getByRole('button', { name: consent.allow, exact: true }).scrollIntoViewIfNeeded();
+            await expect(state).not.toBeInViewport();
+          }
           await choose(page, action === 'save' ? consent.save : consent.allow);
           await expect(dialog(page)).toBeVisible({ timeout: 800 });
           await expect(toggle).not.toBeChecked();
@@ -1821,7 +1830,8 @@ test.describe('analytics withdrawal', () => {
       }
       if (action === 'ack') await settings(page).click();
       const allow = onNotice ? () => noticeChoice(page, consent.allow) : () => choose(page, consent.allow);
-      await Promise.all([page.waitForEvent('domcontentloaded'), allow()]);
+      // The tag's start is scheduled at load: the clock must not move before that.
+      await Promise.all([page.waitForEvent('load'), allow()]);
       await gate.attempted('beacon', onNotice ? 'expiry' : 'old');
       await page.clock.runFor(1600);
       await gate.loaded();
@@ -1872,7 +1882,7 @@ test.describe('analytics withdrawal', () => {
       await reloaded;
     }
     await gate.attempted('fetch', 'close');
-    await gate.noSend();
+    await gate.noExitSend();
     await statusIs(page, 'denied');
     await gate.off();
   });
@@ -1889,7 +1899,12 @@ test.describe('analytics withdrawal', () => {
           window.__answered = false;
           new MutationObserver(() => { window.__answered = true; }).observe(node, { childList: true });
         });
-        await gate.answerPolicy();
+        // The site treats a refused check like a "not US" answer, so require the answer itself.
+        const [answered] = await Promise.all([
+          page.waitForEvent('requestfinished', request => new URL(request.url()).pathname === policyPath),
+          gate.answerPolicy(),
+        ]);
+        expect((await answered.response()).ok()).toBe(true);
         await expect.poll(() => page.evaluate(() => window.__answered)).toBe(true);
         await statusIs(page, 'denied');
       }
@@ -1900,6 +1915,15 @@ test.describe('analytics withdrawal', () => {
       expect(await page.evaluate(() => new Promise(resolve => {
         const link = document.querySelector('link[rel="stylesheet"]').cloneNode();
         link.href += '?after-withdrawal';
+        link.onload = () => resolve(true);
+        link.onerror = () => resolve(false);
+        document.head.append(link);
+      }))).toBe(true);
+      // A preload obeys script-src like the script itself, without running the site's code twice.
+      expect(await page.evaluate(() => new Promise(resolve => {
+        const link = document.createElement('link');
+        link.rel = 'modulepreload';
+        link.href = document.querySelector('script[type="module"][src^="/_astro/"]').src + '?after-withdrawal';
         link.onload = () => resolve(true);
         link.onerror = () => resolve(false);
         document.head.append(link);
