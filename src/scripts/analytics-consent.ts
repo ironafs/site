@@ -388,18 +388,23 @@ export function initAnalyticsConsent(doc: Document): void {
     refresh(!blocked);
     if (preferences.open) showChoice();
   };
+  // Kept from the start: the browser can block access to it later.
+  let store: Storage | undefined;
+  try { store = localStorage; } catch { /* storage blocked */ }
   win.addEventListener('storage', event => {
     if (event.key !== choiceKey && event.key !== null) return;
-    try { if (event.storageArea !== localStorage) return; } catch { return; }
+    if (event.storageArea !== store) return;
     sync(true);
   });
   win.addEventListener('pagehide', () => { away = true; cancelStart(); });
   win.addEventListener('pageshow', event => { if (event.persisted) { away = false; sync(); } }, true);
-  win.addEventListener('visibilitychange', () => {
-    if (doc.hidden) return;
-    if (away) sync();
+  // A tab can return before its storage event arrives: look for a refusal before the tag hears of the return.
+  // Only a return from pagehide may bring a grant back.
+  const returned = () => {
+    if ((away && !doc.hidden) || readChoice()?.value === 'denied') sync();
     else refresh();
-  }, true);
+  };
+  for (const type of ['visibilitychange', 'prerenderingchange', 'resume']) win.addEventListener(type, returned, true);
   refresh();
   if (!gpc && choice === null) {
     Promise.resolve().then(() => fetch(policyPath, {

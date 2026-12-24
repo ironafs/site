@@ -1527,7 +1527,7 @@ async function delayedAnalytics(page, baseURL, {
 
 const withdraw = async (page, action, reload) => {
   if (action === 'notice') await noticeChoice(page, consent.decline);
-  else if (action === 'tab') await otherTab(page, denial, { reload });
+  else if (action.startsWith('tab')) await otherTab(page, denial, { reload });
   else if (action === 'Save off') {
     await settings(page).click();
     await dialog(page).getByRole('switch').uncheck();
@@ -1544,10 +1544,12 @@ test.describe('analytics withdrawal', () => {
     ['saved withdrawal blocks delayed GA sends', [
       { action: 'notice', initial: 'US' }, { action: 'dialog' }, { action: 'Save off' }, { action: 'tab' },
       { action: 'restore pageshow', lifecycle: 'pageshow' }, { action: 'restore visibility', lifecycle: 'visibilitychange' },
+      { action: 'background tab', lifecycle: 'visibilitychange' }, { action: 'prerender', lifecycle: 'prerenderingchange' },
+      { action: 'thaw', lifecycle: 'resume' },
       { action: 'GPC', lifecycle: 'visibilitychange' },
     ]],
     ['unsaved withdrawal blocks delayed GA sends in place', [
-      { action: 'dialog', unsaved: true }, { action: 'tab', reads: 'once' },
+      { action: 'dialog', unsaved: true }, { action: 'tab', reads: 'once' }, { action: 'tab, storage blocked' },
       { action: 'expiry' }, { action: 'GPC', unsaved: true, reads: 'blocked', lifecycle: 'visibilitychange' },
     ]],
   ];
@@ -1557,8 +1559,10 @@ test.describe('analytics withdrawal', () => {
         const gate = await delayedAnalytics(page, baseURL, { initial });
         const inPlace = title.startsWith('unsaved');
         const restoring = action.startsWith('restore');
-        if (restoring) {
-          await hide(page);
+        const returning = restoring || ['background tab', 'prerender', 'thaw'].includes(action);
+        if (returning) {
+          if (restoring) await hide(page);
+          if (action === 'background tab') await page.evaluate(() => window.__hide(true));
           await change(page, denial);
         }
         if (action === 'expiry') await page.clock.runFor(await remainingGrant(page) - 100);
@@ -1570,14 +1574,18 @@ test.describe('analytics withdrawal', () => {
           }, { capture: true, once: type === 'pageshow' });
         }, lifecycle);
         if (unsaved || reads) await storageMode(page, { failWrites: !!unsaved, ...(reads && { reads }) });
+        if (action === 'tab, storage blocked') await page.evaluate(() => {
+          Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('blocked', 'SecurityError'); } });
+        });
         const immediate = !inPlace && action !== 'notice';
         if (action === 'expiry') await page.clock.runFor(100);
         else if (action === 'GPC') {
           await storageMode(page, { gpc: true });
           await page.evaluate(() => window.__hide(false));
-        } else if (restoring) {
+        } else if (returning) {
           if (lifecycle === 'pageshow') await restore(page);
-          else await page.evaluate(() => window.__hide(false));
+          else if (lifecycle === 'visibilitychange') await page.evaluate(() => window.__hide(false));
+          else await page.evaluate(type => document.dispatchEvent(new Event(type, { bubbles: true })), lifecycle);
         } else await withdraw(page, action, immediate);
         if (lifecycle) {
           await gate.attempted('fetch', 'return');
@@ -1654,6 +1662,7 @@ test.describe('analytics withdrawal', () => {
       await gate.attempted('script', 'late');
       await gate.noSend();
       await gate.off();
+      await gate.hold('late');
       if (blocked) {
         await page.clock.runFor(1100);
         expect(gate.documents).toHaveLength(1);
@@ -1661,6 +1670,7 @@ test.describe('analytics withdrawal', () => {
       } else {
         await Promise.all([page.waitForEvent('domcontentloaded'), page.clock.runFor(1000)]);
       }
+      await gate.attempted('beacon', 'late');
       await gate.noExitSend();
     });
   }

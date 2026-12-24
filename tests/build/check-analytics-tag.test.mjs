@@ -31,8 +31,9 @@ for (const type of ['image', 'script']) {
 
 test('held scroll must appear in an old-document off-phase attempt, in the query or a batch row', () => {
   const document = 'old-document';
-  const query = collect({ dl: privacy.address, en: 'scroll', 'epn.percent_scrolled': '90' });
-  const batch = collect({ dl: privacy.address }, [
+  const dt = 'withdrawal-old-page';
+  const query = collect({ dl: privacy.address, dt, en: 'scroll', 'epn.percent_scrolled': '90' });
+  const batch = collect({ dl: privacy.address, dt }, [
     { en: 'scroll', 'epn.percent_scrolled': '90' },
     { en: 'page_view', dl: trademarks.address },
   ]);
@@ -43,7 +44,11 @@ test('held scroll must appear in an old-document off-phase attempt, in the query
     assert.match(heldEventFailure([{ ...attempt, document: 'fresh' }], document, privacy.address), /^INCONCLUSIVE/);
     assert.match(heldEventFailure([attempt], document, trademarks.address), /^INCONCLUSIVE/);
   }
-  const view = { ...collect({ dl: privacy.address, en: 'page_view' }), document, phase: 'off' };
+  const old = { ...query, document, phase: 'off' };
+  const copy = { ...old, url: old.url.replace(collectors[0], 'https://www.google.com') };
+  const untitled = { ...old, url: old.url.replace('&dt=' + dt, '') };
+  for (const attempt of [copy, untitled]) assert.match(heldEventFailure([attempt], document, privacy.address), /^INCONCLUSIVE/);
+  const view = { ...collect({ dl: privacy.address, dt, en: 'page_view' }), document, phase: 'off' };
   assert.match(heldEventFailure([view], document, privacy.address), /^INCONCLUSIVE/);
   assert.match(heldEventFailure([], document, privacy.address), /^INCONCLUSIVE/);
 });

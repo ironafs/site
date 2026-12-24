@@ -317,14 +317,17 @@ response header.
 It restricts connections and scripts to the site's origin and images to
 the site's origin or data URLs. The regional check and site assets can
 still load. The browser may report a refused analytics attempt in the
-console.
+console. A Content Security Policy does not cover page navigation,
+preconnections or WebRTC.
 
 The page cancels any pending tag start, sets the disable flag, clears
 analytics cookies, removes the tag and queues a denial when a tag was
 present. A readable saved denial reloads the page if the tag was removed.
 Declining from the notice shows a one-second acknowledgement before
-that reload. If the browser reports that the denial was not saved,
-analytics stays off in the current page. Grant expiry also stops analytics when the US default
+that reload. Without a readable denial the page stays open with analytics
+off. If the browser dropped the denial without an error and still holds
+an older grant, that grant applies again after a return from the
+browser's history or a change in another tab. Grant expiry also stops analytics when the US default
 does not apply.
 
 After the policy is added, Allow starts a fresh page and tag queue only

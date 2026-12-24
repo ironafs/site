@@ -633,8 +633,8 @@ requests after cutoff and a fresh tag after a valid saved Allow. The
 checker also verifies cookie clearing and keeps analytics off after an
 Allow without a readable grant. A browser refusal can appear in the
 console. A held-scroll case fails if the checker cannot observe the
-attempt carrying that scroll, or if the tag uses `fetchLater` or adds a
-frame, which the added policy may not cover.
+attempt carrying that scroll. Every withdrawal case fails if the tag uses
+`fetchLater` or adds a frame, which the added policy may not cover.
 
 While the gate is closed, verify on `www` that the browser makes no tag
 request after a US default or Allow, including after reloading with a
@@ -663,7 +663,8 @@ For a run on `www` that does not pass, act on what it reports.
 
 Google's tag sometimes sends a health report to
 `https://www.googletagmanager.com/a` or `/td`. The checker reports it as
-`EXTERNAL_REQUEST` and still searches it for the test values.
+`EXTERNAL_REQUEST`. In the US default and Allow modes it still searches
+the report for the test values.
 
 On the candidate, stop on a withdrawal failure, unclean page fields
 or analytics activity before Allow. For other failures in the US

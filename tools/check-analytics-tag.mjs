@@ -233,11 +233,10 @@ function isCollection(url) {
   return collectors.includes(url.origin) && url.pathname === '/g/collect';
 }
 
-function launchProbe(hostname, bfcache = false) {
+function launchProbe(hostname) {
   return chromium.launch({
     chromiumSandbox: true,
     args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE ' + hostname],
-    ...(bfcache && { ignoreDefaultArgs: ['--disable-back-forward-cache'] }),
   });
 }
 
@@ -558,12 +557,13 @@ function hitEvents(record, validOnly = false) {
 }
 
 function isHeldScroll(record, address) {
-  return hitEvents(record, true).some(event => event.name === 'scroll' && event.address === address
+  return hitEvents(record, true).some(event => event.name === 'scroll' && event.address === address && event.title === oldValue
     && (event.percent === null || event.percent === '90'));
 }
 
 export function heldEventFailure(attempts, document, address) {
-  return attempts.some(attempt => attempt.document === document && attempt.phase === 'off'
+  // The header policy refuses the copy to www.google.com anyway, so it proves nothing about the cutoff.
+  return attempts.some(attempt => attempt.document === document && attempt.phase === 'off' && isCollection(new URL(attempt.url))
     && isHeldScroll(attempt, address)) ? null : 'INCONCLUSIVE no post-cutoff attempt carried the held scroll';
 }
 
@@ -576,13 +576,13 @@ const withdrawalCases = [
   { action: 'restore-pageshow', stages: ['held'], reload: 'immediate' },
   { action: 'restore-visible', stages: ['held'], reload: 'immediate' },
   { action: 'gpc', stages: ['held'], reload: 'immediate' },
-  { action: 'expiry', stages: ['held'], expires: true },
+  { action: 'expiry', stages: ['held', 'download'], expires: true },
   { action: 'blocked-decline', stages: ['held', 'download'], failWrites: true },
-  { action: 'unreadable-tab', stages: ['held'], failReads: true },
+  { action: 'unreadable-tab', stages: ['held', 'download'], failReads: true },
   { action: 'blocked-gpc', stages: ['held', 'before', 'download'], failReads: true, failWrites: true },
   { action: 'startup-gpc', stages: ['before'], startup: true },
   { action: 'expiry-us-default', stages: ['held'], expires: true, control: 'timer' },
-  { action: 'saved-allow', stages: ['held'], reload: 'ack', allow: 'saved' },
+  { action: 'saved-allow', stages: ['held'], allow: 'saved' },
   { action: 'unsaved-allow', stages: ['held'], failWrites: true, allow: 'unsaved' },
   { action: 'control-timer', stages: ['held'], control: 'timer' },
   { action: 'control-exit', stages: ['held'], control: 'exit' },
@@ -621,6 +621,7 @@ function instrumentWithdrawal({ choiceKey, tagUrl, exitPath, heldLoadPath, stage
       checked: document.querySelector('[data-analytics-toggle]')?.checked,
     }),
     integrity: () => window.fetch === observedFetch && navigator.sendBeacon === observedBeacon
+      && window.fetchLater === observedFetchLater
       && Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')?.set === observedCookie,
   };
   if (startup) state.cut();
@@ -662,7 +663,8 @@ function instrumentWithdrawal({ choiceKey, tagUrl, exitPath, heldLoadPath, stage
   document.addEventListener('click', event => {
     if (event.target.closest?.('[data-notice-decline],[data-analytics-decline],[data-analytics-save]')) state.cut();
     if (phase === 'off' && event.target.closest?.('[data-notice-allow],[data-analytics-allow]')) {
-      if (action === 'saved-allow') phase = 'fresh';
+      // Only the document that a saved Allow opens may collect again.
+      if (!state.failWrites) sessionStorage.setItem(phaseKey, 'fresh');
       log('allow');
     }
   }, true);
@@ -713,10 +715,11 @@ function instrumentWithdrawal({ choiceKey, tagUrl, exitPath, heldLoadPath, stage
     });
   }
   const { fetchLater } = window;
-  if (fetchLater) window.fetchLater = function () {
+  const observedFetchLater = fetchLater && function () {
     log('fetch-later');
     return fetchLater.apply(this, arguments);
   };
+  if (fetchLater) window.fetchLater = observedFetchLater;
   const xhr = new WeakMap();
   const { open, send } = XMLHttpRequest.prototype;
   XMLHttpRequest.prototype.open = function (method, url) {
@@ -926,7 +929,8 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
   const reload = stage !== 'before' ? scenario.reload : undefined;
   const address = origin + '/privacy/';
   const exit = origin + exitPath;
-  const links = [outbound, origin + download];
+  const links = [];
+  const offStatus = allow === 'unsaved' ? 'allowNotSaved' : expires ? 'undecided' : action.endsWith('gpc') ? 'gpc' : 'denied';
   const failures = new Set();
   const timeline = [];
   const start = Date.now();
@@ -1024,8 +1028,12 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
     const scrollHits = () => pageHits().filter(record => isHeldScroll(record, address));
     const viewCount = () => pageHits().flatMap(hitEvents).filter(entry => entry.name === 'page_view').length;
     const cookies = async () => (await context.cookies()).filter(cookie => isAnalyticsCookie(cookie.name));
-    const checkOff = async (expectQueue, ...statuses) => {
-      await status(...statuses);
+    const sendEvent = () => page.evaluate(name => {
+      function gtag(..._args) { window.dataLayer.push(arguments); }
+      gtag('event', name);
+    }, newValue);
+    const checkOff = async (expectQueue, key) => {
+      await status(key);
       const state = await snapshot();
       check(state?.disabled === true && !state.tag && state.queue === expectQueue, 'Expected disabled flag, tag removal and queue state');
       check(state?.cookies.length === 0 && (await cookies()).length === 0, 'Analytics cookies remained after withdrawal');
@@ -1105,12 +1113,12 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
       await waitForProbe(() => !!event('cutoff'), 'No causal cutoff was observed');
       if (stage === 'before') {
         if (!startup) {
-          await status(action.endsWith('gpc') ? 'gpc' : 'denied');
+          await status(offStatus);
           holdLoad.resolve();
         }
         await page.waitForLoadState('load');
         await delay(1700);
-        await checkOff(false, 'denied', 'undecided', 'gpc');
+        await checkOff(false, offStatus);
         check(tags.length === 0 && (await snapshot()).documentId === old, 'Before-insertion withdrawal started or reloaded the tag');
         if (startup) check(policyCount === 0, 'Startup GPC requested the regional policy');
       } else {
@@ -1131,32 +1139,31 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
           }
           if (observed.snapshot().document !== old) await checkOff(false, 'denied');
           await delay(2000);
-        } else {
+        } else if (allow !== 'saved') {
           if (allow === 'unsaved') {
             await settings();
             await click('[data-analytics-allow]');
             const state = await snapshot();
             check(state.status === consent.status.allowNotSaved && state.dialog && !state.checked, 'Failed Allow did not stay off and show its message');
+            await sendEvent();
           }
           await delay(7000);
           check((await snapshot()).documentId === old, 'Withdrawal unexpectedly reloaded');
-          await checkOff(true, allow === 'unsaved' ? 'allowNotSaved' : 'denied', 'undecided', 'gpc');
+          await checkOff(true, offStatus);
         }
-        if (allow === 'saved' && observed.snapshot().document !== old) {
-          const deniedDocument = (await snapshot()).documentId;
-          await settings();
+        if (allow) {
+          // Allow in the sealed document: during the acknowledgement, or after an Allow that could not be saved.
+          if (allow === 'saved') await settings();
+          else await page.evaluate(() => { window.analyticsWithdrawalState.failWrites = false; });
           await click('[data-analytics-allow]');
+          await waitForProbe(() => observed.snapshot().document !== old && observed.snapshot().phase === 'fresh',
+            'Saved Allow did not open a fresh document');
+          fresh = observed.snapshot().document;
           await status('granted');
-          await tagExecuted(deniedDocument);
-          fresh = deniedDocument;
-          check(observed.snapshot().document === fresh && observed.snapshot().phase === 'fresh',
-            'Saved Allow did not start the tag in the denied document');
+          await tagExecuted(fresh);
           const granted = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), choiceKey);
           check(granted?.value === 'granted' && granted.expires > Date.now(), 'Allow did not leave a readable grant');
-          await page.evaluate(name => {
-            function gtag(..._args) { window.dataLayer.push(arguments); }
-            gtag('event', name);
-          }, newValue);
+          await sendEvent();
           await waitForProbe(() => pageHits().some(hit => hitEvents(hit).some(entry => entry.name === newValue)),
             'New event did not arrive after Allow');
           const expectedNames = expectedCookies(new URL(origin).hostname).names;
@@ -1219,19 +1226,16 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
         const freshEvents = active.filter(record => record.document === fresh).flatMap(hitEvents);
         check(freshEvents.some(entry => entry.name === newValue) && freshEvents.filter(entry => entry.name === 'page_view').length === 1,
           'Fresh document did not send the new event and a single view');
-        check(freshEvents.every(entry => entry.title !== oldValue), 'Old value appeared in the fresh document');
+        check(freshEvents.every(entry => entry.title && entry.title !== oldValue), 'Old or untitled value appeared in the fresh document');
       }
     }
   }
-  const nativeRestore = observed && [...observed.documents.values()].some(document =>
-    document.events.some(event => event.kind === 'pageshow' && event.trusted && event.persisted));
   return { name: action + '/' + stage, failures, timeline, start,
-    success: control ? 'held scroll reached the ' + control + ' route'
-      : 'zero post-cutoff requests' + (nativeRestore ? ', native BFCache return observed' : '') };
+    success: control ? 'held scroll reached the ' + control + ' route' : 'zero post-cutoff requests' };
 }
 
 async function probeWithdrawal(target, revision, bytes) {
-  const browser = await launchProbe(target.hostname, true);
+  const browser = await launchProbe(target.hostname);
   try {
     const digest = createHash('sha256').update(bytes).digest('hex');
     console.log(revision, 'Chromium', browser.version(), new Date().toISOString(), 'withdrawal', target.origin, 'tag SHA-256', digest);
