@@ -267,7 +267,8 @@ function reconcileRequests(capture, links, exempt = () => false) {
     const error = request.failure()?.errorText;
     const probeLink = request.isNavigationRequest() && links.includes(request.url());
     if (error === 'net::ERR_ABORTED' && (probeLink || answeredPosts.has(request))) continue;
-    failures.push('REQUEST_FAILED ' + new URL(request.url()).pathname + ' ' + error);
+    const { origin, pathname } = new URL(request.url());
+    failures.push('REQUEST_FAILED ' + origin + pathname + ' ' + error);
   }
   for (const request of new Set([...requests, ...routed])) {
     if (!exempt(request) && requests.has(request) !== routed.has(request)) failures.push(captureMismatch(request.url()));
@@ -604,6 +605,7 @@ function instrumentWithdrawal({ choiceKey, tagUrl, exitPath, heldLoadPath, stage
   addEventListener('pagehide', event => {
     log('pagehide', { persisted: event.persisted, trusted: event.isTrusted, ...inspect?.() });
   }, true);
+  addEventListener('beforeunload', event => log('beforeunload', { trusted: event.isTrusted }), true);
   addEventListener('pageshow', event => log('pageshow', { persisted: event.persisted, trusted: event.isTrusted }), true);
   if (phase === 'exit') return;
 
@@ -1161,9 +1163,9 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
           await waitForProbe(() => observed.snapshot().document !== old && observed.snapshot().phase === 'fresh',
             'Saved Allow did not open a fresh document');
           fresh = observed.snapshot().document;
-          // Decline's own reload comes after one second: an earlier departure is Allow's.
-          const departure = events().find(entry => entry.kind === 'pagehide' && entry.trusted);
-          if (allow === 'saved') check(departure?.at - event('cutoff').at < 950, 'INCONCLUSIVE the reload may be the acknowledgement\'s own');
+          // Decline's own reload starts after one second: an earlier start is Allow's, however slow the response.
+          const reloadStart = events().find(entry => entry.kind === 'beforeunload' && entry.trusted && entry.phase === 'off');
+          if (allow === 'saved') check(reloadStart?.at >= event('allow')?.at && reloadStart.at - event('cutoff').at < 950, 'INCONCLUSIVE the reload may be the acknowledgement\'s own');
           await status('granted');
           await tagExecuted(fresh);
           const granted = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), choiceKey);

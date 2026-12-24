@@ -147,6 +147,7 @@ export function initAnalyticsConsent(doc: Document): void {
   type Start = { cancel?: () => void };
   let pending: Start | undefined;
   let away = false;
+  let reloading = false;
   const cancelStart = () => {
     const old = pending;
     pending = undefined;
@@ -161,6 +162,7 @@ export function initAnalyticsConsent(doc: Document): void {
       policy.content = "connect-src 'self'; img-src 'self' data:; script-src 'self'";
       doc.head.append(policy);
       sealed = true;
+      policyPending = false; // the regional default cannot apply here any more
     }
   };
   const schedule = () => {
@@ -228,6 +230,7 @@ export function initAnalyticsConsent(doc: Document): void {
     }
 
     if (!enabled()) {
+      reloading = false;
       seal();
       clearCookies(cookies.domains, cookies.clearsWhenDisabled);
       if (tag?.isConnected) {
@@ -265,13 +268,17 @@ export function initAnalyticsConsent(doc: Document): void {
     if (enabled()) {
       if (away || !canLoadTag(location.hostname)) return;
       if (!tag) schedule();
-      else if (!tag.isConnected && reloadGrant) location.reload();
+      else if (!tag.isConnected && reloadGrant && !reloading) {
+        // One reload for each grant: a later refresh must not restart it while the server is still answering.
+        reloading = true;
+        location.reload();
+      }
     }
   };
 
   const choose = (value: Choice['value']) => {
     const fromNotice = !preferences.open && !notice.hidden;
-    allowNotSaved = noticeAllowNotSaved = false;
+    allowNotSaved = noticeAllowNotSaved = reloading = false;
     gpc = readGpc();
     choice = value === 'granted' && !gpc ? { value, expires: Date.now() + grantLifetime } : { value: 'denied' };
     if (choice.value === 'denied') seal();
@@ -396,10 +403,11 @@ export function initAnalyticsConsent(doc: Document): void {
     if (event.key !== choiceKey && event.key !== null) return;
     try { if (event.storageArea !== (store ??= localStorage)) return; } catch { return; }
     sync(true);
-  });
+  }, true);
   // Before the tag's own handler: the choice may have changed or expired without this page hearing of it yet.
   win.addEventListener('pagehide', () => {
     away = true;
+    reloading = false;
     cancelStart();
     if (choice?.value !== 'denied') reconcile(readChoice());
     refresh(false);

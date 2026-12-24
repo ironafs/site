@@ -1480,8 +1480,11 @@ async function delayedAnalytics(page, baseURL, {
   page.on('domcontentloaded', () => documents.push(page.url()));
   const pageCookies = [];
   page.on('response', response => {
-    const state = response.headers()['x-test-cookie'];
-    if (state && response.request().isNavigationRequest()) pageCookies.push(state);
+    const request = response.request();
+    // Keep a missing report too, so an earlier page's answer cannot stand in for it.
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      pageCookies.push(response.headers()['x-test-cookie'] ?? null);
+    }
   });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   if (path === '/') await returnVisit(page);
@@ -1701,9 +1704,19 @@ test.describe('analytics withdrawal', () => {
       await gate.hold();
       await page.clock.runFor(100);
       await expect.poll(() => gate.reached('old')).toEqual(['fetch', 'image', 'script']);
-      await page.goto('/robots.txt');
-      await gate.attempted('beacon');
-      await expect.poll(() => gate.reached('old')).toEqual(['beacon', 'fetch', 'image', 'script']);
+      // On a busy machine Playwright can miss a beacon sent while the page is left: leave again until it routes one.
+      await expect(async () => {
+        if (page.url().endsWith('/robots.txt')) {
+          await page.goto('/privacy/');
+          await page.clock.runFor(1600);
+          await gate.loaded();
+          await gate.hold();
+        }
+        await page.goto('/robots.txt');
+        await gate.attempted('beacon');
+        await expect.poll(() => gate.reached('old'), { timeout: 2000 }).toContain('beacon');
+      }).toPass({ timeout: 30000 });
+      expect([...new Set(gate.reached('old'))]).toEqual(['beacon', 'fetch', 'image', 'script']);
       await page.goto('/privacy/');
       expect(gate.pageCookies.at(-1)).toBe('other');
     });
@@ -1921,6 +1934,51 @@ test.describe('analytics withdrawal', () => {
     });
   }
 
+  test('Allow during the acknowledgement reloads once when the server is slow', async ({ page, baseURL }) => {
+    const gate = await delayedAnalytics(page, baseURL, { initial: 'US' });
+    await noticeChoice(page, consent.decline);
+    await expect(noted(page)).toHaveText(consent.noted);
+    await gate.off();
+    const reloads = [];
+    await page.route('**/privacy/', route => { reloads.push(route); });
+    // Playwright cannot run code in a page whose navigation is pending: another tab's write makes the page refresh again.
+    await page.evaluate(() => window.addEventListener('storage', () => console.log('refreshed again')));
+    await settings(page).click();
+    const allowed = choose(page, consent.allow);
+    await expect.poll(() => reloads.length).toBe(1);
+    // Opened only now: Chromium stalls clicks in a background tab.
+    const other = await page.context().newPage();
+    await other.goto(baseURL + '/robots.txt');
+    await Promise.all([
+      page.waitForEvent('console', message => message.text() === 'refreshed again'),
+      change(other, grant()),
+    ]);
+    await page.waitForTimeout(300);
+    expect(reloads).toHaveLength(1);
+    await Promise.all([page.waitForEvent('load'), reloads[0].continue(), allowed]);
+    await page.clock.runFor(1600);
+    await gate.loaded();
+    expect(gate.documents).toHaveLength(2);
+  });
+
+  test('a stopped reload starts again after a new grant in another tab', async ({ page, baseURL }) => {
+    const gate = await delayedAnalytics(page, baseURL, { initial: 'US' });
+    await noticeChoice(page, consent.decline);
+    await expect(noted(page)).toHaveText(consent.noted);
+    let stopped = 0;
+    await page.route('**/privacy/', route => { stopped += 1; return route.abort('aborted'); });
+    await settings(page).click();
+    await choose(page, consent.allow);
+    await expect.poll(() => stopped).toBe(1);
+    await gate.off();
+    await otherTab(page, denial);
+    await page.unroute('**/privacy/');
+    await Promise.all([page.waitForEvent('load'), otherTab(page, grant(), { reload: true })]);
+    await page.clock.runFor(1600);
+    await gate.loaded();
+    expect(gate.documents).toHaveLength(2);
+  });
+
   test('failed Allow seals a newly discovered denial before focus changes', async ({ page, baseURL }) => {
     const gate = await delayedAnalytics(page, baseURL);
     const focus = [];
@@ -1959,6 +2017,21 @@ test.describe('analytics withdrawal', () => {
     await gate.noExitSend();
     await statusIs(page, 'denied');
     await gate.off();
+  });
+
+  test('a grant removed before the regional answer leaves analytics off without a pending status', async ({ page, baseURL }) => {
+    const gate = await delayedAnalytics(page, baseURL, { initial: 'pending', pendingPolicy: true });
+    await otherTab(page, 'remove');
+    await statusIs(page, 'undecided');
+    await expect(noticeStatus(page)).toHaveText(consent.notice);
+    await Promise.all([
+      page.waitForEvent('requestfinished', request => new URL(request.url()).pathname === policyPath),
+      gate.answerPolicy(),
+    ]);
+    await page.clock.runFor(1600);
+    await statusIs(page, 'undecided');
+    await gate.off();
+    expect(gate.documents).toHaveLength(1);
   });
 
   for (const path of ['/', '/privacy/', '/trademarks/', '/withdrawal-missing/']) {

@@ -642,21 +642,22 @@ saved grant. Resume the manual tag check when the gate reopens.
 
 For a run on `www` that does not pass, act on what it reports.
 
-- Stop on a withdrawal failure. An escaped request, recreated analytics
-  cookie, broken site request or failed valid saved Allow requires
-  recovery. Promote an owner-approved version that passes all three
-  modes or has the production host gate closed. Use the corrective
-  host-gate deploy when no eligible version can be promoted.
+- In withdrawal mode, any failure requires recovery, except the
+  [results that a repeat can clear](#withdrawal-results-that-a-repeat-can-clear).
+  Promote an owner-approved version that passes all three modes or has
+  the production host gate closed. Use the corrective host-gate deploy
+  when no eligible version can be promoted.
 - For `UNCLEAN_PAGE_FIELDS`, enable the
   [emergency policy block](#emergency-policy-block) immediately.
 - For `Analytics activity before Allow`, go straight to the corrective
   deploy that closes the production host gate. The policy block stops
   only the US default. If the run also reports `UNCLEAN_PAGE_FIELDS`, do
   both.
-- For any other failure, or a run that stops early, run the same mode
-  twice more. Two passes clear it. Otherwise the page fields are
-  unverified, so enable the emergency policy block. If only event counts
-  are wrong, investigate tag and stream changes instead of blocking.
+- For any other failure in the US default or Allow mode, or a run there
+  that stops early, run the same mode twice more. Two passes clear it.
+  Otherwise the page fields are unverified, so enable the emergency
+  policy block. If only event counts are wrong, investigate tag and
+  stream changes instead of blocking.
   A block enabled only for unverified fields can be lifted without a
   corrective deploy once the cause is recorded with the run evidence, the
   mode that failed passes twice in a row and the other modes pass once.
@@ -681,6 +682,23 @@ connection path before and after the checks. Check the live regional
 answer separately as in S4.
 For scheduled checks and other runs, record the same evidence in a
 comment on [#59](https://github.com/ironafs/site/issues/59).
+
+##### Withdrawal results that a repeat can clear
+
+Run withdrawal mode twice more only when it reports nothing except:
+
+- a health report: `EXTERNAL_REQUEST` for one of the two addresses above,
+  with its matching `REQUEST_FAILED` for the same address. The timeline
+  must show every such request while analytics was on
+- a result marked `INCONCLUSIVE`
+
+The timeline must also show that no request left a page where analytics
+was off. Blocked attempts there are expected. A run that ends with an
+error before it prints the line with the revision and tag digest has
+started no case; it can be repeated in the same way.
+
+If the timeline does not settle this, or either repeat does not pass,
+treat the result as a withdrawal failure.
 
 ## Production recovery
 

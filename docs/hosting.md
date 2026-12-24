@@ -325,7 +325,8 @@ analytics cookies, removes the tag and queues a denial when a tag was
 present. A readable saved denial reloads the page if the tag was removed.
 Declining from the notice shows a one-second acknowledgement before
 that reload. Without a readable denial the page stays open with analytics
-off. If the browser dropped the denial without an error and still holds
+off. So does a page that finds the refusal only as it is left, if the
+browser later restores it. If the browser dropped the denial without an error and still holds
 an older grant, that grant applies again after a return from the
 browser's history or a change in another tab. Grant expiry also stops analytics when the US default
 does not apply.

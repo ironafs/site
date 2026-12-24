@@ -1,9 +1,11 @@
 import { defineConfig } from '@playwright/test';
 
 const port = Number(process.env.PORT || 4321);
+// A request that Playwright's router misses, such as one sent while a page is left, must not leave the machine.
+const offline = 'MAP * ~NOTFOUND, EXCLUDE 127.0.0.1';
 const chromium = {
   browserName: 'chromium',
-  launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] },
+  launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--no-proxy-server', '--host-resolver-rules=' + offline] },
 };
 const testIgnore = ['cookie-hosts.spec.mjs'];
 
@@ -36,7 +38,7 @@ export default defineConfig({
       use: {
         ...chromium,
         viewport: { width: 1440, height: 900 },
-        launchOptions: { args: [...chromium.launchOptions.args, '--no-proxy-server', '--host-resolver-rules=MAP *.ironafs.org 127.0.0.1'] },
+        launchOptions: { args: [...chromium.launchOptions.args, '--host-resolver-rules=MAP *.ironafs.org 127.0.0.1, ' + offline] },
       },
     },
   ],
