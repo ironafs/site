@@ -685,7 +685,8 @@ comment on [#59](https://github.com/ironafs/site/issues/59).
 
 ##### Withdrawal results that a repeat can clear
 
-Run withdrawal mode twice more only when it reports nothing except:
+Run withdrawal mode twice more only when every failed case reports
+nothing except:
 
 - a health report: `EXTERNAL_REQUEST` for one of the two addresses above,
   with its matching `REQUEST_FAILED` for the same address. The timeline
@@ -693,12 +694,19 @@ Run withdrawal mode twice more only when it reports nothing except:
 - a result marked `INCONCLUSIVE`
 
 The timeline must also show that no request left a page where analytics
-was off. Blocked attempts there are expected. A run that ends with an
-error before it prints the line with the revision and tag digest has
-started no case; it can be repeated in the same way.
+was off. Blocked attempts there are expected.
 
-If the timeline does not settle this, or either repeat does not pass,
-treat the result as a withdrawal failure.
+A failed case is cleared when the same case passes in both further runs.
+Another case may fail in those runs only with a result from this list,
+and needs its own two passes in later runs. A health report can appear in
+any case, so a whole run without one is not required: withdrawal mode
+passes once every case has passed or been cleared.
+
+A run that ends with an error before it prints the line with the revision
+and tag digest has started no case; it can be repeated in the same way.
+
+If the timeline does not settle this, or the same case fails again, treat
+the result as a withdrawal failure.
 
 ## Production recovery
 
