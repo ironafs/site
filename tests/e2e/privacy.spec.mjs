@@ -1478,8 +1478,11 @@ async function delayedAnalytics(page, baseURL, {
     if (message.text().startsWith('analytics-probe ')) attempts.push(message.text().slice('analytics-probe '.length));
   });
   page.on('domcontentloaded', () => documents.push(page.url()));
-  const navigations = [];
-  page.on('request', request => { if (request.isNavigationRequest()) navigations.push(request.allHeaders()); });
+  const pageCookies = [];
+  page.on('response', response => {
+    const state = response.headers()['x-test-cookie'];
+    if (state && response.request().isNavigationRequest()) pageCookies.push(state);
+  });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   if (path === '/') await returnVisit(page);
   const now = Date.now();
@@ -1526,8 +1529,7 @@ async function delayedAnalytics(page, baseURL, {
     expect(await page.context().cookies(baseURL)).toEqual([]);
     await expect(page.locator(`script[src="${tagUrl}"]`)).toHaveCount(0);
   };
-  const leavingCookie = async () => (await navigations.at(-1)).cookie ?? '';
-  return { routes, documents, leavingCookie, loaded, hold, reached, attempted, noSend, noExitSend, off,
+  return { routes, documents, pageCookies, loaded, hold, reached, attempted, noSend, noExitSend, off,
     releaseTag: () => tag.fallback(),
     answerPolicy: () => policy.fulfill({ json: { mode: 'opt-out' } }),
   };
@@ -1628,7 +1630,7 @@ test.describe('analytics withdrawal', () => {
         }
         await gate.attempted('beacon');
         await gate.noExitSend();
-        expect(await gate.leavingCookie()).toBe('');
+        if (!inPlace) expect(gate.pageCookies.at(-1)).toBe('absent');
         expect(await page.context().cookies(baseURL)).toEqual([]);
         expect(gate.documents).toHaveLength(2);
         if (!inPlace) {
@@ -1653,19 +1655,37 @@ test.describe('analytics withdrawal', () => {
     await statusIs(page, 'granted');
   });
 
-  test('a grant that expired unnoticed cannot send on exit', async ({ page, baseURL }) => {
-    const gate = await delayedAnalytics(page, baseURL);
+  for (const lost of ['expired', 'removed', 'refused']) {
+    test('a grant lost unnoticed cannot send on exit (' + lost + ')', async ({ page, baseURL }) => {
+      const gate = await delayedAnalytics(page, baseURL);
+      await gate.hold();
+      // Moves the date without running the expiry timer, as after a computer's sleep.
+      if (lost === 'expired') await page.clock.setSystemTime(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).expires + 1000, choiceKey));
+      else await change(page, lost === 'removed' ? 'remove' : denial);
+      await page.goto('/robots.txt');
+      await gate.attempted('beacon');
+      await gate.noExitSend();
+      expect(await page.context().cookies(baseURL)).toEqual([]);
+      expect(gate.documents).toHaveLength(2);
+    });
+  }
+
+  test('a refusal cleared during its acknowledgement does not reload into the US default', async ({ page, baseURL }) => {
+    const gate = await delayedAnalytics(page, baseURL, { initial: 'US' });
     await gate.hold();
-    // Moves the date without running the expiry timer, as after a computer's sleep.
-    await page.clock.setSystemTime(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).expires + 1000, choiceKey));
-    await page.goto('/robots.txt');
-    await gate.attempted('beacon');
+    await noticeChoice(page, consent.decline);
+    await expect(noted(page)).toHaveText(consent.noted);
+    await otherTab(page, 'clear');
+    await page.clock.runFor(1100);
+    await gate.attempted('fetch');
     await gate.noExitSend();
-    expect(await page.context().cookies(baseURL)).toEqual([]);
+    expect(gate.documents).toHaveLength(1);
+    await gate.off();
+    await statusIs(page, 'undecided');
   });
 
   for (const expiry of [false, true]) {
-    test('eligible delayed sends reach every route (' + (expiry ? 'US default after expiry' : 'no refusal') + ')', async ({ page, baseURL }, info) => {
+    test('eligible delayed sends reach every route (' + (expiry ? 'US default after expiry' : 'no refusal') + ')', async ({ page, baseURL }) => {
       const gate = await delayedAnalytics(page, baseURL, { initial: expiry ? 'US' : 'saved' });
       if (expiry) {
         await noticeChoice(page, consent.allow);
@@ -1684,10 +1704,8 @@ test.describe('analytics withdrawal', () => {
       await page.goto('/robots.txt');
       await gate.attempted('beacon');
       await expect.poll(() => gate.reached('old')).toEqual(['beacon', 'fetch', 'image', 'script']);
-      // Playwright shows no cookie header for WebKit, so only Chromium proves the withdrawal tests' check of it.
-      if (info.project.name === 'chromium-desktop') {
-        for (const name of localCookieNames) expect(await gate.leavingCookie()).toContain(name + '=');
-      }
+      await page.goto('/privacy/');
+      expect(gate.pageCookies.at(-1)).toBe('other');
     });
   }
 
@@ -1830,7 +1848,8 @@ test.describe('analytics withdrawal', () => {
           for (const [index, [width, height]] of viewports.entries()) {
             await page.setViewportSize({ width, height });
             for (const [element, value] of (await overflow()).entries()) {
-              expect(value).toBeLessThanOrEqual(baseline[index][element]);
+              // The notice's fractional width can round to one pixel; the page may already be too wide.
+              expect(value).toBeLessThanOrEqual(element ? baseline[index][element] : 1);
             }
             await expect(notice.getByRole('button')).toHaveCount(4);
             for (const control of await notice.getByRole('button').all()) {

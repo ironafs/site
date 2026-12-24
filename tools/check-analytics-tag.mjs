@@ -1220,6 +1220,8 @@ async function runWithdrawal(browser, origin, bytes, scenario, stage) {
       const oldViews = actual.filter(record => record.document === old)
         .flatMap(hitEvents).filter(entry => entry.name === 'page_view');
       check(oldViews.length === 1, 'Expected one old-document page view');
+      check(!actual.some(record => record.document === old && record.phase === 'before'
+        && hitEvents(record).some(entry => entry.name === 'scroll')), 'INCONCLUSIVE scroll was sent before the cutoff');
     }
     if (!control) {
       const active = actual.filter(record => hitEvents(record).length);

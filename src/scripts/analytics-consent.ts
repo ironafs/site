@@ -236,7 +236,8 @@ export function initAnalyticsConsent(doc: Document): void {
         // Reload to discard the tag and its listeners. The added CSP blocks analytics requests during unload.
         // Only a saved denial survives the reload: without one (storage blocked) the next page could apply the
         // regional default again, so the tag stays disabled in this page instead.
-        if (checkSavedDenial && readChoice()?.value === 'denied') { if (acknowledging) win.setTimeout(() => location.reload(), 1000); else location.reload(); }
+        const reload = () => { if (readChoice()?.value === 'denied') location.reload(); };
+        if (checkSavedDenial) { if (acknowledging) win.setTimeout(reload, 1000); else reload(); }
       }
     }
 
@@ -396,8 +397,13 @@ export function initAnalyticsConsent(doc: Document): void {
     try { if (event.storageArea !== (store ??= localStorage)) return; } catch { return; }
     sync(true);
   });
-  // Before the tag's own handler: a grant may have expired without its timer running yet.
-  win.addEventListener('pagehide', () => { away = true; cancelStart(); refresh(false); }, true);
+  // Before the tag's own handler: the choice may have changed or expired without this page hearing of it yet.
+  win.addEventListener('pagehide', () => {
+    away = true;
+    cancelStart();
+    if (choice?.value !== 'denied') reconcile(readChoice());
+    refresh(false);
+  }, true);
   win.addEventListener('pageshow', event => { if (event.persisted) { away = false; sync(); } }, true);
   // A tab can return before its storage event arrives: read the choice before the tag hears of the return.
   // A denial in this page lasts until an event, or a return from pagehide, brings a readable choice.
