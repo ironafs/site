@@ -667,10 +667,11 @@ Google's tag sometimes sends a health report to
 `EXTERNAL_REQUEST`. In the US default and Allow modes it still searches
 the report for the test values.
 
-On the candidate, stop on a withdrawal failure, unclean page fields
-or analytics activity before Allow. For other failures in the US
-default and Allow modes, use the same repeats. Both repeats must pass
-before deployment, even if only event counts are wrong.
+On the candidate, the same withdrawal results can be cleared by repeats.
+Stop on any other withdrawal failure, unclean page fields or analytics
+activity before Allow. For other failures in the US default and Allow
+modes, use the same repeats. Both repeats must pass before deployment,
+even if only event counts are wrong.
 
 If the fields are clean but views are missing or duplicated, investigate
 tag and stream changes and repeat all three modes before accepting a correction.
@@ -698,10 +699,12 @@ was off. Blocked attempts there are expected.
 
 Withdrawal mode passes if, over the three runs, every case passed at
 least twice and every failure meets the conditions above. A health report
-can appear in any case, so a whole run without one is not required.
+can appear in any case, so a whole run without one is not required. If
+the tag digest changes between the runs, start again with three new runs.
 
 A run that ends with an error before it prints the line with the revision
-and tag digest has started no case; it can be repeated in the same way.
+and tag digest has started no case and does not count as one of the
+three. After two such errors, stop and find the cause.
 
 Treat anything else as a withdrawal failure, including a timeline that
 does not settle the question.
