@@ -96,6 +96,8 @@ html.analytics-notice-visible body { padding-bottom: var(--analytics-clearance, 
 .analytics-notice { padding-block: 7px; border: 0; background: repeating-linear-gradient(110deg, #ffffff04 0 1px, transparent 1px 4px), linear-gradient(#1c1d20, #141518); }
 .analytics-notice::before { height: 2px; background: linear-gradient(90deg, #686a6c, #bd6337, #55575a); }
 .analytics-notice > .container { flex-wrap: nowrap; gap: .75rem; }
+.analytics-notice[data-allow-not-saved] > .container { flex-wrap: wrap; }
+.analytics-notice[data-allow-not-saved] .analytics-noted { flex: 0 0 100%; min-width: 0; overflow-wrap: anywhere; }
 .analytics-cookie { width: 38px; height: 38px; border-width: 3px; }
 .analytics-cookie span { width: 5px; height: 5px; margin: 8px; box-shadow: 12px 3px #403a38, 4px 14px #403a38; }
 .analytics-copy { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .6rem; flex: 1 1 auto; }

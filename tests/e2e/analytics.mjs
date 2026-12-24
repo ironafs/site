@@ -2,7 +2,7 @@ import { expect } from '@playwright/test';
 import { consent } from '../../src/content/privacy.ts';
 import { choiceKey } from '../../src/data/analytics.ts';
 import { policyPath } from '../../src/hosting/policy.mjs';
-import { mockTag, tagUrl } from '../fixtures/analytics.mjs';
+import { collectors, mockTag, probePath, tagUrl } from '../fixtures/analytics.mjs';
 
 export { tagUrl };
 export const banner = page => page.locator('[data-analytics-banner]');
@@ -22,7 +22,7 @@ export function expectedCookies(hostname) {
   return { production, prefix, names, domain, maxAge: cookieMaxAge };
 }
 
-export async function watchRequests(page, baseURL, tagScript = '/* GA test tag */', { serverPolicy = false } = {}) {
+export async function watchRequests(page, baseURL, tagScript = '/* GA test tag */', { serverPolicy = false, routed } = {}) {
   const localOrigin = new URL(baseURL).origin;
   const external = [];
   page.on('request', request => {
@@ -34,9 +34,19 @@ export async function watchRequests(page, baseURL, tagScript = '/* GA test tag *
   }
   // Exercise the browser's CSP and the site's actual loader without sending test visits to Google.
   await page.route(/^https?:\/\//, route => {
-    const url = route.request().url();
-    if (new URL(url).origin === localOrigin) return route.fallback();
-    if (url === tagUrl) return route.fulfill({ contentType: 'text/javascript', body: tagScript });
+    const url = new URL(route.request().url());
+    if (url.origin === localOrigin) return route.fallback();
+    routed?.push(url.href);
+    if (url.href === tagUrl) return route.fulfill({ contentType: 'text/javascript', body: tagScript });
+    if (routed && url.pathname === probePath + 'script' && url.origin === new URL(tagUrl).origin) {
+      return route.fulfill({ contentType: 'text/javascript', body: '/* analytics probe */' });
+    }
+    if (routed && url.pathname.startsWith(probePath) && collectors.includes(url.origin)) {
+      if (url.pathname === probePath + 'image') {
+        return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"/>' });
+      }
+      return route.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*' } });
+    }
     return route.abort();
   });
   return external;

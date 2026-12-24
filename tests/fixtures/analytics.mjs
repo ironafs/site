@@ -14,3 +14,36 @@ export const mockTag = '(' + function () {
     document.cookie = name + '=mock; Path=' + settings.cookie_path + '; Max-Age=' + settings.cookie_expires + domain;
   }
 }.toString() + ')();';
+
+export const probePath = '/analytics-probe/';
+
+export function delayedTag({ deliveryValue } = {}) {
+  return '(' + function (path, collector, deliveryValue) {
+    const tagOrigin = new URL(document.currentScript.src).origin;
+    let held;
+    const url = (kind, value) => {
+      console.debug('analytics-probe', kind, value);
+      return (kind === 'script' ? tagOrigin : collector) + path + kind + '?value=' + encodeURIComponent(value);
+    };
+    const send = value => {
+      fetch(url('fetch', value), { keepalive: true }).catch(() => {});
+      new Image().src = url('image', value);
+      const script = document.createElement('script');
+      script.src = url('script', value);
+      document.head.append(script);
+    };
+    window.__delayedTag = {
+      send,
+      hold(value) {
+        held = value;
+        setTimeout(() => send(value), 100);
+      },
+    };
+    window.addEventListener('pagehide', () => {
+      if (held) navigator.sendBeacon(url('beacon', held));
+    });
+    if (deliveryValue) send(deliveryValue);
+  }.toString() + ')(' + JSON.stringify(probePath) + ', ' + JSON.stringify(collectors[0]) + ', '
+    + JSON.stringify(deliveryValue ?? null) + ');\n'
+    + 'if (!window[' + JSON.stringify('ga-disable-' + measurementId) + ']) {\n' + mockTag + '\n}';
+}

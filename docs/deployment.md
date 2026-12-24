@@ -581,7 +581,9 @@ From each exit use a fresh browser profile. Check the policy response,
 notice, grant, saved grant after reload, withdrawal, cookie clearing and
 GPC. On the rehearsal host require zero Google attempts throughout. On
 `www` the tag may load after the US default or explicit permission.
-Require zero attempts before eligibility, after withdrawal or with GPC.
+Require zero attempts before eligibility and with GPC at startup.
+After withdrawal on `www`, require zero analytics network requests. A
+refused attempt in the browser console is expected.
 Check for the absence of a Cloudflare Insights beacon on both hostnames.
 
 Repeat staging S5's cache probes on both hostnames. Check the three policy
@@ -600,10 +602,10 @@ beacon check and the `/` and `/404` artifact comparisons.
 
 #### Manual Google tag check
 
-Run both modes on the candidate before deployment and on `www` afterward
-when the tag loader, `src/data/analytics.ts`, the consent component, CSP or
-`Referrer-Policy` changes. Run both modes on `www` after changes to the
-Google Analytics stream settings and monthly.
+Run all three modes on the candidate before deployment and on `www`
+afterward when the tag loader, `src/data/analytics.ts`, the consent
+component, CSP or `Referrer-Policy` changes. Run all three on `www`
+after changes to the Google Analytics stream settings and monthly.
 
 For the candidate, run `npm run build` and start
 `node tests/e2e/serve.mjs`. Use `http://127.0.0.1:4321` for `URL`.
@@ -613,6 +615,7 @@ revision as `SHA`.
 ```sh
 node tools/check-analytics-tag.mjs --url URL --mode us-default --revision SHA
 node tools/check-analytics-tag.mjs --url URL --mode allow --revision SHA
+node tools/check-analytics-tag.mjs --url URL --mode withdrawal --revision SHA
 ```
 
 Each run downloads the tag once in a fresh browser. A separate browser
@@ -622,15 +625,29 @@ answers separately.
 The CSP is expected to block the tag's additional request to
 `https://www.google.com/g/collect`.
 
-Require a pass in both modes for versions with the production host gate
-open. The checker requires one page view and clean page fields on both
-pages, along with scroll, outbound click and file download events. While
-the gate is closed, verify on `www` that the browser makes no tag request
-after a US default or Allow, including after reloading with a saved
-grant. Resume the manual tag check when the gate reopens.
+Require a pass in all three modes for versions with the production host
+gate open. The US default and Allow modes require one page view and
+clean page fields on both pages, along with scroll, outbound click and
+file download events. Withdrawal requires zero analytics network
+requests after cutoff and a fresh tag after a valid saved Allow. The
+checker also verifies cookie clearing and keeps analytics off after an
+Allow without a readable grant. A browser refusal can appear in the
+console. A held-scroll case fails if the checker cannot observe the
+attempt carrying that scroll. The withdrawal exit reloads the current
+address and serves inert HTML so Chromium routes the unload hit
+in the control case.
+
+While the gate is closed, verify on `www` that the browser makes no tag
+request after a US default or Allow, including after reloading with a
+saved grant. Resume the manual tag check when the gate reopens.
 
 For a run on `www` that does not pass, act on what it reports.
 
+- Stop on a withdrawal failure. An escaped request, recreated analytics
+  cookie, broken site request or failed valid saved Allow requires
+  recovery. Promote an owner-approved version that passes all three
+  modes or has the production host gate closed. Use the corrective
+  host-gate deploy when no eligible version can be promoted.
 - For `UNCLEAN_PAGE_FIELDS`, enable the
   [emergency policy block](#emergency-policy-block) immediately.
 - For `Analytics activity before Allow`, go straight to the corrective
@@ -643,22 +660,27 @@ For a run on `www` that does not pass, act on what it reports.
   are wrong, investigate tag and stream changes instead of blocking.
   A block enabled only for unverified fields can be lifted without a
   corrective deploy once the cause is recorded with the run evidence, the
-  mode that failed passes twice in a row and the other mode passes once.
+  mode that failed passes twice in a row and the other modes pass once.
 
 Google's tag sometimes sends a health report to
 `https://www.googletagmanager.com/a` or `/td`. The checker reports it as
 `EXTERNAL_REQUEST` and still searches it for the test values.
 
-On the candidate, use the same repeats. Do not deploy unless both repeats
-pass, even if only event counts are wrong. The first two failures above
-block deployment without a repeat.
+On the candidate, stop on a withdrawal failure, unclean page fields
+or analytics activity before Allow. For other failures in the US
+default and Allow modes, use the same repeats. Both repeats must pass
+before deployment, even if only event counts are wrong.
 
 If the fields are clean but views are missing or duplicated, investigate
-tag and stream changes and repeat both modes before accepting a correction.
+tag and stream changes and repeat all three modes before accepting a correction.
 
-Record the revision, Chromium version, UTC date and both results in the
-deployment record. For scheduled checks and other runs, record the same
-evidence in a comment on [#59](https://github.com/ironafs/site/issues/59).
+Record the revision, Chromium version, UTC date and all results in
+the deployment record. Include the withdrawal tag digest and any
+failure timelines. For a deployment, verify the US exit on the same
+connection path before and after the checks. Check the live regional
+answer separately as in S4.
+For scheduled checks and other runs, record the same evidence in a
+comment on [#59](https://github.com/ironafs/site/issues/59).
 
 ## Production recovery
 
@@ -671,12 +693,12 @@ or deploy a reviewed correction. For policy-only 429s with healthy
 assets, investigate rate limiting and account usage. A provider outage
 may continue until the provider restores service.
 
-Versions that precede the cleaned page fields and single page view in
-issue #59 are ineligible for analytics rollback. They can leak page
-fields and send two views. Before promoting an analytics rollback
-candidate with the production host gate open, require both modes to pass
-with the current Google tag. A version with the gate closed loads no tag
-on `www` and is exempt from the two-mode pass.
+An analytics rollback with the production host gate open requires clean
+page fields, a single page view and the withdrawal network cutoff.
+Versions that lack any of these safeguards are ineligible. Require all
+three modes to pass with the current Google tag before promoting the
+version. A version with the gate closed loads no tag on `www` and is
+exempt from the manual tag gate.
 See [Regional and cache checks](#manual-google-tag-check).
 
 With owner approval, select **Promote version** on the known-good

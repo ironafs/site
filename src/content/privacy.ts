@@ -47,6 +47,7 @@ export const consent = {
     gpc: 'Analytics is off. This browser sends a Global Privacy Control signal.',
     granted: 'Analytics is allowed in this browser.',
     denied: 'Analytics is off in this browser.',
+    allowNotSaved: 'Analytics stays off on this page because your browser could not save your choice. Reload the page to choose again.',
     undecided: 'Analytics is off unless you allow it.',
     pending: 'Checking this visit’s default. Analytics is off for now.',
     defaultOn: 'Analytics is on by default for this visit. You can turn it off.',
