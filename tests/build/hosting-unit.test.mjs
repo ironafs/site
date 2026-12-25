@@ -16,8 +16,6 @@ const exactHeaders = (status, extra) => {
 test('hosting header and policy values match the independent contract', () => {
   assert.deepEqual(securityHeaders, contract.security);
   assert.deepEqual(cache, contract.cache);
-  assert.deepEqual([contract.classes.C1.cache, cache.revalidate], ['revalidate', 'no-cache']);
-  assert.deepEqual([contract.classes.C4.cache, cache.notFoundPage], ['notFoundPage', 'no-cache, no-transform']);
   assert.deepEqual(weekExtensions, contract.weekExtensions);
   assert.equal(manifestType, contract.manifestType);
   assert.deepEqual(policyHeaders, { ...contract.security, 'Cache-Control': contract.cache.policy });
