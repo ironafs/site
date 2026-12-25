@@ -12,7 +12,7 @@ export const securityHeaders = {
 
 export const cache = {
   revalidate: 'no-cache',
-  page: 'no-cache, no-transform',
+  notFoundPage: 'no-cache, no-transform',
   immutable: 'public, max-age=31536000, immutable',
   missing: 'no-store, no-transform',
   week: 'public, max-age=604800',
