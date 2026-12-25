@@ -170,7 +170,7 @@ function receiveBody(response, probe, shape, settle, resources, pending) {
   // Gzip padding can end the readable side before all input has arrived.
   const complete = () => {
     if (pending() && response.readableEnded && decoder.readableEnded && decoder.writableFinished) {
-      settle(null, { ...reply, body: decoded.body() });
+      settle(null, { ...reply, received: received.size, body: decoded.body() });
     }
   };
   decoder.once('end', complete);
@@ -275,7 +275,18 @@ const labelFor = ({ id, path }, method, { spoof, shape } = {}) =>
     .filter(Boolean).join(' ');
 const lineFor = (label, [kind, text]) => label + ' ' + (kind ? kind + ': ' : '') + text;
 
-// One request and its assertions. Returns notes in order: failures, skips and observations, never a response value.
+function pageSample(method, { rawHeaders, body, received }, values, equal) {
+  const types = values('Content-Type');
+  const html = types.length === 1 && !types[0].includes(',') && types[0].split(';', 1)[0].trim().toLowerCase() === 'text/html';
+  const vary = values('Vary').flatMap(field => field.split(',')).map(token => token.trim().toLowerCase());
+  const outcome = method === 'HEAD' ? (body.length ? 'nonempty' : 'empty') :
+    equal === undefined ? 'unavailable' : equal ? 'equal' : 'different';
+  return 'sample ct=' + (html ? 'html' : 'other') + ' ce=' + contentEncoding(rawHeaders) +
+    ' ae=' + Number(vary.includes('accept-encoding')) + ' star=' + Number(vary.includes('*')) +
+    ' received=' + (received ?? body?.length ?? '-') + ' body=' + outcome;
+}
+
+// Observations may precede failures. Never echo response values.
 async function assess(probe, method, { target, staging = false, local = false, expectCountry, spoof, shape, signal, requestMs } = {}) {
   const { path } = probe;
   const notes = [];
@@ -333,8 +344,11 @@ async function assess(probe, method, { target, staging = false, local = false, e
   }
   if (probe.type) header('Content-Type', probe.type);
   if (probe.allow) header('Allow', probe.allow);
-  if (method === 'HEAD') return result;
   const fileGet = method === 'GET' && probe.file !== undefined;
+  const exact = method === 'GET' && (probe.id === 'C1' || fileGet || shape !== undefined);
+  const equal = exact && body?.equals(probe.artifact);
+  if (probe.id === 'C1') notes.push(['', pageSample(method, response, values, equal)]);
+  if (method === 'HEAD') return result;
   if (shape === 'gzip') {
     const token = contentEncoding(rawHeaders);
     notes.push(['', 'content-encoding: ' + token]);
@@ -343,7 +357,7 @@ async function assess(probe, method, { target, staging = false, local = false, e
   } else if (shape || fileGet) header('Content-Encoding');
   if (probe.body === 'empty' && body.length) fail('expected an empty body');
   if (probe.markers && !probe.markers.every(marker => body.includes(marker))) fail('body does not identify the candidate page');
-  if ((fileGet || shape) && !body.equals(probe.artifact)) fail('body differs from the artifact\'s file');
+  if (exact && !equal) fail('body differs from the artifact\'s file');
   if (probe.body === 'policy') {
     const mode = Object.values(policy.bodies).find(candidate => body.equals(Buffer.from(candidate)));
     if (!mode) fail('unexpected policy body');
@@ -392,7 +406,7 @@ export async function checkLive(base, {
     for (const method of probe.id === 'C12' ? ['POST', 'PUT'] : ['GET', 'HEAD']) await check(probe, method);
     if (probe.id === 'C11') for (const spoof of spoofed) await check(probe, 'GET', { spoof });
     if (probe.browser) await check(probe, 'GET', { shape: 'identity' });
-    if (probe.browser && probe.path === '/') await check(probe, 'GET', { shape: 'gzip' });
+    if (probe.id === 'C1') await check(probe, 'GET', { shape: 'gzip' });
   }
   if (failures) return 1;
   if (!limited) log('Hosting contract passed');
