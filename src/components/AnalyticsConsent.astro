@@ -37,7 +37,7 @@ const { cookieTable } = consent;
       <input type="checkbox" role="switch" data-analytics-toggle aria-describedby="analytics-purpose analytics-state" />
       {consent.toggle}
     </label>
-    <p id="analytics-state" data-analytics-status>{consent.status.undecided}</p>
+    <p id="analytics-state" data-analytics-status aria-live="polite">{consent.status.undecided}</p>
     <p>{consent.unchanged}</p>
     <details class="analytics-details">
       <summary>{consent.details}</summary>

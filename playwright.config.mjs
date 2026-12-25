@@ -1,9 +1,13 @@
 import { defineConfig } from '@playwright/test';
 
 const port = Number(process.env.PORT || 4321);
+// A request that Playwright's router misses, such as one sent while a page is left, must not leave the machine.
+const offline = 'MAP * ~NOTFOUND, EXCLUDE 127.0.0.1';
+const network = (rules = offline) => ['--no-proxy-server', '--host-resolver-rules=' + rules];
+const software = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
 const chromium = {
   browserName: 'chromium',
-  launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] },
+  launchOptions: { args: [...software, ...network()] },
 };
 const testIgnore = ['cookie-hosts.spec.mjs'];
 
@@ -24,7 +28,7 @@ export default defineConfig({
       name: 'chromium-nowebgl',
       testMatch: ['hero-shell.spec.mjs', 'rustword.spec.mjs'],
       testIgnore,
-      use: { browserName: 'chromium', launchOptions: { args: ['--disable-gpu', '--disable-webgl'] }, viewport: { width: 1440, height: 900 } },
+      use: { browserName: 'chromium', launchOptions: { args: ['--disable-gpu', '--disable-webgl', ...network()] }, viewport: { width: 1440, height: 900 } },
     },
     { name: 'chromium-desktop', testIgnore, use: { ...chromium, viewport: { width: 1440, height: 900 } } },
     { name: 'webkit-desktop', testIgnore, use: { browserName: 'webkit', viewport: { width: 1440, height: 900 } } },
@@ -36,7 +40,7 @@ export default defineConfig({
       use: {
         ...chromium,
         viewport: { width: 1440, height: 900 },
-        launchOptions: { args: [...chromium.launchOptions.args, '--no-proxy-server', '--host-resolver-rules=MAP *.ironafs.org 127.0.0.1'] },
+        launchOptions: { args: [...software, ...network('MAP *.ironafs.org 127.0.0.1, ' + offline)] },
       },
     },
   ],

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkHits, checkRefusal, matchPostDataFlags, readHit } from '../../tools/check-analytics-tag.mjs';
+import { checkHits, checkRefusal, classifyPostCutoff, heldEventFailure, matchPostDataFlags, readHit } from '../../tools/check-analytics-tag.mjs';
 import { measurementId } from '../../src/data/analytics.ts';
 import { collectors } from '../fixtures/analytics.mjs';
 
@@ -11,6 +11,47 @@ const pages = [privacy, trademarks];
 const outbound = 'https://example.org/out?x=1';
 const download = origin + '/files/analytics-probe.pdf?x=1';
 const marker = 'probe-secret-value';
+
+for (const type of ['image', 'script']) {
+  test(`post-cutoff ${type} is an attempt only with a matching unrouted CSP failure`, () => {
+    const url = collectors[0] + '/g/collect?en=scroll';
+    const request = { type, url, method: 'GET' };
+    const cdp = { type: type === 'image' ? 'Image' : 'Script', url, method: 'GET', blockedReason: 'csp' };
+    assert.equal(classifyPostCutoff(request, cdp, false), 'attempt');
+    assert.equal(classifyPostCutoff(request, cdp, true), 'failure');
+    assert.equal(classifyPostCutoff(request, { ...cdp, blockedReason: 'inspector' }, false), 'failure');
+    assert.equal(classifyPostCutoff(request, { ...cdp, blockedReason: undefined }, false), 'failure');
+    assert.equal(classifyPostCutoff(request, { ...cdp, preflight: true }, false), 'failure');
+    assert.equal(classifyPostCutoff(request, { ...cdp, url: url.replace('scroll', 'page_view') }, false), 'failure');
+    assert.equal(classifyPostCutoff(request, undefined, false), 'failure');
+    assert.equal(classifyPostCutoff(undefined, cdp, false), 'failure');
+    assert.equal(classifyPostCutoff({ ...request, method: 'OPTIONS' }, { ...cdp, method: 'OPTIONS' }, false), 'failure');
+  });
+}
+
+test('held scroll must appear in an old-document off-phase attempt, in the query or a batch row', () => {
+  const document = 'old-document';
+  const dt = 'withdrawal-old-page';
+  const query = collect({ dl: privacy.address, dt, en: 'scroll', 'epn.percent_scrolled': '90' });
+  const batch = collect({ dl: privacy.address, dt }, [
+    { en: 'scroll', 'epn.percent_scrolled': '90' },
+    { en: 'page_view', dl: trademarks.address },
+  ]);
+  for (const hit of [query, batch]) {
+    const attempt = { ...hit, document, phase: 'off' };
+    assert.equal(heldEventFailure([attempt], document, privacy.address), null);
+    assert.match(heldEventFailure([{ ...attempt, phase: 'before' }], document, privacy.address), /^INCONCLUSIVE/);
+    assert.match(heldEventFailure([{ ...attempt, document: 'fresh' }], document, privacy.address), /^INCONCLUSIVE/);
+    assert.match(heldEventFailure([attempt], document, trademarks.address), /^INCONCLUSIVE/);
+  }
+  const old = { ...query, document, phase: 'off' };
+  const copy = { ...old, url: old.url.replace(collectors[0], 'https://www.google.com') };
+  const untitled = { ...old, url: old.url.replace('&dt=' + dt, '') };
+  for (const attempt of [copy, untitled]) assert.match(heldEventFailure([attempt], document, privacy.address), /^INCONCLUSIVE/);
+  const view = { ...collect({ dl: privacy.address, dt, en: 'page_view' }), document, phase: 'off' };
+  assert.match(heldEventFailure([view], document, privacy.address), /^INCONCLUSIVE/);
+  assert.match(heldEventFailure([], document, privacy.address), /^INCONCLUSIVE/);
+});
 
 function collect(params, rows = []) {
   const query = new URLSearchParams(params);

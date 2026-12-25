@@ -106,6 +106,8 @@ export function initAnalyticsConsent(doc: Document): void {
   clearCookies(cookies.domains, name => cookies.legacyNames.includes(name));
   let choice = readChoice() ?? null;
   let unsaved = false;
+  let allowNotSaved = false;
+  let noticeAllowNotSaved = false;
   const reconcile = (saved: Choice | null | undefined) => {
     if (saved === undefined || (unsaved && choice?.value === 'denied')) return;
     if (unsaved && choice?.value === 'granted' && choice.expires > Date.now() && saved?.value !== 'denied') return;
@@ -114,8 +116,10 @@ export function initAnalyticsConsent(doc: Document): void {
   };
   let dismissed = false;
   try { dismissed = sessionStorage.getItem(noticeKey) === '1'; } catch { /* storage blocked */ }
+  const readGpc = () => (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true;
   let gpc = false;
   let tag: HTMLScriptElement | undefined;
+  let sealed = false;
   let policyPending = choice === null;
   let defaultOn = false;
   let acknowledging = false;
@@ -136,16 +140,30 @@ export function initAnalyticsConsent(doc: Document): void {
     main?.focus({ preventScroll: true });
   };
 
-  const enabled = () => !gpc && (choice?.value === 'granted' || (choice === null && !policyPending && defaultOn));
-  const showChoice = () => { if (!toggleEdited) toggle.checked = enabled(); };
+  const regionalDefault = () => !sealed && !policyPending && defaultOn;
+  const enabled = () => !gpc && (choice?.value === 'granted' || (choice === null && regionalDefault()));
+  const showChoice = () => { if (!toggleEdited) toggle.checked = enabled() && !sealed; };
 
   type Start = { cancel?: () => void };
   let pending: Start | undefined;
   let away = false;
+  let reloading = false;
   const cancelStart = () => {
     const old = pending;
     pending = undefined;
     old?.cancel?.();
+  };
+  const seal = () => {
+    cancelStart();
+    win[`ga-disable-${id}`] = true;
+    if (tag && !sealed) {
+      const policy = doc.createElement('meta');
+      policy.httpEquiv = 'Content-Security-Policy';
+      policy.content = "connect-src 'self'; img-src 'self' data:; script-src 'self'";
+      doc.head.append(policy);
+      sealed = true;
+      policyPending = false; // the regional default cannot apply here any more
+    }
   };
   const schedule = () => {
     if (pending) return;
@@ -173,21 +191,67 @@ export function initAnalyticsConsent(doc: Document): void {
     });
   };
 
-  const refresh = (checkSavedDenial = true) => {
-    gpc = (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true;
-    if (gpc && (choice?.value !== 'denied' || readChoice()?.value !== 'denied')) {
-      choice = { value: 'denied' };
-      unsaved = !saveChoice(choice);
+  const refresh = (checkSavedDenial = true, fromNotice?: boolean) => {
+    gpc = readGpc();
+    if (gpc) {
+      allowNotSaved = noticeAllowNotSaved = false;
+      seal();
+      if (choice?.value !== 'denied' || readChoice()?.value !== 'denied') {
+        choice = { value: 'denied' };
+        unsaved = !saveChoice(choice);
+      }
     }
     win.clearTimeout(timer);
-    if (choice?.value === 'granted') {
-      const remaining = choice.expires - Date.now();
-      if (remaining <= 0) choice = null;
-      else timer = win.setTimeout(refresh, Math.min(remaining, 2 ** 31 - 1));
+    const now = Date.now();
+    if (choice?.value === 'granted' && choice.expires <= now) choice = null;
+    let reloadGrant = false;
+    if (sealed && !away && choice?.value === 'granted') {
+      const saved = readChoice();
+      if (saved?.value === 'granted') reloadGrant = true;
+      else {
+        allowNotSaved = fromNotice !== undefined || saved?.value !== 'denied';
+        if (saved?.value === 'denied') reconcile(saved);
+        else {
+          choice = { value: 'denied' };
+          unsaved = true;
+        }
+      }
+    }
+    if (choice?.value === 'granted') timer = win.setTimeout(refresh, Math.min(choice.expires - now, 2 ** 31 - 1));
+
+    if (fromNotice !== undefined && preferences.open && !allowNotSaved) preferences.close();
+    if (fromNotice === true) {
+      if (allowNotSaved) noticeAllowNotSaved = true;
+      else {
+        acknowledging = true;
+        if (notice.contains(doc.activeElement)) focusMain();
+        win.setTimeout(() => { acknowledging = false; refresh(); }, 1000);
+      }
+    }
+
+    if (!enabled()) {
+      reloading = false;
+      seal();
+      clearCookies(cookies.domains, cookies.clearsWhenDisabled);
+      if (tag?.isConnected) {
+        tag.remove();
+        command(win)('consent', 'update', { analytics_storage: 'denied' });
+        // Reload to discard the tag and its listeners. The added CSP blocks analytics requests during unload.
+        // Only a saved denial survives the reload: without one (storage blocked) the next page could apply the
+        // regional default again, so the tag stays disabled in this page instead.
+        const reload = () => { if (readChoice()?.value === 'denied') location.reload(); };
+        if (checkSavedDenial) { if (acknowledging) win.setTimeout(reload, 1000); else reload(); }
+      }
     }
 
     const hadFocus = notice.contains(doc.activeElement);
-    notice.hidden = !acknowledging && (gpc || choice !== null || dismissed);
+    notice.hidden = !(acknowledging || noticeAllowNotSaved) && (gpc || choice !== null || dismissed);
+    notice.toggleAttribute('data-allow-not-saved', noticeAllowNotSaved);
+    if (noted) {
+      noted.hidden = !(acknowledging || noticeAllowNotSaved);
+      noted.textContent = noticeAllowNotSaved ? consent.status.allowNotSaved : enabled() && !sealed ? consent.enabled : consent.noted;
+    }
+    if (noticeActions) noticeActions.hidden = acknowledging && !noticeAllowNotSaved;
     const visible = doc.documentElement.classList.contains('analytics-notice-visible');
     doc.documentElement.classList.toggle('analytics-notice-visible', !notice.hidden);
     if (visible !== !notice.hidden) {
@@ -195,49 +259,41 @@ export function initAnalyticsConsent(doc: Document): void {
       updateClearance();
       win.dispatchEvent(new Event('analytics-clearance-change'));
     }
-    if (noticeStatus) noticeStatus.textContent = gpc ? consent.noticeGpc : policyPending && choice === null ? consent.pending : choice?.value === 'granted' ? consent.enabled : choice?.value === 'denied' ? consent.notice : defaultOn ? consent.defaultOn : consent.notice;
+    if (noticeStatus) noticeStatus.textContent = gpc ? consent.noticeGpc : noticeAllowNotSaved ? consent.notice : policyPending && choice === null ? consent.pending : choice?.value === 'granted' && !sealed ? consent.enabled : choice === null && regionalDefault() ? consent.defaultOn : consent.notice;
     if (notice.hidden && hadFocus) focusMain();
     // Under GPC neither choice applies: both are shown locked, never one more available than the other.
     toggle.disabled = allow.disabled = decline.disabled = gpc;
-    showStatus(gpc ? 'gpc' : choice?.value ?? (policyPending ? 'pending' : defaultOn ? 'defaultOn' : 'undecided'));
-    if (acknowledging && noted) { noted.textContent = enabled() ? consent.enabled : consent.noted; noted.hidden = false; }
+    showStatus(gpc ? 'gpc' : allowNotSaved ? 'allowNotSaved' : sealed && choice?.value === 'granted' ? 'denied' : choice?.value ?? (policyPending ? 'pending' : regionalDefault() ? 'defaultOn' : 'undecided'));
 
     if (enabled()) {
       if (away || !canLoadTag(location.hostname)) return;
       if (!tag) schedule();
-      else if (!tag.isConnected && readChoice()?.value === 'granted') location.reload();
-      else if (!tag.isConnected) {
-        win[`ga-disable-${id}`] = false;
-        command(win)('consent', 'update', { analytics_storage: 'granted' });
+      else if (!tag.isConnected && reloadGrant && !reloading) {
+        // One reload for each grant: a later refresh must not restart it while the server is still answering.
+        reloading = true;
+        location.reload();
       }
-      return;
-    }
-    cancelStart();
-    win[`ga-disable-${id}`] = true;
-    clearCookies(cookies.domains, cookies.clearsWhenDisabled);
-    if (tag?.isConnected) {
-      tag.remove();
-      command(win)('consent', 'update', { analytics_storage: 'denied' });
-      // Reload to discard the already executed tag and its listeners. The disable flag blocks unload events.
-      // Only a saved denial survives the reload: without one (storage blocked) the next page could apply the
-      // regional default again, so the tag stays disabled in this page instead.
-      if (checkSavedDenial && readChoice()?.value === 'denied') { if (acknowledging) win.setTimeout(() => location.reload(), 1000); else location.reload(); }
     }
   };
 
   const choose = (value: Choice['value']) => {
-    choice = value === 'granted' && !gpc ? { value, expires: Date.now() + grantLifetime } : { value: 'denied' };
-    unsaved = !saveChoice(choice);
-    if (unsaved && value === 'granted') reconcile(readChoice());
     const fromNotice = !preferences.open && !notice.hidden;
-    if (preferences.open) preferences.close();
-    if (fromNotice) {
-      acknowledging = true;
-      if (notice.contains(doc.activeElement)) focusMain();
-      if (noticeActions) noticeActions.hidden = true;
-      win.setTimeout(() => { acknowledging = false; if (noticeActions) noticeActions.hidden = false; if (noted) noted.hidden = true; refresh(); }, 1000);
+    allowNotSaved = noticeAllowNotSaved = reloading = false;
+    gpc = readGpc();
+    choice = value === 'granted' && !gpc ? { value, expires: Date.now() + grantLifetime } : { value: 'denied' };
+    if (choice.value === 'denied') seal();
+    unsaved = !saveChoice(choice);
+    if (!sealed && unsaved && choice.value === 'granted') {
+      const saved = readChoice();
+      reconcile(saved);
+      if (saved?.value === 'denied') seal();
     }
-    refresh();
+    refresh(true, fromNotice);
+    if (preferences.open && allowNotSaved) {
+      toggleEdited = false;
+      showChoice();
+      doc.getElementById('analytics-state')?.scrollIntoView({ block: 'nearest' });
+    } else if (noticeAllowNotSaved) noted?.scrollIntoView({ block: 'nearest' });
   };
   noticeAllow?.addEventListener('click', () => choose('granted'));
   noticeDecline?.addEventListener('click', () => choose('denied'));
@@ -272,10 +328,9 @@ export function initAnalyticsConsent(doc: Document): void {
   notice.querySelector('[data-analytics-dismiss]')?.addEventListener('click', () => {
     dismissed = true;
     try { sessionStorage.setItem(noticeKey, '1'); } catch { /* storage blocked */ }
-    notice.hidden = true;
-    doc.documentElement.classList.remove('analytics-notice-visible');
-    win.dispatchEvent(new Event('analytics-clearance-change'));
+    allowNotSaved = noticeAllowNotSaved = false;
     focusMain();
+    refresh();
   });
   preferences.addEventListener('close', () => {
     if (returnFocus?.getClientRects().length) returnFocus.focus({ preventScroll: true });
@@ -341,14 +396,30 @@ export function initAnalyticsConsent(doc: Document): void {
     refresh(!blocked);
     if (preferences.open) showChoice();
   };
+  // Kept once readable: the browser can block access to it later.
+  let store: Storage | undefined;
+  try { store = localStorage; } catch { /* storage blocked */ }
   win.addEventListener('storage', event => {
     if (event.key !== choiceKey && event.key !== null) return;
-    try { if (event.storageArea !== localStorage) return; } catch { return; }
+    try { if (event.storageArea !== (store ??= localStorage)) return; } catch { return; }
     sync(true);
-  });
-  win.addEventListener('pagehide', () => { away = true; cancelStart(); });
-  win.addEventListener('pageshow', event => { if (event.persisted) { away = false; sync(); } });
-  doc.addEventListener('visibilitychange', () => { if (!doc.hidden) refresh(); });
+  }, true);
+  // Before the tag's own handler: the choice may have changed or expired without this page hearing of it yet.
+  win.addEventListener('pagehide', () => {
+    away = true;
+    reloading = false;
+    cancelStart();
+    if (choice?.value !== 'denied') reconcile(readChoice());
+    refresh(false);
+  }, true);
+  win.addEventListener('pageshow', event => { if (event.persisted) { away = false; sync(); } }, true);
+  // A tab can return before its storage event arrives: read the choice before the tag hears of the return.
+  // A denial in this page lasts until an event, or a return from pagehide, brings a readable choice.
+  const returned = () => {
+    if ((away && !doc.hidden) || choice?.value !== 'denied') sync();
+    else refresh();
+  };
+  for (const type of ['visibilitychange', 'prerenderingchange', 'resume']) win.addEventListener(type, returned, true);
   refresh();
   if (!gpc && choice === null) {
     Promise.resolve().then(() => fetch(policyPath, {

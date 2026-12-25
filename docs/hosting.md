@@ -306,6 +306,37 @@ clicks and file downloads.
 The CSP's `connect-src` directive blocks the tag's second copy to
 `www.google.com`.
 
+## Analytics withdrawal
+
+Once the tag has been inserted, the page adds a Content Security Policy
+as soon as analytics turns off: on a refusal here or in another tab, on
+return to a page refused meanwhile, when a grant expires and the US
+default does not apply, or under Global Privacy Control. It adds the
+policy before it saves a refusal. The policy stays in force for the life of the document and applies alongside the
+response header.
+It restricts connections and scripts to the site's origin and images to
+the site's origin or data URLs. The regional check and site assets can
+still load. The browser may report a refused analytics attempt in the
+console. A Content Security Policy does not cover page navigation,
+prefetching, preconnections or WebRTC.
+
+The page cancels any pending tag start, sets the disable flag, clears
+analytics cookies, removes the tag and queues a denial when a tag was
+present. A readable saved denial reloads the page if the tag was removed.
+Declining from the notice shows a one-second acknowledgement before
+that reload. Without a readable denial the page stays open with analytics
+off. So does a page that finds the refusal only as it is left, if the
+browser later restores it. If the browser dropped the denial without an error and still holds
+an older grant, that grant applies again after a return from the
+browser's history or a change in another tab. Grant expiry also stops analytics when the US default
+does not apply.
+
+After the policy is added, Allow starts a fresh page and tag queue only
+with a readable valid saved grant. If no valid grant can be read back,
+analytics stays off and the notice or preferences explains why.
+Before tag insertion, an Allow that cannot be saved can still apply
+to the current page.
+
 ## Cookies on hosts other than production
 
 The consent script (`canLoadTag` in `src/scripts/analytics-consent.ts`)
