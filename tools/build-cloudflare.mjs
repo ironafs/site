@@ -11,7 +11,7 @@ function literalRule(file) {
   let value;
   if (file === '404.html') path = '/404';
   else if (/(^|\/)index\.html$/.test(file)) path = path.slice(0, -'index.html'.length);
-  if (path !== '/' + file) value = file === '404.html' ? cache.notFoundPage : cache.revalidate;
+  if (path !== '/' + file) value = cache.page;
   else if (['js', 'css'].includes(extension)) value = cache.revalidate;
   else if (weekExtensions.includes(extension)) value = cache.week;
   else throw new Error('No cache rule for ' + file);
