@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readFileSync, readdirSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { allFiles, dist, read } from '../build/lib.mjs';
 import contract from './hosting-contract.json' with { type: 'json' };
 
@@ -50,6 +51,7 @@ export function replyFor(probe, method, host, country, readPage = read) {
   const headers = { ...contract.security, 'Cache-Control': contract.cache[values.cache] };
   if (probe.location || values.location) headers.Location = probe.location || values.location;
   if (values.type) headers['Content-Type'] = values.type;
+  if (probe.id === 'C1') Object.assign(headers, { 'Content-Type': 'text/html; charset=utf-8', Vary: contract.pageVary });
   if (values.allow) headers.Allow = values.allow;
   if (host === 'staging.ironafs.org') headers[contract.classes.C14.header] = contract.classes.C14.value;
   let body = '';
@@ -62,7 +64,7 @@ export function replyFor(probe, method, host, country, readPage = read) {
   return { status: values.status, headers, body };
 }
 
-export async function startScriptedServer({ change = () => {}, stream, country = 'non-US', candidate, staging = false } = {}) {
+export async function startScriptedServer({ change = () => {}, stream, country = 'non-US', candidate, staging = false, compress = true } = {}) {
   const cases = routes(candidate);
   const readPage = candidate ? file => readFileSync(join(candidate, file), 'utf8') : read;
   const requests = [];
@@ -80,6 +82,12 @@ export async function startScriptedServer({ change = () => {}, stream, country =
     });
     const answer = replyFor(probe, method, staging ? 'staging.ironafs.org' : host, country, readPage);
     change(probe, request, answer);
+    // The edge compresses a page for a client that offers gzip. A test that sets an encoding itself keeps its own bytes.
+    if (compress && probe.id === 'C1' && method === 'GET' && request.headers['accept-encoding'] === 'gzip' &&
+      !('Content-Encoding' in answer.headers)) {
+      answer.headers['Content-Encoding'] = 'gzip';
+      answer.body = gzipSync(answer.body);
+    }
     if (stream?.(probe, request, response, answer)) return;
     const fields = Object.entries(answer.headers).flatMap(([name, values]) => [values].flat().map(value => [name, value]));
     if (method === 'HEAD' && answer.body) {

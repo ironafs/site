@@ -157,7 +157,7 @@ function assertPrecedenceIsResolvable(phase, rule, desired, scope) {
   const names = Object.keys(headers).map(name => name.toLowerCase());
   const modified = matching
     .flatMap(item => Object.keys(item.action_parameters.headers).map(name => name.toLowerCase()));
-  const controlled = new Set(['set-cookie', 'location', 'content-type', 'allow', 'x-robots-tag',
+  const controlled = new Set(['set-cookie', 'location', 'content-type', 'allow', 'x-robots-tag', 'vary',
     ...desired.flatMap(item => Object.keys(item.action_parameters.headers).map(name => name.toLowerCase()))]);
   // A later set supersedes a known overlapping rewrite only for requests on which it runs.
   if (names.some(name => controlled.has(name) && !modified.includes(name))) unresolved();

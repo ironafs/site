@@ -324,7 +324,7 @@ After creation, the owner attaches the fail-closed temporary route to the proxie
 
 From the owner's workstation select US and DE exits, recording the expected countries first. For each exit, verify `https://www.cloudflare.com/cdn-cgi/trace` reports the exact corresponding `loc` immediately before and after the checks on the same connection path.
 
-Run the appropriate command with `<host>` set to the rehearsal or public hostname:
+For the rehearsal and public checks, use the checker and contract file from the active version's commit and set `<host>` to the hostname under test.
 
 ```text
 node tools/check-live.mjs https://<host> \
@@ -357,7 +357,7 @@ Complete staging S5 once on each of the two acceptance hostnames.
 
 After any change to the Worker inputs, Wrangler behavior, production route or zone rules, obtain fresh rule verification and repeat public S4/S5 against the active version's own artifacts. Repeat the browser portion when the consent bundle or its starting markup changes.
 
-After Z1 changes, retain the existing US browser-shaped missing-page beacon check and `/` and `/404` artifact comparisons before the next deploy.
+After Z1 changes, repeat the US browser-shaped missing-page beacon check and compare `/` and `/404` with their files using `Accept-Encoding: identity` before the next deploy.
 
 An unchanged Worker and rules do not require another manual regional rehearsal merely because a fresh version was uploaded.
 
@@ -431,7 +431,7 @@ A version promotion cannot repair a provider-wide outage, certificate failure or
 
 Obtain owner approval in chat. On the known-good production version's row select **Promote version**. Confirm its UUID active at 100%.
 
-Use that version's original CI artifact by recorded ID for the production checker with `--wait 300`. For cutover, retain verified local copies of P0's and P1's artifact pairs through completion of §8 step 11. GitHub retains CI artifacts for seven days.
+With `--wait 300`, use the checker and contract file from the promoted version's commit and its original CI artifact by recorded ID. For cutover, retain verified local copies of P0's and P1's artifact pairs through completion of §8 step 11. GitHub retains CI artifacts for seven days.
 
 For later recovery, use the original artifact while available. If an older promoted version's artifact has expired, verify the active UUID and live HTTPS contract, policy, representative assets, privacy wording and browser behavior directly. Record that exact artifact comparison was unavailable. Do not claim a fresh build reproduces the original live milestone data. Restore exact artifact-based assurance through the next reviewed head deploy.
 

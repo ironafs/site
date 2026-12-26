@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { zoneRules } from '../../src/hosting/headers.mjs';
 
 function conditionMatches(condition, path, status) {
@@ -26,6 +27,11 @@ export function applyResponseRules(rules, host, path, status, upstream) {
   return headers;
 }
 
+// What the edge was measured to do: compress a page for a client that offers gzip, unless no-transform forbids it.
+export const compresses = (request, status, headers) => request.method === 'GET' && status === 200 &&
+  /\bgzip\b/.test(request.headers['accept-encoding'] ?? '') && /^text\/html\b/i.test(headers.get('Content-Type') ?? '') &&
+  !/\bno-transform\b/.test(headers.get('Cache-Control') ?? '');
+
 export async function startZoneProxy(upstream, rules = zoneRules) {
   const decisions = [];
   const server = createServer(async (request, response) => {
@@ -43,8 +49,11 @@ export async function startZoneProxy(upstream, rules = zoneRules) {
       const modified = applyResponseRules(rules, host, path, reply.status, reply.headers);
       // Fetch delivers a decoded stream. Let the proxy's HTTP server select its own framing.
       for (const name of ['Connection', 'Content-Encoding', 'Content-Length', 'Transfer-Encoding']) modified.delete(name);
+      const compress = compresses(request, reply.status, modified);
+      if (compress) modified.set('Content-Encoding', 'gzip');
       response.writeHead(reply.status, [...modified].flat());
-      response.end(request.method === 'HEAD' ? undefined : Buffer.from(await reply.arrayBuffer()));
+      const body = Buffer.from(await reply.arrayBuffer());
+      response.end(request.method === 'HEAD' ? undefined : compress ? gzipSync(body) : body);
     } catch (error) {
       if (response.headersSent) response.destroy(error);
       else response.writeHead(502).end();

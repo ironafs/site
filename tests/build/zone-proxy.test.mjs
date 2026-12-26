@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer, get } from 'node:http';
 import { zoneRules } from '../../src/hosting/headers.mjs';
-import { applyResponseRules, cacheDecision, startZoneProxy } from '../fixtures/zone-proxy.mjs';
+import { applyResponseRules, cacheDecision, compresses, startZoneProxy } from '../fixtures/zone-proxy.mjs';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
 
 const staging = 'staging.ironafs.org';
@@ -107,5 +107,20 @@ test('the proxy itself logs both Z4 variants and detects removal of either bypas
     const decisions = await logFor(mutation);
     assert.throws(() => assert.deepEqual(decisions, expected), assert.AssertionError);
     assert.deepEqual(decisions, expected.map(entry => entry.host === host ? { ...entry, decision: 'lookup' } : entry));
+  }
+});
+
+test('the proxy compresses only a page GET that offers gzip and is not marked no-transform', () => {
+  const page = { method: 'GET', status: 200, offer: 'gzip', type: 'text/html; charset=utf-8', cache: 'no-cache' };
+  for (const [change, expected] of [
+    [{}, true], [{ offer: 'gzip, deflate, br, zstd' }, true], [{ type: 'text/html' }, true],
+    [{ offer: 'identity' }, false], [{ offer: undefined }, false], [{ method: 'HEAD' }, false],
+    [{ status: 304 }, false], [{ status: 404 }, false], [{ type: 'text/plain' }, false],
+    [{ cache: 'no-cache, no-transform' }, false],
+  ]) {
+    const { method, status, offer, type, cache } = { ...page, ...change };
+    const headers = new Headers({ 'Content-Type': type, 'Cache-Control': cache });
+    const request = { method, headers: offer === undefined ? {} : { 'accept-encoding': offer } };
+    assert.equal(compresses(request, status, headers), expected, JSON.stringify(change));
   }
 });
