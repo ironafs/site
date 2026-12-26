@@ -341,7 +341,10 @@ async function assess(probe, method, { target, staging = false, local = false, e
     if (!htmlType(values('Content-Type'))) fail('Content-Type must occur once and be text/html');
   }
   if (probe.allow) header('Allow', probe.allow);
-  if (method === 'HEAD') return result;
+  if (method === 'HEAD') {
+    if (probe.id === 'C1') header('Content-Encoding');
+    return result;
+  }
   const fileGet = method === 'GET' && probe.file !== undefined;
   const exact = fileGet || shape !== undefined || probe.id === 'C1';
   if (shape === 'gzip') {

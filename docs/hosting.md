@@ -489,6 +489,8 @@ sets `persist-credentials: false`.
   - Each plain C1 `GET` sends `Accept-Encoding: identity`, must have no
     `Content-Encoding`, and its body must equal the candidate file byte
     for byte.
+  - Each C1 `HEAD` sends `Accept-Encoding: identity`. The answer must have
+    zero `Content-Encoding` fields in full and local modes.
   - Static-file `GET`s (C5, C8, C9 and C10) send
     `Accept-Encoding: identity` and require zero `Content-Encoding` fields.
     The body must match the corresponding candidate file byte for byte,

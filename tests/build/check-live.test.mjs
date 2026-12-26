@@ -513,6 +513,21 @@ test('a plain page GET must equal its file and carry no encoding', async t => {
   assert.equal(encoded.status, 1, encoded.log.join('\n'));
 });
 
+test('any Content-Encoding on a page HEAD fails in full and local modes', async t => {
+  const pages = ['/', '/privacy/', '/trademarks/'];
+  for (const [local, encoding] of [[false, 'gzip'], [true, 'gzip'], [false, 'identity'], [true, 'unique-page-encoding']]) {
+    await t.test((local ? 'local ' : 'full ') + encoding, async () => {
+      const { status, log } = await run({ local, change: (probe, request, answer) => {
+        if (request.method === 'HEAD' && pages.includes(probe.path)) answer.headers['Content-Encoding'] = encoding;
+      } });
+      assert.deepEqual(failureLines(log), pages.map(path =>
+        'C1 HEAD ' + path + ' failed: Content-Encoding must be absent (observed 1 fields)'));
+      assert.equal(status, 1, log.join('\n'));
+      assert.ok(!log.join('\n').includes('unique-page-encoding'));
+    });
+  }
+});
+
 test('plain error page GETs can change bytes while keeping their markers', async t => {
   const candidate = syntheticCandidate(t);
   for (const check of [ready, run]) {
