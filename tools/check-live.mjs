@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
 import contract from '../tests/fixtures/hosting-contract.json' with { type: 'json' };
 
-const { browser, cache, classes, policy, security, weekExtensions } = contract;
+const { browser, cache, classes, pageVary, policy, security, weekExtensions } = contract;
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 const timeout = 10_000;
 const requestLimit = 30_000;
@@ -139,6 +139,10 @@ function contentEncoding(rawHeaders) {
   const values = headerValues(rawHeaders, 'Content-Encoding');
   return values.length === 0 ? 'none' : values.length === 1 && values[0] === 'gzip' ? 'gzip' : 'other';
 }
+
+// One field, its media type text/html. Parameters such as a charset are allowed.
+const htmlType = values => values.length === 1 && !values[0].includes(',') &&
+  values[0].split(';', 1)[0].trim().toLowerCase() === 'text/html';
 
 function responseLimit(probe, status) {
   if (probe.path === policy.path) return status === classes.C13.status ? rateLimitBody : policyLimit;
@@ -332,18 +336,25 @@ async function assess(probe, method, { target, staging = false, local = false, e
     for (const [name, value] of Object.entries(security)) header(name, value);
   }
   if (probe.type) header('Content-Type', probe.type);
+  if (probe.id === 'C1') {
+    header('Vary', pageVary);
+    if (!htmlType(values('Content-Type'))) fail('Content-Type must occur once and be text/html');
+  }
   if (probe.allow) header('Allow', probe.allow);
   if (method === 'HEAD') return result;
   const fileGet = method === 'GET' && probe.file !== undefined;
+  const exact = fileGet || shape !== undefined || probe.id === 'C1';
   if (shape === 'gzip') {
     const token = contentEncoding(rawHeaders);
     notes.push(['', 'content-encoding: ' + token]);
-    if (token === 'other') { fail('Content-Encoding must be absent or gzip'); return result; }
+    if (token === 'none' && local) skip('Content-Encoding: the local server does not compress');
+    else if (token !== 'gzip') fail('Content-Encoding must be gzip');
+    if (token === 'other') return result;
     if (gzipError) { fail('could not decode the gzip body'); return result; }
-  } else if (shape || fileGet) header('Content-Encoding');
+  } else if (exact) header('Content-Encoding');
   if (probe.body === 'empty' && body.length) fail('expected an empty body');
   if (probe.markers && !probe.markers.every(marker => body.includes(marker))) fail('body does not identify the candidate page');
-  if ((fileGet || shape) && !body.equals(probe.artifact)) fail('body differs from the artifact\'s file');
+  if (exact && !body.equals(probe.artifact)) fail('body differs from the artifact\'s file');
   if (probe.body === 'policy') {
     const mode = Object.values(policy.bodies).find(candidate => body.equals(Buffer.from(candidate)));
     if (!mode) fail('unexpected policy body');
@@ -392,7 +403,7 @@ export async function checkLive(base, {
     for (const method of probe.id === 'C12' ? ['POST', 'PUT'] : ['GET', 'HEAD']) await check(probe, method);
     if (probe.id === 'C11') for (const spoof of spoofed) await check(probe, 'GET', { spoof });
     if (probe.browser) await check(probe, 'GET', { shape: 'identity' });
-    if (probe.browser && probe.path === '/') await check(probe, 'GET', { shape: 'gzip' });
+    if (probe.id === 'C1') await check(probe, 'GET', { shape: 'gzip' });
   }
   if (failures) return 1;
   if (!limited) log('Hosting contract passed');

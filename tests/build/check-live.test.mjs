@@ -23,8 +23,8 @@ const variants = (headers, name) => [
   ['duplicate ' + name, answer => { answer.headers[name] = [headers[name], headers[name]]; }],
 ];
 
-async function run({ base = staging, change, stream, country, candidate, ...flags } = {}) {
-  const fixture = await startScriptedServer({ change, stream, country, candidate });
+async function run({ base = staging, change, stream, country, candidate, compress, ...flags } = {}) {
+  const fixture = await startScriptedServer({ change, stream, country, candidate, compress });
   const log = [];
   try {
     const status = await checkLive(base, {
@@ -313,21 +313,28 @@ test('one changed byte in a page fails even when its identity markers are intact
   assert.equal(result.status, 1, result.log.join('\n'));
 });
 
-test('the gzip browser probe decodes gzip, accepts identity, and refuses any other encoding', async () => {
+test('the gzip browser probe requires gzip on every page, and only a local server may answer without it', async () => {
   const gzipped = (mutate = body => body) => (probe, request, answer) => {
     if (probe.path === '/' && request.method === 'GET' && /gzip/.test(request.headers['accept-encoding'] || '')) {
       answer.headers['Content-Encoding'] = 'gzip';
       answer.body = gzipSync(Buffer.from(mutate(answer.body)));
     }
   };
-  const good = await run({ change: gzipped() });
+  const pages = scriptedRoutes().filter(probe => probe.id === 'C1').map(probe => probe.path);
+  const good = await run();
   assert.equal(good.status, 0, good.log.join('\n'));
-  assert.ok(good.log.some(line => /content-encoding: gzip$/.test(line)), good.log.join('\n'));
-  const identity = await run();
-  assert.equal(identity.status, 0, identity.log.join('\n'));
-  assert.ok(identity.log.some(line => /content-encoding: none$/.test(line)), identity.log.join('\n'));
-  assert.ok(identity.requests.some(request => request.path === '/' && request.acceptEncoding === 'gzip' &&
-    request.accept === contract.browser.accept));
+  assert.equal(good.log.filter(line => /content-encoding: gzip$/.test(line)).length, pages.length, good.log.join('\n'));
+  for (const path of pages) {
+    assert.ok(good.requests.some(request => request.path === path && request.acceptEncoding === 'gzip' &&
+      request.accept === contract.browser.accept), path);
+  }
+  const identity = await run({ compress: false });
+  assert.equal(identity.status, 1, identity.log.join('\n'));
+  assert.deepEqual(failureLines(identity.log),
+    pages.map(path => 'C1 GET ' + path + ' browser gzip failed: Content-Encoding must be gzip'));
+  const localIdentity = await run({ compress: false, local: true });
+  assert.equal(localIdentity.status, 0, localIdentity.log.join('\n'));
+  assert.equal(localIdentity.log.filter(line => /the local server does not compress/.test(line)).length, pages.length);
   const changed = await run({ change: gzipped(body => body + beacon) });
   assert.equal(changed.status, 1, changed.log.join('\n'));
   const reflected = 'unexpected-encoding-value';
@@ -476,18 +483,48 @@ test('any Content-Encoding on a static GET fails readiness and contract', async 
   }
 });
 
-test('plain page GETs can change bytes while keeping their markers', async t => {
+test('a page has one HTML type, with or without a charset', async () => {
+  for (const [type, status] of [
+    ['text/html', 0], ['Text/HTML; charset=utf-8', 0], ['text/plain', 1], ['text/html-sandboxed', 1],
+    ['text/html, text/plain', 1], [['text/html', 'text/html'], 1], [undefined, 1],
+  ]) {
+    const result = await run({ change: (probe, request, answer) => {
+      if (probe.path !== '/privacy/') return;
+      if (type === undefined) delete answer.headers['Content-Type'];
+      else answer.headers['Content-Type'] = type;
+    } });
+    assert.equal(result.status, status, String(type) + '\n' + result.log.join('\n'));
+  }
+});
+
+test('a plain page GET must equal its file and carry no encoding', async t => {
+  const candidate = syntheticCandidate(t);
+  const plainPage = (probe, request) => probe.id === 'C1' && request.method === 'GET' && !browserAccept(request);
+  for (const check of [ready, run]) {
+    const changed = await check({ candidate, change: (probe, request, answer) => {
+      if (plainPage(probe, request)) answer.body += previous;
+    } });
+    assert.notEqual(changed.status, 0, changed.log.join('\n'));
+    assert.ok(failureLines(changed.log).includes(bodyMismatch('C1', '/')), changed.log.join('\n'));
+  }
+  const encoded = await run({ candidate, change: (probe, request, answer) => {
+    if (plainPage(probe, request)) answer.headers['Content-Encoding'] = 'br';
+  } });
+  assert.equal(encoded.status, 1, encoded.log.join('\n'));
+});
+
+test('plain error page GETs can change bytes while keeping their markers', async t => {
   const candidate = syntheticCandidate(t);
   for (const check of [ready, run]) {
     const changed = new Set();
     const result = await check({ candidate, change: (probe, request, answer) => {
-      if (['C1', 'C4', 'C6', 'C7'].includes(probe.id) && request.method === 'GET' && !browserAccept(request)) {
+      if (['C4', 'C6', 'C7'].includes(probe.id) && request.method === 'GET' && !browserAccept(request)) {
         changed.add(probe.id);
         answer.body += previous;
       }
     } });
     assert.equal(result.status, 0, result.log.join('\n'));
-    assert.deepEqual(changed, new Set(['C1', 'C4', 'C6', 'C7']));
+    assert.deepEqual(changed, new Set(['C4', 'C6', 'C7']));
   }
 });
 
@@ -859,7 +896,7 @@ test('inclusive response body allowances preserve the ordinary assertions', asyn
   const at404 = '404.html';
   const policyPath = policy.path;
   for (const [id, path, method, size, within, shape, rate, spoof] of [
-    ['C1', '/', 'GET', 'index.html'],
+    ['C1', '/', 'GET', 'index.html', 'artifact'],
     ['C1', '/new/', 'GET', 'new/index.html', 'artifact', 'identity'],
     ['C1', '/', 'GET', 'index.html', 'artifact', 'gzip'],
     ['C2', '/new', 'GET', allowance],
@@ -895,14 +932,14 @@ test('inclusive response body allowances preserve the ordinary assertions', asyn
       answer.body = body;
     };
     await t.test(prefix + ' at the limit', async () => {
-      const result = await run({ candidate, change: change(limit) });
+      const result = await run({ candidate, change: change(limit), compress: shape !== 'gzip', local: shape === 'gzip' });
       assert.equal(result.status, rate ? 3 : within ? 1 : 0, result.log.join('\n'));
       assert.deepEqual(failureLines(result.log), within ? [
         within === 'artifact' ? bodyMismatch(id, label.slice((id + ' GET ').length)) : label + ' failed: ' + within,
       ] : []);
     });
     await t.test(prefix + ' one byte over', async () => {
-      const result = await run({ candidate, change: change(limit + 1) });
+      const result = await run({ candidate, change: change(limit + 1), compress: shape !== 'gzip', local: shape === 'gzip' });
       assert.deepEqual(failureLines(result.log), [bodyLimit(label, limit)]);
       assert.equal(result.status, 1);
       assert.ok(!result.log.join('\n').includes(sentinel));
@@ -1151,8 +1188,8 @@ test('an open gzip response crosses either independent byte allowance', async t 
       const members = Buffer.concat(Array(Math.ceil((limit + 1) / empty.length) + 1).fill(empty));
       const result = await openCheck(t, candidate, (observations, probe, request, response, answer) => {
         if (!gzipHome(probe, request)) return false;
-        answer.headers['Content-Encoding'] = 'gzip';
-        const first = received ? members.subarray(0, limit) : gzipSync(answer.body + 'x');
+        const first = received ? members.subarray(0, limit) :
+          gzipSync(Buffer.concat([readFileSync(join(candidate, 'index.html')), Buffer.from('x')]));
         const next = received ? writes => members.subarray(limit + writes - 1, limit + writes) : () => gzipSync('x');
         return holdOpen(observations, response, first, next, () => response.writeHead(answer.status, answer.headers));
       }, checkLive);

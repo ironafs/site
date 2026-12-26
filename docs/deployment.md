@@ -381,6 +381,33 @@ no-store, no-transform` and no Cloudflare Insights beacon, and
 artifact files. If the beacon is still there, the rule's `no-transform` is
 not honoured, and the next deploy waits for a new design.
 
+## HTML-changing features
+
+The normal pages carry no `no-transform`, so that Cloudflare can compress
+them. These Cloudflare features could change their bytes and stay off for
+`ironafs.org`:
+
+- Email Address Obfuscation (`email_obfuscation`);
+- Server-side Excludes (`server_side_exclude`);
+- Automatic HTTPS Rewrites (`automatic_https_rewrites`);
+- Insecure JavaScript libraries replacement (`replace_insecure_js`);
+- the automatic setup of Web Analytics, which inserts a beacon script.
+
+Before a production deploy, read the four named settings with a token that
+can only read, and record that each is `off`. Web Analytics is checked by
+its effect: a page fetched from a US exit with `Accept: text/html` equals
+its file.
+
+`check-live` finds a changed page at every deploy and in every manual run.
+**A feature turned on between deploys goes unnoticed until the next run.**
+The Content Security Policy blocks inline scripts and scripts from hosts it
+does not list, but not one that Cloudflare serves from the site's own
+address.
+
+If a page is changed, turn the feature off and run `check-live` again. A
+rollback helps only if it is to a version whose pages still carry
+`no-transform`.
+
 ## The staging hostname
 
 `staging.ironafs.org` is a Workers Custom Domain on
@@ -585,6 +612,8 @@ Require zero attempts before eligibility and with GPC at startup.
 After withdrawal on `www`, require zero analytics network requests. A
 refused attempt in the browser console is expected.
 Check for the absence of a Cloudflare Insights beacon on both hostnames.
+In the browser, check that `/`, `/privacy/` and `/trademarks/` arrive
+compressed (`gzip`, `br` or `zstd`) with one `Vary: Accept-Encoding`.
 
 Repeat staging S5's cache probes on both hostnames. Check the three policy
 requests for their exact bodies, `private, no-store`, no `Age` and no
@@ -730,7 +759,9 @@ See [Regional and cache checks](#manual-google-tag-check).
 
 With owner approval, select **Promote version** on the known-good
 version and confirm its UUID active at 100%. Run the production checker
-with `--wait 300` and that version's verified CI artifacts. Keep copies
+with `--wait 300` and that version's verified CI artifacts. Use the checker
+and contract file from that version's own commit, because the headers they
+expect can differ between versions. Keep copies
 of both cutover versions' artifact pairs through the permanent deploy
 check. GitHub retains artifacts for seven days. If the original artifact
 has expired, verify the active UUID, HTTPS contract, policy,

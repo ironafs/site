@@ -68,7 +68,7 @@ The "Source" column says where each value comes from:
 
 | # | Request | Status, body | `Cache-Control` | Security headers | Source |
 |---|---|---|---|---|---|
-| C1 | `/` and every HTML page directory (`/privacy/`, `/trademarks/`, …) | 200, the page | `no-cache, no-transform` | all seven | `_headers` |
+| C1 | `/` and every HTML page directory (`/privacy/`, `/trademarks/`, …) | 200, the page, with `Vary: Accept-Encoding` | `no-cache` | all seven | `_headers` |
 | C2 | a page directory without its slash (`/privacy`) | 307, `Location: /privacy/` | `no-cache` | all seven | zone (set), on top of whatever assets send |
 | C3 | `/404.html` | 307, `Location: /404` | `no-cache` | all seven | zone (set) |
 | C4 | `/404` | 200, the 404 document | `no-cache, no-transform` | all seven | `_headers` (literal rule) |
@@ -89,13 +89,23 @@ already sent it. Whatever `_headers` does or does not apply to
 exactly once. The local harness test records what the pinned `wrangler`
 sends on C2, C3, C6 and C7.
 
-**`no-transform` on HTML.** Every response whose body is HTML (C1, C4, C6
-and C7) carries `no-transform`. Cloudflare documents that it stops body
-changes by its features, among them the Web Analytics beacon, which
-Cloudflare otherwise inserts into HTML answered to `Accept: text/html` on a
-US exit. It also stops Cloudflare compressing those responses: on staging,
-`check-live`'s gzip probe of `/` observes no `Content-Encoding`. Redirects
-(C2, C3) have no body, and unhashed JS and CSS (C10) keep `no-cache`.
+**`no-transform` on error pages.** The 404 document (C4, C6 and C7)
+carries `no-transform`. Cloudflare documents that it stops body changes by
+its features, and it also stops compression. Redirects (C2, C3) have no
+body, and unhashed JS and CSS (C10) keep `no-cache`.
+
+**Compressed pages.** The normal pages (C1) leave `no-transform` out so
+that Cloudflare compresses them. For a client that offers only gzip, the
+answer is gzip. On staging, Chromium, which offers more encodings, received
+zstd. A client that asks for `identity` receives the plain file. Every C1
+answer carries `Vary: Accept-Encoding` exactly once, so that a shared cache
+does not hand a compressed page to a client that cannot read it. The header
+comes from `_headers`: on staging, Cloudflare did not add it by itself.
+
+Without `no-transform`, a Cloudflare feature that rewrites HTML could change
+a page. Those features stay off
+([HTML-changing features](deployment.md#html-changing-features)), and
+`check-live` compares every page `GET` with its file byte for byte.
 
 The policy-path exemption is limited to C13. A failed policy request
 leaves the browser off by default. A failure affecting ordinary pages
@@ -106,6 +116,7 @@ requires [production recovery](deployment.md#production-recovery).
 `src/hosting/headers.mjs` exports:
 - the seven security headers (`securityHeaders`);
 - the six `Cache-Control` values (`cache`);
+- the `Vary` value of the normal pages (`pageVary`);
 - the week-cache extension list (`weekExtensions`) and manifest media type
   (`manifestType`);
 - the policy response headers (`policyHeaders`);
@@ -183,8 +194,9 @@ instead of spreading to the checker.
 - `/*` sets the seven security headers and nothing else;
 - `/_astro/*` sets C5's `public, max-age=31536000, immutable`;
 - one literal rule each for every other file in `dist/`:
-  - for `/`, for every HTML page directory (`x/index.html` mapped to `/x/`),
-    and for `/404` (`404.html`): `no-cache, no-transform`;
+  - for `/` and for every HTML page directory (`x/index.html` mapped to
+    `/x/`): `no-cache` and `Vary: Accept-Encoding`;
+  - for `/404` (`404.html`): `no-cache, no-transform`;
   - for every unhashed `.js` or `.css` file: `no-cache`;
   - for every unhashed week-cache file: `public, max-age=604800`;
   - `/site.webmanifest` is a specialization of C8: one literal rule setting
@@ -459,21 +471,24 @@ sets `persist-credentials: false`.
   - **C12:** `POST` and `PUT` on `/privacy/analytics-policy`;
   - **browser-shaped:** one more `GET` of every C1 page, of `/404` (C4) and
     of the missing page (C7) with the contract's browser `Accept` and
-    `User-Agent` and `Accept-Encoding: identity`, and one more `GET` of `/`
-    with the same browser headers and `Accept-Encoding: gzip`. The
+    `User-Agent` and `Accept-Encoding: identity`, and one more `GET` of every
+    C1 page with the same browser headers and `Accept-Encoding: gzip`. The
     browser-shaped probes run in local mode too.
 - **Response assertions:**
   - Status and raw occurrence counts and exact values for the contract
     headers: `Location` (without following redirects), `Cache-Control`, the
-    seven security headers, `X-Robots-Tag`, `Content-Type` on C9 and C11,
-    and `Allow` on C12.
+    seven security headers, `X-Robots-Tag`, `Vary` on C1, `Content-Type`
+    on C9 and C11, and `Allow` on C12.
+  - Every C1 answer, `HEAD` included, has one `Content-Type` field whose
+    media type is `text/html`. Parameters such as a charset are allowed.
   - `Set-Cookie` must always be absent.
-  - `Server` is not asserted or recorded by `check-live`. Compression is
-    an observation on the browser-shaped gzip probe of `/`, while
-    browser-shaped identity probes must have no `Content-Encoding`.
+  - `Server` is not asserted or recorded by `check-live`.
   - A page `GET` (C1) must include the candidate's `<title>` and canonical
     link. C4, C6 and C7 must include the candidate `404.html`'s `<title>`.
-    Plain page `GET`s check these markers for body identity.
+    Plain `GET`s of C4, C6 and C7 check only that marker for body identity.
+  - Each plain C1 `GET` sends `Accept-Encoding: identity`, must have no
+    `Content-Encoding`, and its body must equal the candidate file byte
+    for byte.
   - Static-file `GET`s (C5, C8, C9 and C10) send
     `Accept-Encoding: identity` and require zero `Content-Encoding` fields.
     The body must match the corresponding candidate file byte for byte,
@@ -484,10 +499,10 @@ sets `persist-credentials: false`.
   - Each browser-shaped identity `GET` must have no `Content-Encoding` and
     its body must equal the candidate file byte for byte (`x/index.html`
     for `/x/`, `404.html` for C4 and C7).
-  - The browser-shaped gzip `GET` of `/` accepts no `Content-Encoding` or
-    exactly `gzip`, decodes `gzip` (bounded to the artifact's length plus one byte),
-    compares the decoded body byte for byte, and logs only `gzip`, `none`
-    or `other` (never the raw header value).
+  - Each browser-shaped gzip `GET` must have exactly one
+    `Content-Encoding: gzip`. The checker decodes the body (bounded to the
+    artifact's length plus one byte), compares it byte for byte, and logs
+    only `gzip`, `none` or `other` (never the raw header value).
   - Diagnostic lines never echo response header or body values, and
     percent-encode path characters outside printable ASCII in probe labels.
 - **Response limits** apply in local and live modes, in readiness and the
@@ -504,8 +519,8 @@ sets `persist-credentials: false`.
   | C12 policy POST and PUT | 1,024 |
   | C13 policy 429, any non-HEAD method | 262,144 |
   | Every raw HEAD, including C13 | 65,536 for the entire response |
-  | Browser gzip GET of `/`, received body | A + 65,536 |
-  | Browser gzip GET of `/`, decoded gzip output | A + 1 |
+  | Browser gzip GET of a C1 page, received body | A + 65,536 |
+  | Browser gzip GET of a C1 page, decoded gzip output | A + 1 |
 
   HTTP body limits count bytes after HTTP framing and before decoding.
   They do not use `Content-Length`. Node's usual HTTP header parsing
@@ -515,8 +530,8 @@ sets `persist-credentials: false`.
   still fails with `expected an empty body`.
 
   The gzip probe checks received and decoded bytes independently as they
-  arrive. Identity fallback uses the received-body limit and compares
-  directly. A gzip error or an empty compressed input reports
+  arrive. An answer without an encoding uses the received-body limit and is
+  compared directly. A gzip error or an empty compressed input reports
   `could not decode the gzip body` after checking status and headers and
   recording `content-encoding: gzip`. A valid member producing zero bytes
   reaches body comparison. Decoded overflow has its own numeric failure.
@@ -568,12 +583,14 @@ sets `persist-credentials: false`.
     `policy mode: opt-in` or `policy mode: none succeeded`.
 - **`--staging`:** requires C14 (`X-Robots-Tag: noindex`, except on C13).
   Without `--staging`, `X-Robots-Tag` must be absent on every response.
-- **`--local`:** skips only what depends on zone rules:
+- **`--local`:** skips only what depends on the zone:
   - on C2, C3, C6 and C7: allows zero or one `Cache-Control` field with any
     value, and zero or one of each security field with the contract value
     required whenever present. The checker reports these skips and observed
     counts for each response and checks status, `Location`, `Set-Cookie`
     and body as in full mode;
+  - on the gzip `GET`s: allows an answer without `Content-Encoding`,
+    because the local server does not compress, and reports the skip;
   - skips the `--staging` `X-Robots-Tag` requirement. Without `--staging`,
     `X-Robots-Tag` must still be absent.
 - **`--wait SECONDS`** (a whole number from 30 to 600, validated with
@@ -667,8 +684,8 @@ with the [manual Google tag check](deployment.md#manual-google-tag-check).
   C12: status, `Set-Cookie`, missing/wrong/duplicate headers, unexpected
   `Location`, wrong bodies and wire-level illegal `HEAD` bodies;
 - every candidate C1 page and C2 redirect probed, and swapping two C1 pages
-  fails. A byte change confined to plain C1, C4, C6 and C7 `GET`s passes
-  when their markers match;
+  fails. A byte change confined to plain C1 `GET`s fails too. One confined
+  to plain C4, C6 and C7 `GET`s passes when their markers match;
 - exact static files pass in readiness and the contract check, with
   identity `GET`s and contract `HEAD`s covering both binary C8 files
   alongside C5, C9 and C10. Same-length substitutions in each class and
@@ -686,7 +703,8 @@ with the [manual Google tag check](deployment.md#manual-google-tag-check).
   or wire-level `HEAD`;
 - browser-shaped probes: a beacon injected only for browser-shaped
   requests, a one-byte page change with markers intact, and the gzip probe
-  (valid gzip, identity, modified gzip body, other encoding without
+  on every page (valid gzip, no encoding, which passes only in local mode,
+  modified gzip body, other encoding without
   reflection, encoded reply to an identity probe, malformed and zero-input
   gzip, empty decoded output, and decoded overflow);
 - exact and one-byte-over body allowances across probe classes, including

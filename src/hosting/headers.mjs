@@ -12,7 +12,7 @@ export const securityHeaders = {
 
 export const cache = {
   revalidate: 'no-cache',
-  page: 'no-cache, no-transform',
+  notFoundPage: 'no-cache, no-transform',
   immutable: 'public, max-age=31536000, immutable',
   missing: 'no-store, no-transform',
   week: 'public, max-age=604800',
@@ -21,6 +21,7 @@ export const cache = {
 
 export const weekExtensions = ['ico', 'gif', 'jpeg', 'jpg', 'png', 'svg', 'woff', 'woff2', 'webp', 'avif', 'webmanifest', 'txt', 'xml'];
 export const manifestType = 'application/manifest+json';
+export const pageVary = 'Accept-Encoding';
 export const policyHeaders = { ...securityHeaders, 'Cache-Control': cache.policy };
 
 const staging = 'staging.ironafs.org';
