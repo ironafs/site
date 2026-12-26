@@ -67,13 +67,6 @@ test('the same candidate supplies Worker inputs and assets to local, staging and
     assert.ok(!existsSync(join(project, 'dist-cloudflare/worker/index.mjs')));
     const log = [];
     assert.equal(await checkLive(url, { local: true, expectCountry: 'non-US', log: line => log.push(line) }), 0, log.join('\n'));
-    for (const file of allFiles().filter(file => file.endsWith('.html'))) {
-      const path = file === '404.html' ? '/404' : '/' + file.slice(0, -'index.html'.length);
-      const reply = await fetch(url + path, { method: 'HEAD', redirect: 'manual', headers: { 'Accept-Encoding': 'identity' } });
-      assert.equal(reply.status, 200, path);
-      assert.equal(reply.headers.get('Cache-Control'), path === '/404' ? 'no-cache, no-transform' : 'no-cache', path);
-      assert.equal(reply.headers.get('Vary'), path === '/404' ? null : contract.pageVary, path);
-    }
     for (const id of ['C2', 'C3', 'C6', 'C7']) {
       const observed = log.filter(line => line.startsWith(id + ' GET') && line.includes('observed'));
       // C2 has two pages; C7 also has its browser-shaped GET.

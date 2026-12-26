@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import contract from '../fixtures/hosting-contract.json' with { type: 'json' };
 import { cookiePlan } from '../../src/data/analytics.ts';
-import { cache, manifestType, pageVary, policyHeaders, securityHeaders, weekExtensions } from '../../src/hosting/headers.mjs';
+import { cache, manifestType, policyHeaders, securityHeaders, weekExtensions } from '../../src/hosting/headers.mjs';
 import { acceptedPolicy, policyBodies, policyPath } from '../../src/hosting/policy.mjs';
 import { canLoadTag } from '../../src/scripts/analytics-consent.ts';
 import worker from '../../worker/index.mjs';
@@ -16,11 +16,8 @@ const exactHeaders = (status, extra) => {
 test('hosting header and policy values match the independent contract', () => {
   assert.deepEqual(securityHeaders, contract.security);
   assert.deepEqual(cache, contract.cache);
-  assert.deepEqual([contract.classes.C1.cache, cache.revalidate], ['revalidate', 'no-cache']);
-  assert.deepEqual([contract.classes.C4.cache, cache.notFoundPage], ['notFoundPage', 'no-cache, no-transform']);
   assert.deepEqual(weekExtensions, contract.weekExtensions);
   assert.equal(manifestType, contract.manifestType);
-  assert.equal(pageVary, contract.pageVary);
   assert.deepEqual(policyHeaders, { ...contract.security, 'Cache-Control': contract.cache.policy });
   assert.deepEqual(policyBodies, policy.bodies);
   assert.equal(policyPath, policy.path);

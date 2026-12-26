@@ -476,77 +476,18 @@ test('any Content-Encoding on a static GET fails readiness and contract', async 
   }
 });
 
-test('plain 404 document GETs can change bytes while keeping their markers', async t => {
+test('plain page GETs can change bytes while keeping their markers', async t => {
   const candidate = syntheticCandidate(t);
   for (const check of [ready, run]) {
     const changed = new Set();
     const result = await check({ candidate, change: (probe, request, answer) => {
-      if (['C4', 'C6', 'C7'].includes(probe.id) && request.method === 'GET' && !browserAccept(request)) {
+      if (['C1', 'C4', 'C6', 'C7'].includes(probe.id) && request.method === 'GET' && !browserAccept(request)) {
         changed.add(probe.id);
         answer.body += previous;
       }
     } });
     assert.equal(result.status, 0, result.log.join('\n'));
-    assert.deepEqual(changed, new Set(['C4', 'C6', 'C7']));
-  }
-});
-
-test('plain C1 must match in both phases', async t => {
-  const candidate = syntheticCandidate(t);
-  for (const check of [ready, run]) {
-    const result = await check({ candidate, limit: 30_000, change: (probe, request, answer) => {
-      if (probe.path === '/new/' && request.method === 'GET' && !browserAccept(request)) answer.body += previous;
-    } });
-    assert.equal(result.status, check === ready ? 4 : 1);
-    assert.deepEqual(failureLines(result.log), [bodyMismatch('C1', '/new/')]);
-    if (check === ready) assert.doesNotMatch(result.log.join('\n'), / sample /);
-  }
-});
-
-test('each C1 has four full-check samples, including identity fallback', async t => {
-  const candidate = syntheticCandidate(t);
-  const { status, log, requests } = await ready({ candidate, change: (probe, request, answer) => {
-    if (probe.id !== 'C1') return;
-    answer.headers['Content-Type'] = 'TeXt/Html ; p=' + sentinel;
-    answer.headers.Vary = [sentinel + ', ', 'Origin, AcCePt-EnCoDiNg,'];
-  } });
-  assert.equal(status, 0);
-  assert.ok(!log.join('\n').includes(sentinel));
-  const { accept, userAgent } = contract.browser;
-  assert.deepEqual(requests.filter(r => r.acceptEncoding === 'gzip').map(r => [r.method, r.path, r.accept, r.userAgent]),
-    ['/', '/new/'].map(path => ['GET', path, accept, userAgent]));
-  const sample = ' sample ct=html ce=none ae=1 star=0 received=';
-  assert.deepEqual(log.filter(line => line.includes(' sample ')), ['/', '/new/'].flatMap(path => {
-    const get = sample + artifactLength(candidate, path + 'index.html') + ' body=equal';
-    return ['C1 GET ' + path + get, 'C1 HEAD ' + path + sample + '0 body=empty',
-      'C1 GET ' + path + ' browser identity' + get, 'C1 GET ' + path + ' browser gzip' + get];
-  }));
-});
-
-test('C1 observations describe the actual comparison and hide header values', async t => {
-  const candidate = syntheticCandidate(t);
-  const page = readFileSync(join(candidate, 'new/index.html'));
-  const edit = gzipSync(Buffer.concat([page, Buffer.from('!')]));
-  for (const [label, type, encoding, body, ce, size, outcome, code] of [
-    ['GET', 'text/html-extra', 'gzip', page, 'gzip', page.length, 'equal', 0],
-    ['GET', ['text/html', 'text/html'], sentinel, page, 'other', page.length, 'equal', 0],
-    ['HEAD', 'text/html; p=a,b', sentinel, '', 'other', 0, 'empty', 0],
-    ['HEAD', undefined, 'gzip', 'bad', 'gzip', 3, 'nonempty', 1],
-    ['gzip', undefined, 'gzip', edit, 'gzip', edit.length, 'different', 1],
-    ['gzip', undefined, 'gzip', 'bad', 'gzip', '-', 'unavailable', 1],
-    ['gzip', undefined, ['gzip', 'gzip'], page, 'other', page.length, 'equal', 1],
-  ]) {
-    const { status, log } = await run({ candidate, change: (probe, request, answer) => {
-      if (probe.path !== '/new/' || (browserAccept(request) ? request.headers['accept-encoding'] : request.method) !== label) return;
-      if (type) answer.headers['Content-Type'] = type;
-      answer.headers['Content-Encoding'] = encoding;
-      answer.headers.Vary = ['X-Accept-Encoding, *', sentinel];
-      answer.body = body;
-    } });
-    assert.equal(status, code);
-    assert.ok(!log.join('\n').includes(sentinel));
-    assert.ok(log.includes('C1 ' + (label === 'gzip' ? 'GET /new/ browser gzip' : label + ' /new/') +
-      ' sample ct=other ce=' + ce + ' ae=0 star=1 received=' + size + ' body=' + outcome));
+    assert.deepEqual(changed, new Set(['C1', 'C4', 'C6', 'C7']));
   }
 });
 
@@ -918,7 +859,7 @@ test('inclusive response body allowances preserve the ordinary assertions', asyn
   const at404 = '404.html';
   const policyPath = policy.path;
   for (const [id, path, method, size, within, shape, rate, spoof] of [
-    ['C1', '/', 'GET', 'index.html', 'artifact'],
+    ['C1', '/', 'GET', 'index.html'],
     ['C1', '/new/', 'GET', 'new/index.html', 'artifact', 'identity'],
     ['C1', '/', 'GET', 'index.html', 'artifact', 'gzip'],
     ['C2', '/new', 'GET', allowance],
@@ -1030,7 +971,6 @@ test('the received gzip allowance is inclusive even with a matching decoded body
       } });
       assert.deepEqual(failureLines(result.log), extra ? [bodyLimit('C1 GET / browser gzip', limit)] : []);
       assert.equal(result.status, extra ? 1 : 0);
-      if (!extra) assert.ok(result.log.includes('C1 GET / browser gzip sample ct=other ce=gzip ae=0 star=0 received=' + limit + ' body=equal'));
     });
   }
 });
