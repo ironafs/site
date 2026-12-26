@@ -404,6 +404,10 @@ Keep Web Analytics auto-install off and Zaraz's tool list empty. Web
 Analytics auto-install inserts a beacon, and Zaraz adds a script when a
 tool is configured.
 
+The Content Security Policy blocks inline scripts and scripts from hosts it
+does not list. It does not block a script that Cloudflare serves from the
+site's own address, such as Rocket Loader's or Zaraz's.
+
 Before a production deploy, use a token that can only read. Confirm all
 seven settings are `off`. Confirm `auto_install: false` for `ironafs.org`
 in the Web Analytics API and confirm that Zaraz has no tools. Record the
