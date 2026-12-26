@@ -22,6 +22,10 @@ const foreignResponse = {
   ref: 'direct-transform', expression: golden[response][0].expression, action: 'rewrite',
   action_parameters: { headers: { 'X-Frame-Options': { operation: 'remove' } } },
 };
+const foreignVarySet = { ...foreignResponse, expression: host, action_parameters: headerSet({ VaRy: 'User-Agent' }) };
+const foreignVaryRemove = {
+  ...foreignVarySet, action_parameters: { headers: { Vary: { operation: 'remove' } } },
+};
 
 async function fixture(t, rules) {
   const api = await rulesetsFixture(t, rules);
@@ -122,6 +126,8 @@ test('production rejects Z3, invalid managed identities and unresolved overlaps 
     ['missing ref', response, { ...z1, ref: undefined }, /missing managed ref/],
     ['wrong ref', response, { ...z1, ref: 'unrelated' }, /invalid managed ref/],
     ['foreign noindex', response, noindex, /unresolved precedence/],
+    ['foreign Vary set', response, { ...foreignVarySet, expression: wwwHost }, /unresolved precedence/],
+    ['foreign Vary remove', response, { ...foreignVaryRemove, expression: wwwHost }, /unresolved precedence/],
     ['lookalike OR', response, { ...noindex, expression: '(http.host eq "www.ironafs.org.example" or ' + wwwHost + ')' }, /unresolved precedence/],
     ['lookalike operator', response, { ...noindex, expression: 'http.host contains "www.ironafs.org"' }, /unresolved precedence/],
     ['lookalike string', response, { ...noindex, expression: String.raw`http.request.uri.path eq r#"http.host eq "other.ironafs.org""#` }, /unresolved precedence/],
@@ -406,6 +412,8 @@ test('unresolved overlaps refuse before writes and foreign relative reordering d
       [cache, { ...foreignCache, action: 'execute' }],
       [response, { ...foreignResponse, expression: host }],
       [response, { ...foreignResponse, action_parameters: headerSet({ 'Set-Cookie': 'anything' }) }],
+      [response, foreignVarySet],
+      [response, foreignVaryRemove],
     ]) {
       rulesets.get(phase).rules.unshift(stored(rule));
       assert.equal((await run('apply')).code, 2);

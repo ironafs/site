@@ -251,7 +251,9 @@ the version to roll back from.
      later. If it passes, a location was still serving the previous
      version. If it fails with the same lines, the version is defective:
      roll back in the dashboard to the previous version. The summary
-     names the version to roll back from.
+     names the version to roll back from. Check the restored version with
+     its CI artifact and the checker and contract file from its commit.
+     Require exit 0.
    - **The known limit.** The wait sends no `HEAD`, spoofed, gzip or
      policy request. A version that differs from the previous one only
      there passes the wait at once, and a location still serving the
@@ -377,36 +379,44 @@ Delete the token after verification, including on failure.
 After a change to Z1, and before the next deploy, a missing page fetched
 from a US exit with `Accept: text/html` must carry `Cache-Control:
 no-store, no-transform` and no Cloudflare Insights beacon, and
-`/` and `/404` fetched with `Accept: */*` must equal the active version's
-artifact files. If the beacon is still there, the rule's `no-transform` is
-not honoured, and the next deploy waits for a new design.
+`/` and `/404` fetched with `Accept: */*` and `Accept-Encoding: identity`
+must equal the active version's artifact files. If the beacon is still
+there, the rule's `no-transform` is not honoured, and the next deploy
+waits for a new design.
 
 ## HTML-changing features
 
 The normal pages carry no `no-transform`, so that Cloudflare can compress
-them. These Cloudflare features could change their bytes and stay off for
-`ironafs.org`:
+them. Without `no-transform`, an intermediary such as a company proxy
+may also change a page. Keep these Cloudflare settings off for
+`ironafs.org`.
 
-- Email Address Obfuscation (`email_obfuscation`);
-- Server-side Excludes (`server_side_exclude`);
-- Automatic HTTPS Rewrites (`automatic_https_rewrites`);
-- Insecure JavaScript libraries replacement (`replace_insecure_js`);
-- the automatic setup of Web Analytics, which inserts a beacon script.
+- Email Address Obfuscation (`email_obfuscation`)
+- Server-side Excludes (`server_side_exclude`)
+- Automatic HTTPS Rewrites (`automatic_https_rewrites`)
+- Insecure JavaScript libraries replacement (`replace_insecure_js`)
+- Rocket Loader (`rocket_loader`), whose same-origin script the Content
+  Security Policy allows
+- Mirage (`mirage`)
+- Cloudflare Fonts (`fonts`)
 
-Before a production deploy, read the four named settings with a token that
-can only read, and record that each is `off`. Web Analytics is checked by
-its effect: a page fetched from a US exit with `Accept: text/html` equals
-its file.
+Keep Web Analytics auto-install off and Zaraz's tool list empty. Web
+Analytics auto-install inserts a beacon, and Zaraz adds a script when a
+tool is configured.
 
-`check-live` finds a changed page at every deploy and in every manual run.
+Before a production deploy, use a token that can only read. Confirm all
+seven settings are `off`. Confirm `auto_install: false` for `ironafs.org`
+in the Web Analytics API and confirm that Zaraz has no tools. Record the
+results. An older page with `no-transform` can suppress the beacon even
+with auto-install on.
+
+Immediately after activation on `www`, run `check-live` from a verified
+US exit against the active version's CI artifact. Its byte comparison
+catches changes from other features Cloudflare may add.
 **A feature turned on between deploys goes unnoticed until the next run.**
-The Content Security Policy blocks inline scripts and scripts from hosts it
-does not list, but not one that Cloudflare serves from the site's own
-address.
 
-If a page is changed, turn the feature off and run `check-live` again. A
-rollback helps only if it is to a version whose pages still carry
-`no-transform`.
+If a Cloudflare feature changes a page, turn it off and run `check-live`
+again. A rollback to pages that still carry `no-transform` can help.
 
 ## The staging hostname
 
@@ -444,7 +454,8 @@ checks below define the staging evidence to retain or repeat when stale.
     the exact recorded country;
   - `check-live https://staging.ironafs.org --staging --candidate <the
     active version's dist-cloudflare> --expect-country US` (or `non-US`)
-    exits 0, with the spoof probes.
+    exits 0, with the spoof probes. Use the checker and contract file
+    from the active version's commit.
 
   - in a fresh browser profile with the network panel open and its log
     kept across navigations (Preserve log), load
@@ -486,18 +497,20 @@ checks below define the staging evidence to retain or repeat when stale.
   again. Pass: the job's `check-live` exits 0, the custom
   domain is still listed, and the dashboard shows the new version active.
 - **S7. Rollback.** The owner rolls back to S2's version in the dashboard.
-  Pass: the dashboard shows S2's version active, and `check-live` (as in
-  S4, without `--expect-country`, with that version's `dist-cloudflare`
-  artifact, by its recorded artifact id) exits 0. Then deploy the head of `main` again: a new
-  version is active and the job's check exits 0.
+  The dashboard must show S2's version active. Require `check-live` exit
+  0 as in S4, without `--expect-country`. Use S2's `dist-cloudflare`
+  artifact by its recorded ID and the checker and contract file from
+  S2's commit. Then deploy the head of `main` again and require the new
+  version active and the job's check to exit 0.
   - **Assets across versions.** If S2's and S6's inventories are equal,
     S7 proves the mechanism only. When two versions whose inventories
     differ in a `/_astro/` file exist, roll back between them in both
     directions, with the expected version shown active each time: under
-    the version that has the file, its body's SHA-256 equals its
-    inventory entry; under the other, it answers the contract's 404. If
-    no such pair exists yet, this runs at the first deploy that changes a
-    hashed file. Production activation waits for that result.
+    the version that has the file, its body's SHA-256 equals that
+    version's inventory entry. Under the other, the response meets that
+    version's 404 contract. If no such pair exists yet, this runs at the
+    first deploy that changes a hashed file. Production activation waits
+    for that result.
   - **Keeping the artifacts.** GitHub keeps CI artifacts for 7 days. For
     each version used in S7, the owner downloads both its artifacts by
     their recorded ids before they expire, checks the assets against the
@@ -529,7 +542,8 @@ switching, use [production recovery](#production-recovery).
    repeats. Confirm account capacity and provider privacy settings.
    Inspect relevant routing, redirects, transforms, cache, WAF, TLS and
    HTML modification settings for conflicts, including wildcard matches.
-   Record the disposition of each and keep Web Analytics auto-install off.
+   Record the disposition of each and check the
+   [HTML-changing features](#html-changing-features).
    Verify the existing DNS-only A records and their 300-second TTL,
    edge certificate coverage, Full TLS mode and the production environment
    protections. Keep zone-wide Always Use HTTPS and HSTS off and use the
@@ -596,7 +610,8 @@ switching, use production recovery.
 ### Regional and cache checks
 
 Use the same Worker UUID and verified CI asset tree on the rehearsal host
-and public `www`. From verified US and DE exits, read the country from
+and public `www`. Use the checker and contract file from that version's
+commit. From verified US and DE exits, read the country from
 Cloudflare's own `/cdn-cgi/trace` endpoint immediately before and after
 the checks on the same connection path. Run `check-live` with
 `--candidate <verified-assets>` and respectively `--expect-country US`
@@ -612,8 +627,9 @@ Require zero attempts before eligibility and with GPC at startup.
 After withdrawal on `www`, require zero analytics network requests. A
 refused attempt in the browser console is expected.
 Check for the absence of a Cloudflare Insights beacon on both hostnames.
-In the browser, check that `/`, `/privacy/` and `/trademarks/` arrive
-compressed (`gzip`, `br` or `zstd`) with one `Vary: Accept-Encoding`.
+When the version's contract requires compression, check in the browser
+that `/`, `/privacy/` and `/trademarks/` arrive compressed (`gzip`, `br`
+or `zstd`) with one `Vary: Accept-Encoding`.
 
 Repeat staging S5's cache probes on both hostnames. Check the three policy
 requests for their exact bodies, `private, no-store`, no `Age` and no
@@ -627,7 +643,8 @@ Obtain fresh rule verification and repeat public S4/S5 after changes to
 Worker inputs, Wrangler behavior, production routing or zone rules.
 Repeat the browser checks when the consent bundle or its starting markup
 changes. After a Z1 change, retain the US browser-shaped missing-page
-beacon check and the `/` and `/404` artifact comparisons.
+beacon check and the `/` and `/404` artifact comparisons with
+`Accept-Encoding: identity`.
 
 #### Manual Google tag check
 
@@ -831,10 +848,11 @@ procedure if the block is active.
 Start after both hostnames pass public acceptance and their 300-second
 TTL and two-resolver convergence gates. With proxying enabled throughout,
 replace the content of the existing `www` A record with `192.0.2.1`.
-Check the active artifact's production contract and policy, and confirm
-the record, route and certificate. Then replace the proxied bare A record
-with the same placeholder and repeat the bare redirect checks through
-confirmed Cloudflare addresses. Check that both placeholders are proxied.
+Check the active version with its CI artifact and the checker and contract
+file from its commit. Confirm the record, route and certificate. Then
+replace the proxied bare A record with the same placeholder and repeat
+the bare redirect checks through confirmed Cloudflare addresses. Check
+that both placeholders are proxied.
 
 After both replacements and their checks pass, obtain separate explicit
 owner approval to remove only the two site virtual hosts. The operator

@@ -103,9 +103,9 @@ does not hand a compressed page to a client that cannot read it. The header
 comes from `_headers`: on staging, Cloudflare did not add it by itself.
 
 Without `no-transform`, a Cloudflare feature that rewrites HTML could change
-a page. Those features stay off
-([HTML-changing features](deployment.md#html-changing-features)), and
-`check-live` compares every page `GET` with its file byte for byte.
+a page. Keep the [listed features](deployment.md#html-changing-features)
+off. `check-live` compares every C1 `GET` and the browser-shaped C4 and C7
+`GET`s with their files byte for byte.
 
 The policy-path exemption is limited to C13. A failed policy request
 leaves the browser off by default. A failure affecting ordinary pages
