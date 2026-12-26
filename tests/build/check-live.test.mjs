@@ -513,6 +513,34 @@ test('a plain page GET must equal its file and carry no encoding', async t => {
   assert.equal(encoded.status, 1, encoded.log.join('\n'));
 });
 
+test('any Content-Encoding on a page HEAD fails in full and local modes', async t => {
+  const pages = scriptedRoutes().filter(probe => probe.id === 'C1').map(probe => probe.path);
+  for (const [local, encoding, name = 'Content-Encoding'] of [
+    [false, 'gzip'], [true, 'gzip'], [false, 'identity'], [true, 'unique-page-encoding'],
+    [false, ['gzip', 'identity']], [true, ''], [false, 'gzip', 'content-encoding'],
+  ]) {
+    const fields = Array.isArray(encoding) ? encoding.length : 1;
+    await t.test((local ? 'local ' : 'full ') + name + ' ' + JSON.stringify(encoding), async () => {
+      const { status, log } = await run({ local, change: (probe, request, answer) => {
+        if (request.method === 'HEAD' && probe.id === 'C1') answer.headers[name] = encoding;
+      } });
+      assert.deepEqual(failureLines(log), pages.map(path =>
+        'C1 HEAD ' + path + ' failed: Content-Encoding must be absent (observed ' + fields + ' fields)'));
+      assert.equal(status, 1, log.join('\n'));
+      assert.ok(!log.join('\n').includes('unique-page-encoding'));
+    });
+  }
+});
+
+test('Content-Encoding on other HEAD responses passes in full and local modes', async () => {
+  for (const local of [false, true]) {
+    const { status, log } = await run({ local, change: (probe, request, answer) => {
+      if (request.method === 'HEAD' && probe.id !== 'C1') answer.headers['Content-Encoding'] = 'gzip';
+    } });
+    assert.equal(status, 0, log.join('\n'));
+  }
+});
+
 test('plain error page GETs can change bytes while keeping their markers', async t => {
   const candidate = syntheticCandidate(t);
   for (const check of [ready, run]) {
