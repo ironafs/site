@@ -12,17 +12,6 @@ export function canLoadTag(hostname: string): boolean {
   return hostname === productionHost || hostname === '127.0.0.1' || hostname === 'localhost';
 }
 
-function readChoice(): Choice | null | undefined {
-  let raw: string | null;
-  try { raw = localStorage.getItem(choiceKey); } catch { return undefined; }
-  try {
-    const saved = JSON.parse(raw ?? 'null');
-    if (saved?.value === 'denied') return { value: 'denied' };
-    if (saved?.value === 'granted' && Number.isFinite(saved.expires) && saved.expires > Date.now()) return saved;
-  } catch { /* invalid choice */ }
-  return null;
-}
-
 function saveChoice(choice: Choice): boolean {
   try {
     localStorage.setItem(choiceKey, JSON.stringify(choice));
@@ -104,13 +93,35 @@ export function initAnalyticsConsent(doc: Document): void {
     }
   }
   clearCookies(cookies.domains, name => cookies.legacyNames.includes(name));
+  let choiceReadFailed = false;
+  let policyPending = false;
+  const readChoice = (): Choice | null | undefined => {
+    let raw: string | null;
+    try { raw = localStorage.getItem(choiceKey); } catch {
+      choiceReadFailed = true;
+      policyPending = false;
+      return undefined;
+    }
+    try {
+      const saved = JSON.parse(raw ?? 'null');
+      if (saved?.value === 'denied') return { value: 'denied' };
+      if (saved?.value === 'granted' && Number.isFinite(saved.expires)) {
+        const now = Date.now();
+        if (saved.expires > now + grantLifetime) {
+          try { localStorage.removeItem(choiceKey); } catch { /* storage blocked */ }
+        } else if (saved.expires > now) return saved;
+      }
+    } catch { /* invalid choice */ }
+    return null;
+  };
   let choice = readChoice() ?? null;
+  policyPending = !choiceReadFailed && choice === null;
   let unsaved = false;
   let allowNotSaved = false;
   let noticeAllowNotSaved = false;
   const reconcile = (saved: Choice | null | undefined) => {
     if (saved === undefined || (unsaved && choice?.value === 'denied')) return;
-    if (unsaved && choice?.value === 'granted' && choice.expires > Date.now() && saved?.value !== 'denied') return;
+    if (unsaved && choice?.value === 'granted' && choice.expires > Date.now() && saved === null) return;
     choice = saved;
     unsaved = false;
   };
@@ -120,7 +131,6 @@ export function initAnalyticsConsent(doc: Document): void {
   let gpc = false;
   let tag: HTMLScriptElement | undefined;
   let sealed = false;
-  let policyPending = choice === null;
   let defaultOn = false;
   let acknowledging = false;
   let toggleEdited = false;
@@ -140,7 +150,7 @@ export function initAnalyticsConsent(doc: Document): void {
     main?.focus({ preventScroll: true });
   };
 
-  const regionalDefault = () => !sealed && !policyPending && defaultOn;
+  const regionalDefault = () => !sealed && !choiceReadFailed && !policyPending && defaultOn;
   const enabled = () => !gpc && (choice?.value === 'granted' || (choice === null && regionalDefault()));
   const showChoice = () => { if (!toggleEdited) toggle.checked = enabled() && !sealed; };
 
@@ -237,9 +247,12 @@ export function initAnalyticsConsent(doc: Document): void {
         tag.remove();
         command(win)('consent', 'update', { analytics_storage: 'denied' });
         // Reload to discard the tag and its listeners. The added CSP blocks analytics requests during unload.
-        // Only a saved denial survives the reload: without one (storage blocked) the next page could apply the
-        // regional default again, so the tag stays disabled in this page instead.
-        const reload = () => { if (readChoice()?.value === 'denied') location.reload(); };
+        // A readable saved denial is required before reloading.
+        const reload = () => {
+          const saved = readChoice();
+          if (saved?.value === 'denied') location.reload();
+          else if (saved === undefined && choice === null) refresh(false);
+        };
         if (checkSavedDenial) { if (acknowledging) win.setTimeout(reload, 1000); else reload(); }
       }
     }
@@ -263,7 +276,9 @@ export function initAnalyticsConsent(doc: Document): void {
     if (notice.hidden && hadFocus) focusMain();
     // Under GPC neither choice applies: both are shown locked, never one more available than the other.
     toggle.disabled = allow.disabled = decline.disabled = gpc;
-    showStatus(gpc ? 'gpc' : allowNotSaved ? 'allowNotSaved' : sealed && choice?.value === 'granted' ? 'denied' : choice?.value ?? (policyPending ? 'pending' : regionalDefault() ? 'defaultOn' : 'undecided'));
+    const choiceStatus = choice?.value === 'granted' && unsaved ? 'pageOnly' : choice?.value;
+    showStatus(gpc ? 'gpc' : allowNotSaved ? 'allowNotSaved' : sealed && choice?.value === 'granted' ? 'denied'
+      : choiceStatus ?? (policyPending ? 'pending' : regionalDefault() ? 'defaultOn' : choiceReadFailed ? 'unreadable' : 'undecided'));
 
     if (enabled()) {
       if (away || !canLoadTag(location.hostname)) return;
@@ -280,7 +295,7 @@ export function initAnalyticsConsent(doc: Document): void {
     const fromNotice = !preferences.open && !notice.hidden;
     allowNotSaved = noticeAllowNotSaved = reloading = false;
     gpc = readGpc();
-    choice = value === 'granted' && !gpc ? { value, expires: Date.now() + grantLifetime } : { value: 'denied' };
+    choice = value === 'granted' && !gpc ? { value, expires: Date.now() + grantLifetime - 60000 } : { value: 'denied' };
     if (choice.value === 'denied') seal();
     unsaved = !saveChoice(choice);
     if (!sealed && unsaved && choice.value === 'granted') {
@@ -421,15 +436,16 @@ export function initAnalyticsConsent(doc: Document): void {
   };
   for (const type of ['visibilitychange', 'prerenderingchange', 'resume']) win.addEventListener(type, returned, true);
   refresh();
-  if (!gpc && choice === null) {
+  if (!gpc && policyPending) {
     Promise.resolve().then(() => fetch(policyPath, {
       cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(3000),
     })).then(acceptedPolicy)
       .catch(() => null)
       .then(policy => {
+        if (choice?.value !== 'denied') reconcile(readChoice());
         policyPending = false;
         defaultOn = policy === 'opt-out';
-        refresh();
+        refresh(!away);
         if (preferences.open) showChoice();
       });
   }

@@ -272,13 +272,13 @@ leaves analytics off by default and explicit choices still apply.
 ## Hosting disclosure
 
 The [privacy policy](https://www.ironafs.org/privacy/) explains that
-Cloudflare serves the site and receives the visitor's IP address. When
-there is no saved analytics choice and Global Privacy Control is off,
-the page makes one extra request. Cloudflare estimates the visitor's
-country and the Worker returns only the default setting. The answer
+Cloudflare serves the site and receives the visitor's IP address. The page
+makes one extra request when it can read browser storage, finds no saved
+analytics choice and Global Privacy Control is off. Cloudflare estimates
+the visitor's country and the Worker returns only the default setting. The answer
 lasts for the current page. The Worker sets no cookies and keeps no
 routine access log. The published paragraph describes the site's Worker.
-Its approved review date is 2026-12-21.
+Its approved review date is 2026-12-26.
 
 The Cloudflare artifact carries this paragraph from its first deploy.
 `dist-cloudflare/` contains the same bytes as `dist/` plus `_headers`.
@@ -288,8 +288,9 @@ other release and need a reload.
 
 ## The browser's policy check
 
-When no choice is saved and Global Privacy Control is off,
-`src/scripts/analytics-consent.ts` fetches `/privacy/analytics-policy` with
+When the page can read browser storage, finds no saved choice and
+Global Privacy Control is off, `src/scripts/analytics-consent.ts` fetches
+`/privacy/analytics-policy` with
 `cache: 'no-store'`, `credentials: 'omit'`, `redirect: 'error'` and a
 three-second timeout. `acceptedPolicy` in `src/hosting/policy.mjs` accepts
 the response only if all of these hold:
@@ -303,6 +304,17 @@ Anything else — a non-200 status, a redirect, a timeout, a wrong or
 combined media type, extra whitespace, extra keys, duplicate `mode`
 members or a byte-order mark — is treated as a failed check, leaving
 analytics off by default.
+
+The page reads the saved choice again when the response arrives, unless
+it already holds a refusal. A failed read immediately ends the checking
+state and keeps the US default off for the life of the document. An
+explicit permission still applies if a later read fails. An unreadable
+change reported by another tab turns analytics off.
+
+A saved permission needs a finite expiry later than now and at most 180
+days away. The page discards a permission beyond that limit as soon as it
+reads it. If removal fails, the page still treats it as no choice. Allow
+saves an expiry one minute short of 180 days.
 
 ## Analytics tag startup
 
@@ -323,9 +335,10 @@ The CSP's `connect-src` directive blocks the tag's second copy to
 Once the tag has been inserted, the page adds a Content Security Policy
 as soon as analytics turns off: on a refusal here or in another tab, on
 return to a page refused meanwhile, when a grant expires and the US
-default does not apply, or under Global Privacy Control. It adds the
-policy before it saves a refusal. The policy stays in force for the life of the document and applies alongside the
-response header.
+default does not apply, when a failed read ends the US default, or under
+Global Privacy Control. It adds the policy before it saves a refusal. The
+policy stays in force for the life of the document and applies alongside
+the response header.
 It restricts connections and scripts to the site's origin and images to
 the site's origin or data URLs. The regional check and site assets can
 still load. The browser may report a refused analytics attempt in the
@@ -346,8 +359,8 @@ does not apply.
 After the policy is added, Allow starts a fresh page and tag queue only
 with a readable valid saved grant. If no valid grant can be read back,
 analytics stays off and the notice or preferences explains why.
-Before tag insertion, an Allow that cannot be saved can still apply
-to the current page.
+Until withdrawal adds the policy, an Allow that cannot be saved applies
+only to the current page. A readable saved permission takes its place.
 
 ## Cookies on hosts other than production
 

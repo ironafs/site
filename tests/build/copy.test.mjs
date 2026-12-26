@@ -234,7 +234,7 @@ test('the privacy policy includes the regional check, choices and rights', () =>
   const page = read('privacy/index.html');
   const summary = /<aside\b[^>]*class="document-summary"[^>]*>([\s\S]*?)<\/aside>/.exec(page);
   assert.ok(summary);
-  assert.ok(visibleText(summary[1]).includes("In the US, analytics is on by default, with a one-click opt-out. Everywhere else, and whenever the region can't be checked, it stays off until you allow it."));
+  assert.ok(visibleText(summary[1]).includes("In the US, analytics is on by default, with a one-click opt-out. Everywhere else, and whenever the region or your saved choice can't be checked, it stays off until you allow it."));
   const hosting = /<h2 id="hosting">[^<]*<\/h2>\s*<p>([\s\S]*?)<\/p>/.exec(page);
   assert.ok(hosting);
   assert.equal(visibleText(hosting[1]), privacy.hosting.text);
@@ -254,8 +254,15 @@ test('the privacy policy publishes the approved Cloudflare disclosure and review
   const page = read('privacy/index.html');
   const hosting = /<h2 id="hosting">[^<]*<\/h2>\s*<p>([\s\S]*?)<\/p>/.exec(page);
   assert.ok(hosting);
-  assert.equal(visibleText(hosting[1]), 'Cloudflare serves this site and receives your IP address. If you have no saved analytics choice and Global Privacy Control is off, the page makes one extra request. Cloudflare estimates your country from your IP address. Our Worker returns only whether analytics is on by default, never your country. The page keeps that answer only for the current page. The Worker sets no cookies and keeps no routine access log.');
-  assert.match(page, /<time datetime="2026-12-21">2026-12-21<\/time>/);
+  assert.equal(visibleText(hosting[1]), 'Cloudflare serves this site and receives your IP address. If the page sees that you have no saved analytics choice and Global Privacy Control is off, it makes one extra request. Cloudflare estimates your country from your IP address. Our Worker returns only whether analytics is on by default, never your country. The page keeps that answer only for the current page. The Worker sets no cookies and keeps no routine access log.');
+  assert.match(page, /<time datetime="2026-12-26">2026-12-26<\/time>/);
+});
+
+test('the approved copy explains unreadable and unsaved analytics choices', () => {
+  const page = visibleText(read('privacy/index.html'));
+  assert.ok(page.includes('An opt-out stays until you change it or clear browser storage. If your browser does not let the site read your saved choice, analytics stays off, in the US too, unless you allow it on that page. If that permission cannot be saved, it applies only to that page.'));
+  assert.equal(consent.status.unreadable, 'Analytics is off because your browser did not let this site read your saved choice.');
+  assert.equal(consent.status.pageOnly, 'Analytics is allowed on this page only, because your browser could not save your choice.');
 });
 
 test('the protocol explainer has its own section, with the name explanation in Rust', () => {
