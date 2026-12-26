@@ -1,7 +1,7 @@
 import { cpSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { cache, manifestType, pageVary, securityHeaders, weekExtensions } from '../src/hosting/headers.mjs';
+import { cache, manifestType, securityHeaders, weekExtensions } from '../src/hosting/headers.mjs';
 import { policyPath } from '../src/hosting/policy.mjs';
 import { assetInventory } from './deploy/files.mjs';
 
@@ -11,7 +11,7 @@ function literalRule(file) {
   let value;
   if (file === '404.html') path = '/404';
   else if (/(^|\/)index\.html$/.test(file)) path = path.slice(0, -'index.html'.length);
-  if (path !== '/' + file) value = file === '404.html' ? cache.notFoundPage : cache.revalidate;
+  if (path !== '/' + file) value = cache.page;
   else if (['js', 'css'].includes(extension)) value = cache.revalidate;
   else if (weekExtensions.includes(extension)) value = cache.week;
   else throw new Error('No cache rule for ' + file);
@@ -20,7 +20,6 @@ function literalRule(file) {
   if (/[\s*:#]/.test(path)) throw new Error('Asset path cannot be represented as a literal _headers rule: ' + path);
   const headers = { 'Cache-Control': value };
   if (path === '/site.webmanifest') headers['Content-Type'] = manifestType;
-  if (path.endsWith('/')) headers.Vary = pageVary;
   return [path, headers];
 }
 
