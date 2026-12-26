@@ -204,6 +204,7 @@ export function initAnalyticsConsent(doc: Document): void {
   const refresh = (checkSavedDenial = true, fromNotice?: boolean) => {
     gpc = readGpc();
     if (gpc) {
+      policyPending = false;
       allowNotSaved = noticeAllowNotSaved = false;
       seal();
       if (choice?.value !== 'denied' || readChoice()?.value !== 'denied') {

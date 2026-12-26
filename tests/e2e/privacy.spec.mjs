@@ -1614,6 +1614,17 @@ for (const initial of ['denied', 'gpc']) {
   });
 }
 
+analyticsTest('clearing the choice after GPC ends shows analytics off', { initial: 'gpc' }, async (page, gate) => {
+  await gate.load();
+  expect(await savedChoice(page)).toEqual(denial);
+  await refreshGpc(page, false);
+  await otherTab(page, 'clear');
+  await statusIs(page, 'undecided');
+  await expect(banner(page)).toBeVisible();
+  await expect(noticeStatus(page)).toHaveText(consent.notice);
+  await gate.drain();
+});
+
 for (const decline of [true, false]) {
   analyticsTest(decline ? 'Decline before late US answer' : 'dismiss before opt-in answer',
     { initial: 'pending' }, async (page, gate, answer) => {
@@ -1946,6 +1957,21 @@ test.describe('analytics withdrawal', () => {
     expect(gate.documents).toHaveLength(1);
     await gate.off();
     await statusIs(page, 'undecided');
+  });
+
+  test('a failed read at the end of a cleared refusal acknowledgement updates the status', async ({ page, baseURL }) => {
+    const gate = await delayedAnalytics(page, baseURL, { initial: 'US' });
+    await noticeChoice(page, consent.decline);
+    await expect(noted(page)).toHaveText(consent.noted);
+    await otherTab(page, 'clear');
+    await page.clock.runFor(999);
+    await statusIs(page, 'undecided');
+    await storageMode(page, { reads: 'once' });
+    await page.clock.runFor(1);
+    await statusIs(page, 'unreadable');
+    expect(await page.evaluate(() => window.__choices.failedReads)).toBe(1);
+    await gate.off();
+    expect(gate.documents).toHaveLength(1);
   });
 
   test.describe('control', () => {
@@ -2286,6 +2312,29 @@ test.describe('analytics withdrawal', () => {
     await page.clock.runFor(1600);
     await statusIs(page, 'undecided');
     await gate.off();
+    expect(gate.documents).toHaveLength(1);
+  });
+
+  test('a regional answer finds a refusal while away and withdraws in place', async ({ page, baseURL }) => {
+    const gate = await delayedAnalytics(page, baseURL, { initial: 'pending', pendingPolicy: true });
+    await hide(page);
+    await gate.hold();
+    // Store the other tab's refusal before its storage event reaches this page.
+    await change(page, denial);
+    await statusIs(page, 'granted');
+    const [answered] = await Promise.all([
+      page.waitForEvent('requestfinished', request => new URL(request.url()).pathname === policyPath),
+      gate.answerPolicy(),
+    ]);
+    expect((await answered.response()).ok()).toBe(true);
+    await statusIs(page, 'denied');
+    await expect(page.locator('head meta[http-equiv="Content-Security-Policy"]')).toHaveAttribute('content', addedPolicy);
+    await gate.off();
+    await page.clock.runFor(100);
+    await gate.attempted('fetch');
+    await gate.attempted('image');
+    await gate.attempted('script');
+    await gate.noExitSend();
     expect(gate.documents).toHaveLength(1);
   });
 
