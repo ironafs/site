@@ -18,7 +18,7 @@
     "@fontsource/jetbrains-mono": "5.3.1",
     "@fontsource/space-grotesk": "5.3.1",
     "astro": "7.4.14",
-    "three": "0.187.0"
+    "three": "0.188.0"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",
